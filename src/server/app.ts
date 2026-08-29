@@ -1,0 +1,325 @@
+import { randomUUID } from "node:crypto";
+import express, { type NextFunction, type Request, type Response } from "express";
+import type pg from "pg";
+import { z } from "zod";
+import { COMPANY_ID, withTransaction } from "./db.js";
+
+const taskInput = z.object({
+  title: z.string().min(3).max(180),
+  objective: z.string().min(5).max(5_000),
+  nextAction: z.string().min(3).max(1_000),
+  ownerAgentId: z.string().uuid().nullable(),
+  priority: z.number().int().min(1).max(5).default(3)
+});
+const wikiInput = z.object({
+  path: z.string().regex(/^[a-z0-9][a-z0-9/_-]*$/),
+  title: z.string().min(2).max(180),
+  bodyMarkdown: z.string().min(10).max(50_000),
+  category: z.enum(["charter", "policy", "project", "agent", "knowledge", "decision"]),
+  scope: z.enum(["company", "department", "agent", "project"]).default("company"),
+  scopeRef: z.string().max(100).nullable().default(null),
+  tags: z.array(z.string().trim().min(1).max(50)).max(20).default([]),
+  authority: z.enum(["policy", "decision", "learned", "reference"]).default("reference"),
+  expiresAt: z.string().datetime().nullable().default(null),
+  source: z.enum(["human", "approved_agent", "import"]).default("human")
+});
+const taskStatusInput = z.object({ status: z.enum(["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed"]), nextAction: z.string().min(3).max(1_000) });
+const decisionInput = z.object({ decisionNote: z.string().min(3).max(2_000) });
+const skillInput = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), title: z.string().min(3).max(180), description: z.string().min(10).max(1_000), contentMarkdown: z.string().min(20).max(50_000), scope: z.enum(["company", "department", "agent", "project"]), scopeRef: z.string().max(100).nullable() });
+const agentPolicyInput = z.object({ runtimeType: z.enum(["deterministic", "openai_responses", "codex_cli", "http"]), model: z.string().max(120).nullable(), wakeIntervalSeconds: z.number().int().min(60).max(86_400), maxRuntimeSeconds: z.number().int().min(30).max(7_200), maxMonthlyCents: z.number().int().min(0), estimatedRunCents: z.number().int().min(0).max(1_000_000), allowedTools: z.array(z.enum(["filesystem", "git", "test", "web"])).max(8), status: z.enum(["active", "paused"]) });
+const goalInput = z.object({ title: z.string().min(3).max(180), description: z.string().min(10).max(5_000), acceptanceCriteria: z.array(z.string().min(3).max(1_000)).min(1).max(30), ownerAgentId: z.string().uuid().nullable().default(null), parentGoalId: z.string().uuid().nullable().default(null), targetAt: z.string().datetime().nullable().default(null) });
+const projectInput = z.object({ goalId: z.string().uuid().nullable().default(null), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().min(3).max(180), description: z.string().max(5_000).default(""), workspacePath: z.string().max(1_000).nullable().default(null) });
+const issueInput = z.object({ projectId: z.string().uuid().nullable().default(null), goalId: z.string().uuid().nullable().default(null), parentIssueId: z.string().uuid().nullable().default(null), assigneeAgentId: z.string().uuid().nullable().default(null), title: z.string().min(3).max(180), description: z.string().min(10).max(10_000), acceptanceCriteria: z.array(z.string().min(3).max(1_000)).max(30).default([]), priority: z.number().int().min(1).max(5).default(3) });
+const issueStatusInput = z.object({ status: z.enum(["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed"]), comment: z.string().min(3).max(5_000).optional() });
+const goalStatusInput = z.object({ status: z.enum(["draft", "active", "paused", "achieved", "cancelled"]), comment: z.string().min(3).max(5_000) });
+
+export function createApp(pool: pg.Pool): express.Express {
+  const app = express();
+  app.use(express.json({ limit: "256kb" }));
+
+  app.get("/api/health", async (_request, response) => {
+    await pool.query("SELECT 1");
+    response.json({ ok: true, now: new Date().toISOString() });
+  });
+
+  app.get("/api/dashboard", async (_request, response) => {
+    const [company, agents, tasks, proposals, runs] = await Promise.all([
+      pool.query("SELECT id, name, mission FROM companies WHERE id = $1", [COMPANY_ID]),
+      pool.query("SELECT id, slug, name, role, status, wake_interval_seconds AS \"wakeIntervalSeconds\", last_heartbeat_at AS \"lastHeartbeatAt\" FROM agents WHERE company_id = $1 ORDER BY role", [COMPANY_ID]),
+      pool.query("SELECT status, count(*)::int AS count FROM tasks WHERE company_id = $1 GROUP BY status", [COMPANY_ID]),
+      pool.query("SELECT count(*)::int AS count FROM memory_proposals WHERE company_id = $1 AND status = 'pending'", [COMPANY_ID]),
+      pool.query("SELECT id, agent_id AS \"agentId\", status, summary, error_message AS \"errorMessage\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM heartbeat_runs WHERE company_id = $1 ORDER BY started_at DESC LIMIT 12", [COMPANY_ID])
+    ]);
+    response.json({ company: company.rows[0], agents: agents.rows, taskCounts: tasks.rows, pendingMemoryProposals: proposals.rows[0]?.count ?? 0, recentRuns: runs.rows });
+  });
+
+  app.get("/api/goals", async (_request, response) => {
+    const result = await pool.query("SELECT g.id, g.parent_goal_id AS \"parentGoalId\", g.title, g.description, g.acceptance_criteria AS \"acceptanceCriteria\", g.status, g.target_at AS \"targetAt\", g.updated_at AS \"updatedAt\", a.name AS \"ownerName\", (SELECT count(*)::int FROM issues i WHERE i.goal_id = g.id) AS \"issueCount\", (SELECT count(*)::int FROM issues i WHERE i.goal_id = g.id AND i.status = 'done') AS \"doneIssueCount\", (SELECT count(*)::int FROM work_products wp JOIN issues i ON i.id = wp.issue_id WHERE i.goal_id = g.id) AS \"workProductCount\" FROM goals g LEFT JOIN agents a ON a.id = g.owner_agent_id WHERE g.company_id = $1 ORDER BY g.status, g.updated_at DESC", [COMPANY_ID]);
+    response.json(result.rows);
+  });
+  app.post("/api/goals", async (request, response) => {
+    const input = goalInput.parse(request.body);
+    if (input.ownerAgentId) await assertAgent(pool, input.ownerAgentId);
+    const result = await pool.query("INSERT INTO goals (company_id, parent_goal_id, title, description, acceptance_criteria, owner_agent_id, target_at) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, title, status", [COMPANY_ID, input.parentGoalId, input.title, input.description, JSON.stringify(input.acceptanceCriteria), input.ownerAgentId, input.targetAt]);
+    await activity(pool, null, "human", null, "goal.created", { goalId: result.rows[0].id }); response.status(201).json(result.rows[0]);
+  });
+  app.patch("/api/goals/:id/status", async (request, response) => {
+    const input = goalStatusInput.parse(request.body);
+    if (input.status === "achieved") {
+      const evidence = await pool.query<{ total: number; done: number; products: number }>("SELECT count(i.id)::int AS total, count(i.id) FILTER (WHERE i.status = 'done')::int AS done, (SELECT count(*)::int FROM work_products wp JOIN issues wi ON wi.id = wp.issue_id WHERE wi.goal_id = $1) AS products FROM issues i WHERE i.goal_id = $1", [request.params.id]);
+      const row = evidence.rows[0];
+      if (!row || row.total === 0 || row.total !== row.done || row.products === 0) return response.status(409).json({ error: "목표를 달성 처리하려면 연결된 모든 Issue가 완료되고 검증 산출물이 하나 이상 있어야 합니다." });
+    }
+    const result = await pool.query("UPDATE goals SET status = $1 WHERE id = $2 AND company_id = $3 RETURNING id, title, status", [input.status, request.params.id, COMPANY_ID]);
+    if (!result.rowCount) return response.status(404).json({ error: "목표를 찾을 수 없습니다." });
+    await audit(pool, "human", null, "goal.status.changed", { goalId: request.params.id, status: input.status, comment: input.comment });
+    response.json(result.rows[0]);
+  });
+  app.get("/api/projects", async (_request, response) => {
+    const result = await pool.query("SELECT p.id, p.goal_id AS \"goalId\", p.slug, p.name, p.description, p.status, p.workspace_path AS \"workspacePath\", p.updated_at AS \"updatedAt\", g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.company_id = $1 ORDER BY p.updated_at DESC", [COMPANY_ID]);
+    response.json(result.rows);
+  });
+  app.post("/api/projects", async (request, response) => {
+    const input = projectInput.parse(request.body);
+    const result = await pool.query("INSERT INTO projects (company_id, goal_id, slug, name, description, workspace_path) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, slug, name, status", [COMPANY_ID, input.goalId, input.slug, input.name, input.description, input.workspacePath]);
+    await activity(pool, null, "human", null, "project.created", { projectId: result.rows[0].id }); response.status(201).json(result.rows[0]);
+  });
+  app.get("/api/issues", async (request, response) => {
+    const projectId = z.string().uuid().optional().parse(request.query.projectId);
+    const result = await pool.query(`SELECT i.id, i.identifier, i.project_id AS "projectId", i.goal_id AS "goalId", i.parent_issue_id AS "parentIssueId", i.assignee_agent_id AS "assigneeAgentId", i.title, i.description, i.acceptance_criteria AS "acceptanceCriteria", i.status, i.priority, i.status_version AS "statusVersion", i.updated_at AS "updatedAt", a.name AS "assigneeName", p.name AS "projectName", g.title AS "goalTitle", (SELECT count(*)::int FROM issue_dependencies d JOIN issues b ON b.id = d.blocker_issue_id WHERE d.issue_id = i.id AND b.status <> 'done') AS "openBlockerCount" FROM issues i LEFT JOIN agents a ON a.id = i.assignee_agent_id LEFT JOIN projects p ON p.id = i.project_id LEFT JOIN goals g ON g.id = i.goal_id WHERE i.company_id = $1 ${projectId ? "AND i.project_id = $2" : ""} ORDER BY i.priority, i.updated_at DESC`, projectId ? [COMPANY_ID, projectId] : [COMPANY_ID]);
+    response.json(result.rows);
+  });
+  app.post("/api/issues", async (request, response) => {
+    const input = issueInput.parse(request.body);
+    if (input.assigneeAgentId) await assertAgent(pool, input.assigneeAgentId);
+    if (input.goalId) {
+      const goal = await pool.query<{ status: string }>("SELECT status FROM goals WHERE id = $1 AND company_id = $2", [input.goalId, COMPANY_ID]);
+      if (!goal.rowCount) return response.status(404).json({ error: "연결할 목표를 찾을 수 없습니다." });
+      if (goal.rows[0]?.status === "achieved" || goal.rows[0]?.status === "cancelled") return response.status(409).json({ error: "달성 또는 취소된 목표에는 새 Issue를 추가할 수 없습니다. 새 목표를 생성하거나 목표를 재개해야 합니다." });
+    }
+    const result = await withTransaction(pool, async (client) => {
+      const number = await client.query<{ next: number }>("SELECT COALESCE(MAX((regexp_match(identifier, '^R2-([0-9]+)$'))[1]::int), 0) + 1 AS next FROM issues WHERE company_id = $1", [COMPANY_ID]);
+      return client.query("INSERT INTO issues (company_id, project_id, goal_id, parent_issue_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id, identifier, title, status", [COMPANY_ID, input.projectId, input.goalId, input.parentIssueId, input.assigneeAgentId, `R2-${number.rows[0]?.next ?? 1}`, input.title, input.description, JSON.stringify(input.acceptanceCriteria), input.priority]);
+    });
+    await activity(pool, result.rows[0].id, "human", null, "issue.created", { identifier: result.rows[0].identifier }); response.status(201).json(result.rows[0]);
+  });
+  app.patch("/api/issues/:id/status", async (request, response) => {
+    const input = issueStatusInput.parse(request.body);
+    if (["in_progress", "in_review", "done", "needs_approval"].includes(input.status)) {
+      const blockers = await pool.query("SELECT count(*)::int AS count FROM issue_dependencies d JOIN issues b ON b.id = d.blocker_issue_id WHERE d.issue_id = $1 AND b.status <> 'done'", [request.params.id]);
+      if ((blockers.rows[0]?.count ?? 0) > 0) return response.status(409).json({ error: "완료되지 않은 차단 이슈가 있어 상태를 전환할 수 없습니다." });
+    }
+    const result = await pool.query("UPDATE issues SET status = $1::task_status, status_version = status_version + 1, closed_at = CASE WHEN $1::task_status = 'done' THEN now() ELSE NULL END WHERE id = $2 AND company_id = $3 RETURNING id, identifier, status", [input.status, request.params.id, COMPANY_ID]);
+    if (!result.rowCount) return response.status(404).json({ error: "이슈를 찾을 수 없습니다." });
+    if (input.comment) await pool.query("INSERT INTO issue_comments (issue_id, actor_type, body_markdown) VALUES ($1, 'human', $2)", [request.params.id, input.comment]);
+    await activity(pool, request.params.id, "human", null, "issue.status.changed", { status: input.status }); response.json(result.rows[0]);
+  });
+  app.post("/api/issues/:id/dependencies", async (request, response) => {
+    const blockerIssueId = z.object({ blockerIssueId: z.string().uuid() }).parse(request.body).blockerIssueId;
+    if (blockerIssueId === request.params.id) return response.status(400).json({ error: "자기 자신을 차단 이슈로 지정할 수 없습니다." });
+    await pool.query("INSERT INTO issue_dependencies (issue_id, blocker_issue_id) SELECT i.id, $1 FROM issues i WHERE i.id = $2 AND i.company_id = $3 ON CONFLICT DO NOTHING", [blockerIssueId, request.params.id, COMPANY_ID]);
+    await activity(pool, request.params.id, "human", null, "issue.dependency.added", { blockerIssueId }); response.status(204).end();
+  });
+  app.get("/api/issues/:id/activity", async (request, response) => {
+    const [comments, events, products, checkpoints, runs] = await Promise.all([
+      pool.query("SELECT id, actor_type AS \"actorType\", body_markdown AS \"bodyMarkdown\", created_at AS \"createdAt\" FROM issue_comments WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
+      pool.query("SELECT id, actor_type AS \"actorType\", event_type AS \"eventType\", payload, created_at AS \"createdAt\" FROM activity_events WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
+      pool.query("SELECT id, kind, title, reference, verification, created_at AS \"createdAt\" FROM work_products WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
+      pool.query("SELECT id, summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
+      pool.query("SELECT id, status, summary, error_message AS \"errorMessage\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 20", [request.params.id])
+    ]); response.json({ comments: comments.rows, events: events.rows, workProducts: products.rows, checkpoints: checkpoints.rows, runs: runs.rows });
+  });
+
+  app.get("/api/agents", async (_request, response) => {
+    const result = await pool.query("SELECT id, slug, name, role, runtime_type AS \"runtimeType\", model, wake_interval_seconds AS \"wakeIntervalSeconds\", max_runtime_seconds AS \"maxRuntimeSeconds\", max_monthly_cents AS \"maxMonthlyCents\", monthly_spend_cents AS \"monthlySpendCents\", estimated_run_cents AS \"estimatedRunCents\", allowed_tools AS \"allowedTools\", workspace_path AS \"workspacePath\", status FROM agents WHERE company_id = $1 ORDER BY role", [COMPANY_ID]);
+    response.json(result.rows);
+  });
+
+  app.patch("/api/agents/:id/policy", async (request, response) => {
+    const input = agentPolicyInput.parse(request.body);
+    const result = await pool.query("UPDATE agents SET runtime_type = $1, model = $2, wake_interval_seconds = $3, max_runtime_seconds = $4, max_monthly_cents = $5, estimated_run_cents = $6, allowed_tools = $7, status = $8 WHERE id = $9 AND company_id = $10 RETURNING id, runtime_type AS \"runtimeType\", model, status", [input.runtimeType, input.model, input.wakeIntervalSeconds, input.maxRuntimeSeconds, input.maxMonthlyCents, input.estimatedRunCents, JSON.stringify(input.allowedTools), input.status, request.params.id, COMPANY_ID]);
+    if (!result.rowCount) return response.status(404).json({ error: "직원을 찾을 수 없습니다." });
+    await audit(pool, "human", null, "agent.policy.updated", { agentId: request.params.id, runtimeType: input.runtimeType, allowedTools: input.allowedTools });
+    response.json(result.rows[0]);
+  });
+
+  app.post("/api/agents/:id/wake", async (request, response) => {
+    const result = await pool.query("UPDATE agents SET last_heartbeat_at = NULL, status = 'active' WHERE id = $1 AND company_id = $2 RETURNING id, name", [request.params.id, COMPANY_ID]);
+    if (!result.rowCount) return response.status(404).json({ error: "직원을 찾을 수 없습니다." });
+    await audit(pool, "human", null, "agent.wake.requested", { agentId: request.params.id });
+    response.status(202).json(result.rows[0]);
+  });
+
+  app.get("/api/tasks", async (request, response) => {
+    const status = typeof request.query.status === "string" ? request.query.status : undefined;
+    const result = await pool.query(
+      `SELECT t.id, t.title, t.objective, t.next_action AS "nextAction", t.status, t.priority, t.updated_at AS "updatedAt",
+              a.id AS "ownerAgentId", a.name AS "ownerName", a.role AS "ownerRole"
+       FROM tasks t LEFT JOIN agents a ON a.id = t.owner_agent_id
+       WHERE t.company_id = $1 ${status ? "AND t.status = $2" : ""}
+       ORDER BY t.priority ASC, t.updated_at DESC`,
+      status ? [COMPANY_ID, status] : [COMPANY_ID]
+    );
+    response.json(result.rows);
+  });
+
+  app.post("/api/tasks", async (request, response) => {
+    const input = taskInput.parse(request.body);
+    if (input.ownerAgentId) await assertAgent(pool, input.ownerAgentId);
+    const result = await pool.query(
+      `INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, priority)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, title, objective, next_action AS "nextAction", status, priority, updated_at AS "updatedAt"`,
+      [COMPANY_ID, input.ownerAgentId, input.title, input.objective, input.nextAction, input.priority]
+    );
+    await audit(pool, "human", null, "task.created", { taskId: result.rows[0].id });
+    response.status(201).json(result.rows[0]);
+  });
+
+  app.patch("/api/tasks/:id", async (request, response) => {
+    const input = taskStatusInput.parse(request.body);
+    const result = await pool.query(
+      `UPDATE tasks SET status = $1, next_action = $2 WHERE id = $3 AND company_id = $4
+       RETURNING id, status, next_action AS "nextAction", updated_at AS "updatedAt"`,
+      [input.status, input.nextAction, request.params.id, COMPANY_ID]
+    );
+    if (!result.rowCount) return response.status(404).json({ error: "업무를 찾을 수 없습니다." });
+    await audit(pool, "human", null, "task.updated", { taskId: request.params.id, status: input.status });
+    response.json(result.rows[0]);
+  });
+
+  app.get("/api/wiki", async (_request, response) => {
+    const result = await pool.query("SELECT id, path, title, body_markdown AS \"bodyMarkdown\", category, scope, scope_ref AS \"scopeRef\", tags, authority, expires_at AS \"expiresAt\", source, version, updated_at AS \"updatedAt\" FROM wiki_pages WHERE company_id = $1 AND status = 'approved' ORDER BY path", [COMPANY_ID]);
+    response.json(result.rows);
+  });
+
+  app.post("/api/wiki", async (request, response) => {
+    const input = wikiInput.parse(request.body);
+    const result = await pool.query(
+      `INSERT INTO wiki_pages (company_id, path, title, body_markdown, category, scope, scope_ref, tags, authority, expires_at, source)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       ON CONFLICT (company_id, path) DO UPDATE SET title = EXCLUDED.title, body_markdown = EXCLUDED.body_markdown, category = EXCLUDED.category, scope = EXCLUDED.scope, scope_ref = EXCLUDED.scope_ref, tags = EXCLUDED.tags, authority = EXCLUDED.authority, expires_at = EXCLUDED.expires_at, source = EXCLUDED.source, version = wiki_pages.version + 1
+       RETURNING id, path, title, body_markdown AS "bodyMarkdown", category, scope, scope_ref AS "scopeRef", tags, authority, expires_at AS "expiresAt", source, version, updated_at AS "updatedAt"`,
+      [COMPANY_ID, input.path, input.title, input.bodyMarkdown, input.category, input.scope, input.scopeRef, JSON.stringify(input.tags), input.authority, input.expiresAt, input.source]
+    );
+    await audit(pool, "human", null, "wiki.upserted", { path: input.path });
+    response.status(201).json(result.rows[0]);
+  });
+
+  app.get("/api/memory-proposals", async (_request, response) => {
+    const result = await pool.query(
+      `SELECT m.id, m.title, m.claim, m.evidence, m.reuse_when AS "reuseWhen", m.confidence::float AS confidence, m.status, m.created_at AS "createdAt", a.name AS "agentName", t.title AS "taskTitle"
+       FROM memory_proposals m JOIN agents a ON a.id = m.source_agent_id LEFT JOIN tasks t ON t.id = m.task_id
+       WHERE m.company_id = $1 ORDER BY CASE m.status WHEN 'pending' THEN 0 ELSE 1 END, m.created_at DESC`, [COMPANY_ID]
+    );
+    response.json(result.rows);
+  });
+
+  app.get("/api/skills", async (_request, response) => {
+    const result = await pool.query("SELECT id, slug, title, description, content_markdown AS \"contentMarkdown\", scope, scope_ref AS \"scopeRef\", version, status, source, updated_at AS \"updatedAt\" FROM skills WHERE company_id = $1 ORDER BY status, slug, version DESC", [COMPANY_ID]);
+    response.json(result.rows);
+  });
+
+  app.get("/api/checkpoints", async (request, response) => {
+    const taskId = z.string().uuid().optional().parse(request.query.taskId);
+    const result = await pool.query(
+      `SELECT c.id, c.task_id AS "taskId", c.summary, c.artifacts, c.verification, c.blockers, c.next_action AS "nextAction", c.created_at AS "createdAt", a.name AS "agentName", t.title AS "taskTitle"
+       FROM task_checkpoints c JOIN agents a ON a.id = c.agent_id JOIN tasks t ON t.id = c.task_id
+       WHERE t.company_id = $1 ${taskId ? "AND c.task_id = $2" : ""} ORDER BY c.created_at DESC LIMIT 100`, taskId ? [COMPANY_ID, taskId] : [COMPANY_ID]
+    );
+    response.json(result.rows);
+  });
+
+  app.get("/api/approvals", async (_request, response) => {
+    const result = await pool.query("SELECT id, task_id AS \"taskId\", kind, payload, status, decision_note AS \"decisionNote\", created_at AS \"createdAt\" FROM approvals WHERE company_id = $1 ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC", [COMPANY_ID]);
+    response.json(result.rows);
+  });
+
+  app.post("/api/approvals/:id/:decision", async (request, response) => {
+    const decision = z.enum(["approve", "reject"]).parse(request.params.decision);
+    const input = decisionInput.parse(request.body);
+    const status = decision === "approve" ? "approved" : "rejected";
+    const result = await pool.query("UPDATE approvals SET status = $1, decision_note = $2, decided_at = now() WHERE id = $3 AND company_id = $4 AND status = 'pending' RETURNING id, kind, task_id AS \"taskId\"", [status, input.decisionNote, request.params.id, COMPANY_ID]);
+    if (!result.rowCount) return response.status(404).json({ error: "검토 대기 승인을 찾을 수 없습니다." });
+    const approval = result.rows[0];
+    if (approval.taskId && approval.kind === "task_completion" && decision === "approve") await pool.query("UPDATE tasks SET status = 'done' WHERE id = $1", [approval.taskId]);
+    await audit(pool, "human", null, `approval.${status}`, { approvalId: approval.id });
+    response.json({ ...approval, status });
+  });
+
+  app.post("/api/skills", async (request, response) => {
+    const input = skillInput.parse(request.body);
+    const result = await withTransaction(pool, async (client) => {
+      // 같은 스킬의 새 제안은 이전 승인본을 수정하지 않아, 실행 중인 직원의 재현성을 보존한다.
+      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`${COMPANY_ID}:${input.slug}`]);
+      return client.query("INSERT INTO skills (company_id, slug, title, description, content_markdown, scope, scope_ref, source, version) VALUES ($1, $2, $3, $4, $5, $6, $7, 'human', (SELECT COALESCE(MAX(version), 0) + 1 FROM skills WHERE company_id = $1 AND slug = $2)) RETURNING id, slug, title, version, status", [COMPANY_ID, input.slug, input.title, input.description, input.contentMarkdown, input.scope, input.scopeRef]);
+    });
+    await audit(pool, "human", null, "skill.proposed", { skillId: result.rows[0].id });
+    response.status(201).json(result.rows[0]);
+  });
+
+  app.post("/api/skills/:id/approve", async (request, response) => {
+    const input = decisionInput.parse(request.body);
+    const result = await pool.query("UPDATE skills SET status = 'approved' WHERE id = $1 AND company_id = $2 AND status = 'pending' RETURNING id, slug, status", [request.params.id, COMPANY_ID]);
+    if (!result.rowCount) return response.status(404).json({ error: "검토 대기 스킬을 찾을 수 없습니다." });
+    await audit(pool, "human", null, "skill.approved", { skillId: request.params.id, note: input.decisionNote });
+    response.json(result.rows[0]);
+  });
+
+  app.post("/api/agents/:agentId/skills/:skillId", async (request, response) => {
+    const agentId = z.string().uuid().parse(request.params.agentId); const skillId = z.string().uuid().parse(request.params.skillId);
+    const input = z.object({ required: z.boolean().default(false), enabled: z.boolean().default(true) }).parse(request.body);
+    await assertAgent(pool, agentId);
+    const skill = await pool.query("SELECT 1 FROM skills WHERE id = $1 AND company_id = $2 AND status = 'approved'", [skillId, COMPANY_ID]);
+    if (!skill.rowCount) return response.status(400).json({ error: "승인된 스킬만 배정할 수 있습니다." });
+    await pool.query("INSERT INTO agent_skill_assignments (agent_id, skill_id, required, enabled) VALUES ($1, $2, $3, $4) ON CONFLICT (agent_id, skill_id) DO UPDATE SET required = EXCLUDED.required, enabled = EXCLUDED.enabled", [agentId, skillId, input.required, input.enabled]);
+    await audit(pool, "human", null, "skill.assigned", { agentId, skillId, required: input.required });
+    response.status(204).end();
+  });
+
+  app.post("/api/memory-proposals/:id/approve", async (request, response) => {
+    const input = decisionInput.parse(request.body);
+    const proposal = await pool.query("SELECT * FROM memory_proposals WHERE id = $1 AND company_id = $2 AND status = 'pending'", [request.params.id, COMPANY_ID]);
+    if (!proposal.rowCount) return response.status(404).json({ error: "검토 대기 기억 후보를 찾을 수 없습니다." });
+    const item = proposal.rows[0];
+    await pool.query("UPDATE memory_proposals SET status = 'approved', decision_note = $1, decided_at = now() WHERE id = $2", [input.decisionNote, item.id]);
+    const path = `company/knowledge/${slug(item.title)}-${item.id.slice(0, 8)}`;
+    await pool.query(
+      `INSERT INTO wiki_pages (company_id, path, title, body_markdown, category, source, source_agent_id)
+       VALUES ($1, $2, $3, $4, 'knowledge', 'approved_agent', $5)`,
+      [COMPANY_ID, path, item.title, renderKnowledge(item), item.source_agent_id]
+    );
+    await audit(pool, "human", null, "memory.approved", { proposalId: item.id, path });
+    response.json({ id: item.id, status: "approved", path });
+  });
+
+  app.post("/api/memory-proposals/:id/reject", async (request, response) => {
+    const input = decisionInput.parse(request.body);
+    const result = await pool.query("UPDATE memory_proposals SET status = 'rejected', decision_note = $1, decided_at = now() WHERE id = $2 AND company_id = $3 AND status = 'pending' RETURNING id", [input.decisionNote, request.params.id, COMPANY_ID]);
+    if (!result.rowCount) return response.status(404).json({ error: "검토 대기 기억 후보를 찾을 수 없습니다." });
+    await audit(pool, "human", null, "memory.rejected", { proposalId: request.params.id });
+    response.json({ id: request.params.id, status: "rejected" });
+  });
+
+  app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
+    if (error instanceof z.ZodError) return response.status(400).json({ error: "입력 형식이 올바르지 않습니다.", details: error.issues });
+    console.error(error);
+    response.status(500).json({ error: "서버 오류가 발생했습니다." });
+  });
+  return app;
+}
+
+async function assertAgent(pool: pg.Pool, agentId: string): Promise<void> {
+  const result = await pool.query("SELECT 1 FROM agents WHERE id = $1 AND company_id = $2", [agentId, COMPANY_ID]);
+  if (!result.rowCount) throw new Error("해당 회사의 직원을 찾을 수 없습니다.");
+}
+
+async function audit(pool: pg.Pool, actorType: "human" | "agent" | "system", actorId: string | null, eventType: string, payload: object): Promise<void> {
+  await pool.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, $3, $4, $5)", [COMPANY_ID, actorType, actorId, eventType, JSON.stringify(payload)]);
+}
+async function activity(pool: pg.Pool, issueId: string | null, actorType: "human" | "agent" | "system", actorId: string | null, eventType: string, payload: object): Promise<void> {
+  await pool.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, $3, $4, $5, $6)", [COMPANY_ID, issueId, actorType, actorId, eventType, JSON.stringify(payload)]);
+}
+
+function slug(value: string): string { return value.toLocaleLowerCase("ko-KR").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/(^-|-$)/g, "").slice(0, 64) || randomUUID(); }
+function renderKnowledge(item: Record<string, unknown>): string { return `# ${item.title}\n\n## 주장\n\n${item.claim}\n\n## 근거\n\n${item.evidence}\n\n## 재사용 조건\n\n${item.reuse_when}\n`; }

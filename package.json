@@ -1,0 +1,38 @@
+{
+  "name": "r2studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k \"npm:api\" \"npm:worker\" \"npm:web\"",
+    "api": "tsx src/server/index.ts",
+    "worker": "tsx src/worker/index.ts",
+    "db:migrate": "tsx src/server/migrate.ts",
+    "web": "vite --config web/vite.config.ts",
+    "start": "npm run dev",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p web/tsconfig.json",
+    "build": "vite build --config web/vite.config.ts",
+    "test": "tsx --test test/*.test.ts"
+    ,"test:integration": "R2STUDIO_API_URL=${R2STUDIO_API_URL:-http://localhost:3001} DATABASE_URL=${DATABASE_URL:-postgresql://r2studio:r2studio@localhost:5432/r2studio} tsx --test test/integration.test.ts"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^25.0.0",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.5",
+    "@vitejs/plugin-react": "^6.1.1",
+    "concurrently": "^10.0.5",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "vite": "^8.2.2"
+  },
+  "dependencies": {
+    "express": "^5.2.1",
+    "openai": "^7.8.0",
+    "pg": "^8.23.0",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8",
+    "zod": "^4.4.3"
+  }
+}

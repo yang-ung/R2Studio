@@ -1,0 +1,35 @@
+export interface WikiContext { path: string; title: string; bodyMarkdown: string; scope: "company" | "department" | "agent" | "project"; scopeRef: string | null; tags: string[]; authority: "policy" | "decision" | "learned" | "reference"; expiresAt: string | Date | null; updatedAt: string | Date; }
+export interface SkillContext { slug: string; title: string; description: string; contentMarkdown: string; }
+export interface CheckpointContext { summary: string; artifacts: string[]; verification: string[]; blockers: string[]; nextAction: string; createdAt: string; }
+
+const authorityWeight: Record<WikiContext["authority"], number> = { policy: 0, decision: 1, learned: 2, reference: 3 };
+
+export function selectWiki(pages: readonly WikiContext[], input: { departmentSlug: string | null; agentSlug: string; projectSlug: string; taskText: string; now?: Date }, limit = 10): WikiContext[] {
+  const now = input.now ?? new Date();
+  const terms = new Set(input.taskText.toLocaleLowerCase("ko-KR").split(/[^\p{L}\p{N}_-]+/u).filter((term) => term.length > 1));
+  return pages
+    .filter((page) => !page.expiresAt || new Date(page.expiresAt) > now)
+    .filter((page) => page.scope === "company" || (page.scope === "department" && page.scopeRef === input.departmentSlug) || (page.scope === "agent" && page.scopeRef === input.agentSlug) || (page.scope === "project" && page.scopeRef === input.projectSlug))
+    .map((page) => ({ page, score: page.tags.reduce((score, tag) => score + (terms.has(tag.toLocaleLowerCase("ko-KR")) ? 3 : 0), 0) + (page.authority === "policy" ? 100 : 0) }))
+    .sort((a, b) => authorityWeight[a.page.authority] - authorityWeight[b.page.authority] || b.score - a.score || new Date(b.page.updatedAt).getTime() - new Date(a.page.updatedAt).getTime())
+    .slice(0, limit).map(({ page }) => page);
+}
+
+export function compilePrompt(input: { companyMission: string; agent: { name: string; role: string; systemPrompt: string; departmentPolicy: string | null; allowedActions: string[]; allowedTools: string[] }; task: { title: string; objective: string; nextAction: string; status: string } | undefined; checkpoint: CheckpointContext | undefined; wiki: readonly WikiContext[]; skills: readonly SkillContext[] }): string {
+  const task = input.task ? `제목: ${input.task.title}\n목표: ${input.task.objective}\n상태: ${input.task.status}\n다음 행동: ${input.task.nextAction}` : "할당 업무 없음. 새 외부 행동을 만들지 말고 상태를 점검한다.";
+  const checkpoint = input.checkpoint ? `요약: ${input.checkpoint.summary}\n산출물: ${input.checkpoint.artifacts.join(", ") || "없음"}\n검증: ${input.checkpoint.verification.join(", ") || "없음"}\n차단: ${input.checkpoint.blockers.join(", ") || "없음"}\n다음 행동: ${input.checkpoint.nextAction}` : "이전 체크포인트 없음";
+  const wiki = input.wiki.map((page) => `### ${page.title} (${page.path})\n${page.bodyMarkdown}`).join("\n\n");
+  const skills = input.skills.map((skill) => `### ${skill.title}\n${skill.contentMarkdown}`).join("\n\n");
+  return [
+    "# 회사 미션", input.companyMission,
+    "# 직원", `${input.agent.name} / ${input.agent.role}\n${input.agent.systemPrompt}`,
+    "# 부서 정책", input.agent.departmentPolicy || "없음",
+    "# 권한", `허용 행동: ${input.agent.allowedActions.join(", ") || "없음"}\n허용 도구: ${input.agent.allowedTools.join(", ") || "없음"}\n금지: 승인 없는 외부 발송, 배포, 결제, 데이터 삭제, 권한 확대.`,
+    "# 현재 업무", task,
+    "# 이전 체크포인트", checkpoint,
+    "# 승인된 Wiki", wiki || "관련 Wiki 없음",
+    "# 적용 스킬", skills || "적용 스킬 없음",
+    "# 실행 규칙", "현재 업무가 파일 변경, 테스트, 웹 조사처럼 도구 사용을 명시하지 않으면 도구를 호출하지 말고 즉시 결과를 작성한다. 도구를 사용했다면 산출물과 검증 근거를 checkpoint에 남긴다.",
+    "# 결과 형식", "JSON 객체만 반환한다. summary에는 수행 결과와 알려진 제한을 쓴다. taskPatch에는 status와 nextAction을 쓴다. checkpoint에는 artifacts(절대 경로 또는 URL), verification(검증한 사실), blockers, nextAction을 반드시 배열/문자열로 채운다. memoryCandidates는 기억 후보가 없으면 빈 배열로 반환한다."
+  ].join("\n\n");
+}

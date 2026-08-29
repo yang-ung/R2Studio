@@ -1,0 +1,9 @@
+node_modules/
+.r2studio/
+dist/
+.env
+.env.*
+!.env.example
+web/dist/
+runtime/codex-auth/
+runtime/agents/*/codex-home/

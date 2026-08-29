@@ -1,0 +1,14 @@
+# 빌드 컨텍스트에 로컬 비밀·실행 상태·생성물을 넣지 않아 이미지와 캐시에 남는 것을 방지한다.
+.git
+.env
+.env.*
+!.env.example
+.r2studio
+node_modules
+dist
+web/dist
+coverage
+runtime/codex-auth
+runtime/agents/*/codex-home
+*.log
+.DS_Store

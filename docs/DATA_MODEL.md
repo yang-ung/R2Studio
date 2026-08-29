@@ -1,0 +1,87 @@
+# 데이터 모델
+
+## 관계 개요
+
+```text
+Company
+├─ Department ─ Agent ─ AgentSkillAssignment ─ Skill
+├─ Goal ─ Project ─ Issue ─┬─ IssueDependency
+│                          ├─ IssueComment
+│                          ├─ IssueCheckpoint
+│                          ├─ WorkProduct
+│                          └─ HeartbeatRun
+├─ Task ─ TaskCheckpoint ─ HeartbeatRun
+├─ WikiPage
+├─ MemoryProposal
+├─ Approval
+├─ ActivityEvent
+└─ AuditEvent
+```
+
+`Task`는 초기 모델, `Issue`는 Goal–Project 계층을 사용하는 현재 기본 모델이다. Worker는 실행 가능한 Issue를 먼저 선택하고 없을 때 Task를 선택한다.
+
+## 핵심 테이블
+
+| 테이블 | 책임 | 주요 불변조건 |
+|---|---|---|
+| `companies` | tenant 최상위 경계 | 현재 애플리케이션은 seed된 회사 하나만 사용 |
+| `departments` | 조직 정책 범위 | 회사 내 slug 고유 |
+| `agents` | 역할·Runtime·예산·실행 정책 | 회사 내 slug 고유, wake ≥ 60초, runtime ≤ 7200초 |
+| `goals` | 수락 조건을 가진 성과 목표 | 상태는 draft부터 achieved/cancelled까지 |
+| `projects` | workspace와 Goal 연결 | 회사 내 slug 고유 |
+| `issues` | 현재 기본 실행 단위 | 회사 내 identifier 고유, priority 1–5 |
+| `issue_dependencies` | Issue blocker 그래프 | 자기 참조 금지, pair 고유; cycle은 아직 DB에서 차단하지 않음 |
+| `heartbeat_runs` | Runtime 호출 단위 | started/succeeded/failed, 예약 비용과 대상 기록 |
+| `issue_checkpoints` | 반복 간 구조화 상태 | summary, artifacts, verification, blockers, next action |
+| `work_products` | 검토 가능한 산출물 | file/url/commit/test_report/document/other |
+| `wiki_pages` | 승인된 장기 지식 | 회사 내 path 고유, version 증가 |
+| `memory_proposals` | 에이전트가 제안한 기억 | confidence 0–1, 승인 전 Wiki에서 제외 |
+| `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능 |
+| `approvals` | 고위험/완료/예산/Skill 승인 | pending/approved/rejected |
+| `activity_events` | Issue 중심 불변 활동 기록 | actor와 payload 저장 |
+| `audit_events` | 회사 중심 상태 변경 감사 | actor와 event type 저장 |
+
+## 실행 상태
+
+Issue/Task 상태는 다음 의미로 사용한다.
+
+| 상태 | 의미 | 자동 전환 원칙 |
+|---|---|---|
+| `todo` | 실행 대기 | blocker가 없고 담당자가 활성 상태면 checkout 가능 |
+| `in_progress` | 반복 실행 중 | checkpoint마다 유지 가능 |
+| `blocked` | 외부 입력 또는 근거 부족 | blocker 해소 또는 계획 변경 후 재개 |
+| `in_review` | evidence gate 통과, 사람/Reviewer 검토 대기 | Worker가 `done` 요청을 직접 전환하는 최대 상태 |
+| `needs_approval` | 명시적 승인 필요 | 승인 결정 전 고위험 행동 금지 |
+| `done` | 사람이 완료를 확정 | Goal 집계에 반영 |
+| `failed` | 실행 실패 | 오류 분류와 재시도 정책 필요 |
+
+## 기억과 지식
+
+1. Runtime 결과가 `memory_proposals` 후보를 만든다.
+2. evidence, reuse condition, confidence가 필수이며 confidence 0.8 미만은 저장하지 않는다.
+3. 사람이 승인하면 `wiki_pages`에 `approved_agent` 출처로 승격한다.
+4. Runtime은 승인 상태, scope, authority, expiry, 관련도를 적용해 최대 12개 문서를 선택한다.
+5. 원본 대화나 모델의 비공개 추론은 장기기억으로 저장하지 않는다.
+
+## 마이그레이션
+
+`src/server/migrate.ts`는 파일명을 정렬해 한 번씩 적용하고 `schema_migrations`에 기록한다. PostgreSQL advisory lock으로 동시 실행을 직렬화하며 각 파일은 transaction 안에서 적용된다.
+
+새 마이그레이션 규칙:
+
+1. `NNN_description.sql`로 추가하고 이미 배포된 파일은 수정하지 않는다.
+2. 가능한 경우 additive change와 backfill을 분리한다.
+3. 큰 table의 lock 시간과 rollback 전략을 PR/Issue에 기록한다.
+4. schema와 API 입력·응답·테스트·이 문서를 같은 변경에서 갱신한다.
+5. 자동 down migration은 현재 없다. 운영 변경 전 backup과 수동 복구 SQL을 준비한다.
+
+## 알려진 데이터 위험
+
+- Issue identifier 생성이 `MAX + 1` 방식이므로 고동시성 생성에서 충돌할 수 있다.
+- dependency cycle 검사가 없다.
+- 월 지출 reset과 실제 공급자 비용 정산이 없다.
+- Wiki 갱신 이력은 version 숫자만 증가하고 이전 본문을 별도 보존하지 않는다.
+- 단일 회사 ID가 코드에 고정되어 다중 tenant 격리를 제공하지 않는다.
+- activity/audit/run 보존 기간과 archive 정책이 없다.
+
+이 항목의 구현 순서는 [로드맵](ROADMAP.md)을 따른다.

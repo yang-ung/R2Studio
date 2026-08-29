@@ -1,0 +1,55 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: r2studio
+      POSTGRES_PASSWORD: r2studio
+      POSTGRES_DB: r2studio
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/migrations/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
+      - ./db/seed.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U r2studio -d r2studio"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  api:
+    build:
+      context: .
+      target: api
+    environment:
+      DATABASE_URL: postgresql://r2studio:r2studio@postgres:5432/r2studio
+      PORT: 3001
+    ports: ["3001:3001"]
+    depends_on:
+      postgres: { condition: service_healthy }
+  worker:
+    build:
+      context: .
+      target: worker
+    environment:
+      DATABASE_URL: postgresql://r2studio:r2studio@postgres:5432/r2studio
+      WORKER_TICK_MS: 30000
+      LLM_RUNTIME_URL: ${LLM_RUNTIME_URL:-}
+      LLM_RUNTIME_TOKEN: ${LLM_RUNTIME_TOKEN:-}
+      R2STUDIO_API_URL: http://api:3001
+      CODEX_EXECUTABLE: codex
+      CODEX_USE_CONTAINER_SANDBOX: "true"
+    volumes:
+      - ./runtime/agents:/app/runtime/agents
+      - ${R2STUDIO_CODEX_AUTH_DIR:-./runtime/codex-auth}:/codex-auth
+    depends_on:
+      postgres: { condition: service_healthy }
+  web:
+    build:
+      context: .
+      target: web
+    environment:
+      API_PROXY_TARGET: http://api:3001
+    ports: ["5173:5173"]
+    depends_on: [api]
+volumes:
+  postgres_data:

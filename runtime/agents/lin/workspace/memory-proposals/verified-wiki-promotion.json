@@ -1,0 +1,7 @@
+{
+  "title": "검증·승인 기반 Wiki 기억 승격 원칙",
+  "claim": "실행 대화 전체를 장기기억으로 보존하지 말고, 수락 조건을 충족하는 근거로 검증되고 사람의 승인을 받은 사실·결정·절차만 원문 provenance, 유효기간, supersedes 관계, 신뢰 상태와 함께 Wiki로 승격한다. 이후 반려나 회귀가 발생하면 관련 기억의 신뢰도를 낮추고 재검토 대상으로 전환한다.",
+  "evidence": "시장조사 산출물 /app/runtime/agents/lin/workspace/market-research.md의 ‘R2Studio 차별화 기회 3개 > 2. 검증 기반 Wiki 장기기억과 자기개선 루프’와 ‘31–60일: Wiki 기억 승격과 런타임 연결’에서 도출했다. 원문은 모든 기억 항목의 provenance 보유율 100%와 사람 승인 후 반영을 검증 게이트로 제시한다. 이 설계의 기반이 된 공식 출처는 OpenAI Agents SDK 문서(https://openai.github.io/openai-agents-python/), OpenAI Agents SDK Tracing 문서(https://openai.github.io/openai-agents-python/tracing/), LangGraph Overview(https://docs.langchain.com/oss/python/langgraph/overview), LangGraph Persistence(https://docs.langchain.com/oss/python/langgraph/persistence)이며, 이들 런타임의 session·trace·checkpoint·memory 경계와 별도로 회사 차원의 승인된 장기기억 계층이 필요하다는 조사 결론을 뒷받침한다.",
+  "reuseWhen": "에이전트 실행 결과나 반복 업무의 교훈을 조직 Wiki에 장기기억으로 편입하는 정책, 데이터 모델, 승인 흐름 또는 자기교정 절차를 설계·검토할 때 재사용한다. 단, 원출처가 없거나 수락 조건 검증 및 사람 승인이 완료되지 않은 정보에는 적용해 승격하지 않는다.",
+  "confidence": 0.91
+}

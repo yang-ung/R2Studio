@@ -1,0 +1,117 @@
+# R2Studio
+
+R2Studio는 목표를 Issue로 분해하고 AI 직원이 제한된 실행 루프 안에서 작업한 뒤, 산출물과 검증 근거를 사람에게 인계하는 회사 운영 시스템이다. 대화 전문을 장기기억으로 취급하지 않고, 승인된 지식만 Wiki로 재사용한다.
+
+> 현재 단계: `0.1.0` 프로토타입. 단일 회사, 단일 Worker 프로세스, 로컬 또는 신뢰된 내부망 운영을 전제로 한다. 인증·권한 분리·프로덕션 관측성은 아직 구현되지 않았다.
+
+## 핵심 실행 모델
+
+```text
+Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
+  ↑                                  ↓
+  └──── 검증 결과에 따른 다음 반복 ────┘
+                         ↓
+                 Review / Human Gate
+                         ↓
+                 Approved Wiki Memory
+```
+
+- Worker는 기한이 된 직원을 선택하고, 해당 직원에게 할당된 실행 가능한 Issue를 원자적으로 checkout한다.
+- Runtime은 역할·업무·승인된 Wiki·승인된 Skill을 받아 구조화된 결과를 반환한다.
+- Worker는 산출물 경로, 수락 조건별 검증 근거, blocker를 검사한다.
+- 근거가 충분한 완료 요청은 자동 `done`이 아니라 `in_review`로 전환된다.
+- 근거가 없거나 blocker가 있으면 `blocked`로 전환되고 다음 행동을 checkpoint에 남긴다.
+- 기억 후보는 근거와 신뢰도 검사를 통과해도 사람이 승인하기 전에는 Wiki 컨텍스트에 포함되지 않는다.
+
+## 제공 기능
+
+- PostgreSQL 기반 회사, 직원, Goal, Project, Issue, Task, Wiki, Skill, 승인, 실행 기록 영속화
+- 직원별 heartbeat 주기, 런타임 제한, 월 예산 예약, 실행 잠금
+- OpenAI Responses, Codex CLI, HTTP JSON, 결정론적 런타임
+- Wiki 범위·태그·권위·만료·출처 기반 컨텍스트 선택
+- TaskContract와 evidence gate 기반 완료 검증
+- Issue 의존성 차단, checkpoint, work product, activity 기록
+- 기억 후보 승인·반려 및 회사 Wiki 승격
+- React 운영 대시보드와 Express REST API
+- 순차 개선을 위한 루프 엔지니어링 운영 규약
+
+## 빠른 시작
+
+필수 조건은 Docker Desktop/OrbStack 또는 Node.js 25와 PostgreSQL 17이다.
+
+```bash
+cp .env.example .env
+docker compose up --build
+```
+
+- 대시보드: `http://localhost:5173`
+- API 상태: `http://localhost:3001/api/health`
+
+로컬 개발:
+
+```bash
+cp .env.example .env
+docker compose up -d postgres
+npm ci
+npm run db:migrate
+npm run dev
+```
+
+실제 모델 없이 데이터 흐름을 확인하려면 직원의 `runtimeType`을 `deterministic`으로 지정한다. 실제 런타임 설정은 [운영 가이드](docs/OPERATIONS.md#런타임-설정)를 따른다.
+
+## 검증
+
+```bash
+npm run typecheck
+npm test
+npm run build
+docker compose config --quiet
+```
+
+PostgreSQL과 API를 실행한 상태에서는 다음 통합 검증을 추가한다.
+
+```bash
+npm run test:integration
+```
+
+## 문서 지도
+
+| 문서 | 대상 | 내용 |
+|---|---|---|
+| [아키텍처](docs/ARCHITECTURE.md) | 설계자 | 컴포넌트, 경계, 실행·기억 흐름, 현재 제약 |
+| [API](docs/API.md) | 클라이언트 개발자 | endpoint, 입력 계약, 상태·오류 규칙 |
+| [데이터 모델](docs/DATA_MODEL.md) | 백엔드/운영자 | 테이블 관계, 불변조건, 마이그레이션 |
+| [운영 가이드](docs/OPERATIONS.md) | 운영자 | 기동, 런타임, 예산, 장애 대응, 백업 |
+| [개발 가이드](docs/DEVELOPMENT.md) | 기여자 | 변경 절차, 테스트, 문서 동기화 기준 |
+| [루프 엔지니어링](docs/LOOP_ENGINEERING.md) | 에이전트/설계자 | 반복 실행 계약, 종료·정체·승인·평가 규칙 |
+| [구현 로드맵](docs/ROADMAP.md) | 제품/기술 책임자 | 구현 필요 항목, 우선순위, 완료 정의 |
+| [보안 모델](docs/SECURITY.md) | 운영/보안 담당자 | 신뢰 경계, 위협, 배포 전 필수 통제 |
+| [TaskContract v0.1](docs/TASK_CONTRACT_V0.1.md) | Runtime 구현자 | 구조화된 업무 결과 계약 |
+| [Paperclip 참조](docs/PAPERCLIP_ADOPTION.md) | 설계자 | 채택한 도메인 경계와 출처 |
+
+## 저장소 구조
+
+```text
+db/migrations/       순차 PostgreSQL 마이그레이션
+db/seed.sql          기본 회사, 직원, 정책 Wiki
+docs/                설계·운영·개발 문서
+runtime/             직원별 workspace 예시와 실행 상태
+schemas/             Runtime JSON Schema
+src/server/          Express API, DB 연결, 마이그레이션 실행기
+src/worker/          scheduler, runtime adapter, prompt, evidence gate
+test/                단위·통합 테스트
+web/                 React/Vite 운영 대시보드
+```
+
+## 현재 범위와 비범위
+
+현재 구현은 내부 프로토타입용이다. 다음 기능은 제공하지 않는다.
+
+- 사용자 인증, tenant별 권한, 네트워크 경계
+- 외부 발송·배포·결제·삭제 도구
+- 공급자 실제 청구액 정산
+- 분산 scheduler, queue, 고가용성
+- 자동 rollback, backup scheduler, telemetry backend
+- OpenAPI 자동 생성과 SDK
+
+구현 순서는 [로드맵](docs/ROADMAP.md)을 기준으로 하며, 자율 반복 작업은 [루프 엔지니어링 규약](docs/LOOP_ENGINEERING.md)을 반드시 적용한다.

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://r2studio.local/schemas/task-contract-v0.1.json",
+  "title": "R2Studio TaskContract v0.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["objective", "policy", "allowedTools", "acceptanceCriteria", "result"],
+  "properties": {
+    "objective": { "type": "string", "minLength": 1 },
+    "policy": { "type": "string" },
+    "allowedTools": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+    "acceptanceCriteria": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary", "status", "artifacts", "verification", "blockers", "nextAction"],
+      "properties": {
+        "summary": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed"] },
+        "artifacts": { "type": "array", "items": { "type": "string", "pattern": "^(https://|/)" } },
+        "verification": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "blockers": { "type": "array", "items": { "type": "string" } },
+        "nextAction": { "type": "string", "minLength": 1 }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "result": { "properties": { "status": { "const": "done" } } } } },
+      "then": { "properties": { "result": { "properties": { "artifacts": { "minItems": 1 }, "verification": { "minItems": 1 }, "blockers": { "maxItems": 0 } } } } }
+    }
+  ]
+}
