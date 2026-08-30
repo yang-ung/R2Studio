@@ -100,10 +100,6 @@ export function App(): ReactElement {
   };
 
   const refresh = async (): Promise<void> => {
-    if (!access.token) {
-      setError("API 액세스 토큰을 입력하세요.");
-      return;
-    }
     try {
       const sessionData = await get<CurrentSession>("/api/session");
       const capabilities = capabilitiesFor(sessionData.role);
@@ -144,7 +140,6 @@ export function App(): ReactElement {
     }
   };
   useEffect(() => {
-    if (!access.token) return;
     void refresh();
     const id = setInterval(() => void refresh(), 10_000);
     return () => clearInterval(id);
@@ -161,7 +156,7 @@ export function App(): ReactElement {
     }
   };
 
-  if (!dashboard) return <main className="loading"><h1>R2Studio 접속 설정</h1><p>이 브라우저 세션에서만 사용할 API 액세스 토큰을 입력하세요.</p><ApiAccessForm access={access} onSave={saveAccess} submitLabel="연결" />{access.token && !error && <p>회사 데이터를 불러오는 중…</p>}{error && <div className="error">{error}</div>}</main>;
+  if (!dashboard) return <PasswordLogin onLoggedIn={refresh} error={error} />;
   return <main>
     <header><div><span className="eyebrow">AI COMPANY OS</span><h1>{dashboard.company.name}</h1><p>{dashboard.company.mission}</p></div><div className="actions">{session && <span className="badge">권한: {session.role}</span>}<button className="secondary" onClick={() => setModal("access")}>접속 설정</button><button className="secondary" onClick={() => void refresh()}>새로고침</button></div></header>
     {error && <div className="error">{error}</div>}
@@ -536,6 +531,27 @@ function apiRequestHeaders(headers?: HeadersInit): Headers {
   if (access.token) requestHeaders.set("authorization", `Bearer ${access.token}`);
   if (access.companyId) requestHeaders.set("x-r2-company-id", access.companyId);
   return requestHeaders;
+}
+
+function PasswordLogin({ onLoggedIn, error }: { onLoggedIn: () => Promise<void>; error: string | null }): ReactElement {
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const submit = async (): Promise<void> => {
+    setSubmitting(true);
+    setMessage(null);
+    try {
+      const response = await fetch("/api/access/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password }) });
+      if (!response.ok) throw await responseError(response);
+      setPassword("");
+      await onLoggedIn();
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : "로그인하지 못했습니다.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+  return <main className="loading"><h1>R2Studio</h1><p>비밀번호를 입력해 접속하세요.</p><form onSubmit={(event) => { event.preventDefault(); void submit(); }}><input autoFocus required type="password" autoComplete="current-password" placeholder="비밀번호" value={password} onChange={(event) => setPassword(event.target.value)} /><button disabled={submitting}>{submitting ? "확인 중…" : "접속"}</button></form>{message && <div className="error">{message}</div>}{error && error !== "유효한 Bearer 인증 토큰이 필요합니다." && <div className="error">{error}</div>}</main>;
 }
 
 async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
 import type pg from "pg";
 import { z } from "zod";
@@ -55,6 +55,8 @@ const goalStatusInput = z.object({ status: z.enum(["draft", "active", "paused", 
 
 const requestAuthStorage = new AsyncLocalStorage<AuthenticatedRequest>();
 type Queryable = DatabaseQueryable;
+const passwordLoginInput = z.object({ password: z.string().min(1).max(512) }).strict();
+const sessionCookieName = "r2studio_session";
 
 export interface CreateAppOptions {
   readiness?: ApiReadinessConfig;
@@ -84,7 +86,9 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
   app.use(createCorsAllowlistMiddleware(edgeSecurityConfig));
   app.use(express.json({ limit: "256kb" }));
   app.use((request, _response, next) => {
-    if (request.body !== undefined) request.body = redactValue(request.body);
+    // 로그인 password는 handler가 timing-safe 비교하기 전까지 원문이 필요하다.
+    // 이 route는 값을 응답·audit·activity에 기록하지 않으며 이후 공통 redaction은 유지된다.
+    if (request.originalUrl.split("?", 1)[0] !== "/api/access/login" && request.body !== undefined) request.body = redactValue(request.body);
     next();
   });
 
@@ -99,8 +103,31 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
   });
 
   app.use("/api", createBoundedRateLimitMiddleware(edgeSecurityConfig));
+  app.post("/api/access/login", async (request, response) => {
+    const input = passwordLoginInput.parse(request.body);
+    const expectedPassword = process.env.R2STUDIO_WEB_PASSWORD;
+    // 단기 local preview는 이미 API 안에만 주입된 bootstrap token을 재사용할 수 있다.
+    // 운영 배포는 별도 최소 권한 session token을 반드시 명시한다.
+    const sessionToken = process.env.R2STUDIO_WEB_SESSION_TOKEN || process.env.R2STUDIO_BOOTSTRAP_TOKEN;
+    if (!expectedPassword || !sessionToken || !sameSecret(input.password, expectedPassword)) throw new AuthenticationError("비밀번호가 올바르지 않습니다.");
+    await authenticateRequest(pool, `Bearer ${sessionToken}`, undefined);
+    response.cookie(sessionCookieName, sessionToken, {
+      httpOnly: true,
+      secure: request.secure || request.get("x-forwarded-proto") === "https",
+      sameSite: "lax",
+      path: "/api",
+      maxAge: 1000 * 60 * 60 * 12
+    });
+    response.status(204).end();
+  });
+  app.post("/api/access/logout", (_request, response) => {
+    response.clearCookie(sessionCookieName, { httpOnly: true, sameSite: "lax", path: "/api" });
+    response.status(204).end();
+  });
   app.use("/api", (request, _response, next) => {
-    void authenticateRequest(pool, request.get("authorization"), request.get("x-r2-company-id"))
+    const cookieToken = cookieValue(request.get("cookie"), sessionCookieName);
+    const authorization = request.get("authorization") ?? (cookieToken ? `Bearer ${cookieToken}` : undefined);
+    void authenticateRequest(pool, authorization, request.get("x-r2-company-id"))
       .then((auth) => requestAuthStorage.run(auth, () => runWithDatabaseContext({
         companyId: auth.companyId,
         principalId: auth.principalId,
@@ -728,6 +755,21 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
 
 function isPayloadTooLargeError(error: unknown): boolean {
   return typeof error === "object" && error !== null && "status" in error && (error as { status?: unknown }).status === 413;
+}
+
+function sameSecret(actual: string, expected: string): boolean {
+  const actualHash = createHash("sha256").update(actual, "utf8").digest();
+  const expectedHash = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(actualHash, expectedHash);
+}
+
+function cookieValue(header: string | undefined, name: string): string | undefined {
+  if (!header) return undefined;
+  for (const entry of header.split(";")) {
+    const [key, ...value] = entry.trim().split("=");
+    if (key === name && value.length > 0) return value.join("=");
+  }
+  return undefined;
 }
 
 class ResourceNotFoundError extends Error {
