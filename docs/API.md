@@ -30,7 +30,8 @@ Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/members
 
 - Goal: `draft | active | paused | achieved | cancelled`
 - Project: `planned | active | paused | completed | cancelled`
-- Issue/Task: `todo | in_progress | blocked | in_review | done | needs_approval | failed`
+- Issue: `todo | in_progress | blocked | in_review | done | needs_approval | failed | cancelled`
+- Legacy Task: `todo | in_progress | blocked | in_review | done | needs_approval | failed`
 - Agent: `active | paused | error`
 - Proposal/Approval/Skill: `pending | approved | rejected`
 - Runtime: `deterministic | openai_responses | codex_cli | http`
@@ -288,17 +289,19 @@ Issue `identifier`는 서버가 PostgreSQL sequence로 생성하는 읽기 전�
 }
 ```
 
-`expectedStatusVersion`은 양의 정수로 필수이며 성공 응답은 증가한 `statusVersion`을 반환한다. 일반 `PATCH`가 받는 상태는 `todo | in_progress | blocked | failed`뿐이다. `in_review`, `done`, `needs_approval`은 입력 단계에서 `400`으로 거부되며, 허용되지 않은 출발 상태·오래된 version·미해결 blocker는 `409`으로 거부된다.
+`expectedStatusVersion`은 양의 정수로 필수이며 성공 응답은 증가한 `statusVersion`을 반환한다. 일반 `PATCH`가 받는 상태는 `todo | in_progress | blocked | failed | cancelled`다. `in_review`, `done`, `needs_approval`은 입력 단계에서 `400`으로 거부되며, 허용되지 않은 출발 상태·오래된 version·미해결 blocker는 `409`으로 거부된다.
 
 현재 중앙 전이표는 다음과 같다.
 
 | 주체 | 허용 전이 |
 |---|---|
-| 운영자 `PATCH` | `todo → in_progress\|blocked\|failed`, `in_progress → blocked\|failed`, `blocked → todo\|in_progress\|failed`, `failed → todo` |
+| 운영자 `PATCH` | `todo → in_progress\|blocked\|failed\|cancelled`, `in_progress → blocked\|failed\|cancelled`, `blocked → todo\|in_progress\|failed\|cancelled`, `in_review → cancelled`, `needs_approval → cancelled`, `failed → todo\|cancelled` |
 | Worker | `todo → in_progress\|blocked\|in_review\|failed`, `in_progress → blocked\|in_review\|failed` |
 | Reviewer | `in_review → done\|blocked` |
 
 Worker가 `done` 또는 `in_review`를 요청하면 checkpoint blocker가 비어 있고 **현재 criterion revision 및 실행 계약 revision의 모든 source-controlled Builder verifier batch가 PASS**하며 exact resolved target, original logical workspace, generation ID/content SHA-256/stage format, workspace fingerprint, local verifier image ID를 저장할 수 있을 때만 `in_review`로 저장된다. 같은 transaction에서 이 Builder verification run ID가 Issue review source로 pin된다. `candidate_required`이면 trusted provider가 현재 Issue·Builder heartbeat·실행 계약·logical workspace·normalized scope에 결속된 full sealed receipt를 제공해야 하고, Worker는 그 exact candidate target만 batch로 보낸다. provider가 checkout 전에 없으면 `candidate_receipt_provider_unavailable`으로 Runtime 호출·heartbeat run·비용 예약 없이 `blocked`가 되며, 완료 후보에서 receipt가 없으면 `candidate_receipt_missing`으로 `blocked`가 된다. 두 경우 모두 current-stage fallback이나 `in_review` 승격은 없다. `evidence_only`와 v1 legacy snapshot만 receipt가 없을 때 기존 current-stage verification branch를 사용할 수 있다. Runtime checkpoint의 `verification` 문자열과 artifact 목록은 사람이 읽는 관찰 기록이며 gate 입력이 아니다. candidate target은 Runtime 결과·checkpoint·이 API의 request body에서 받지 않는다. `workspace.file.v1`은 Worker가 artifact metadata·realpath·manifest SHA-256을 만들지 않고 runner의 sanitized generation에서 안전한 상대 경로·일반 파일·symlink 거부·10 MiB 상한·streaming SHA-256을 검증해 요청 경로와 일치하는 artifact manifest를 반환할 때만 PASS다. `npm.*` verifier는 Worker가 직접 실행하지 않고 logical workspace와 고정 verifier key/digest를 trusted runner의 batch로 요청하며 runner가 timeout과 generation fingerprint를 결정한다. persistent trusted stager는 current-stage Builder batch 전후 raw source와 current pointer가 같은지도 확인한다. Worker는 response의 request ID, registry/contract digest, criterion set, artifact binding, manifest SHA-256, target/image provenance가 모두 맞을 때만 `pass=0`, `fail=nonzero`, `timeout/error=null` 결과를 인정한다. Issue별 Approval 흐름은 아직 없으므로 Worker의 `needs_approval` 요청은 `blocked`로 저장된다.
+
+`cancelled`는 `owner` 또는 `operator`만 요청할 수 있는 Issue terminal 상태다. 유효한 Issue checkout lease가 있어도 이 전이만은 허용하며, 성공한 transaction은 Issue lease와 review-source pin을 즉시 비우고 해당 `started` heartbeat를 `superseded`(`operator_cancelled`)로 남긴다. 이후 Runtime이 반환해도 checkpoint·산출물·verifier 결과·상태를 저장할 수 없다. 다만 이 API는 물리 Runtime 프로세스나 이미 시작된 외부 호출을 종료하지 않으며, 같은 Agent의 중복 checkout을 막기 위해 Agent lock은 Runtime의 `finally` 또는 lease 만료까지 유지한다.
 
 추가로 Builder batch에는 non-null control profile과, 현재 `npm.typecheck.v1` definition digest·같은 generation/workspace fingerprint·`pass/exitCode 0`을 가진 baseline receipt가 있어야 한다. 둘 중 하나라도 없거나 형식이 다르면 `in_review`가 아니라 `blocked`다.
 

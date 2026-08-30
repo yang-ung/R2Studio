@@ -5,10 +5,12 @@ import { canTransitionIssue, IssueTransitionError, issueStatuses, transitionIssu
 
 const allowedTransitions: Record<IssueTransitionActor, Partial<Record<IssueStatus, readonly IssueStatus[]>>> = {
   operator: {
-    todo: ["in_progress", "blocked", "failed"],
-    in_progress: ["blocked", "failed"],
-    blocked: ["todo", "in_progress", "failed"],
-    failed: ["todo"]
+    todo: ["in_progress", "blocked", "failed", "cancelled"],
+    in_progress: ["blocked", "failed", "cancelled"],
+    blocked: ["todo", "in_progress", "failed", "cancelled"],
+    in_review: ["cancelled"],
+    needs_approval: ["cancelled"],
+    failed: ["todo", "cancelled"]
   },
   worker: {
     todo: ["in_progress", "blocked", "in_review", "failed"],
@@ -25,7 +27,7 @@ interface RecordedQuery {
 }
 
 interface FakeIssueClientOptions {
-  current?: { status: IssueStatus; statusVersion: number };
+  current?: { status: IssueStatus; statusVersion: number; executionLockId?: string | null; executionLockExpiresAt?: Date | null };
   blockers?: number;
   updateSucceeds?: boolean;
 }
@@ -39,6 +41,7 @@ class FakeIssueClient {
     this.queries.push({ sql, values });
     if (sql.startsWith("SELECT status::text")) return { rows: this.options.current ? [this.options.current as unknown as T] : [] };
     if (sql.startsWith("SELECT count(*)")) return { rows: [{ count: this.options.blockers ?? 0 } as unknown as T] };
+    if (sql.startsWith("UPDATE heartbeat_runs")) return { rows: [] };
     if (sql.startsWith("UPDATE issues")) {
       if (this.options.updateSucceeds === false) return { rows: [] };
       const targetStatus = values?.[0] as IssueStatus;
@@ -78,6 +81,8 @@ test("Issue 상태 전이표는 역할별 완료 경로와 terminal 상태를 �
   assert.equal(canTransitionIssue("worker", "in_progress", "done"), false);
   assert.equal(canTransitionIssue("reviewer", "in_review", "done"), true);
   assert.equal(canTransitionIssue("reviewer", "done", "todo"), false);
+  assert.equal(canTransitionIssue("operator", "in_progress", "cancelled"), true);
+  assert.equal(canTransitionIssue("worker", "in_progress", "cancelled"), false);
 });
 
 test("중앙 Issue 전이는 dependency 검사와 CAS 조건을 같은 정책으로 적용한다", async () => {
@@ -123,4 +128,30 @@ test("중앙 Issue 전이는 열린 dependency와 경쟁 갱신을 CAS 충돌로
   const raced = new FakeIssueClient({ current: { status: "todo", statusVersion: 1 }, updateSucceeds: false });
   await assertTransitionError(transitionIssue(asPoolClient(raced), { issueId: "issue-1", companyId: "company-1", actor: "operator", expectedStatusVersion: 1, targetStatus: "in_progress" }), 409);
   assert.equal(raced.queries.length, 3);
+});
+
+test("운영자 취소는 활성 Issue lease를 무효화하고 started heartbeat를 superseded로 남긴다", async () => {
+  const client = new FakeIssueClient({
+    current: {
+      status: "in_progress",
+      statusVersion: 4,
+      executionLockId: "00000000-0000-4000-8000-000000000999",
+      executionLockExpiresAt: new Date(Date.now() + 60_000)
+    }
+  });
+
+  const result = await transitionIssue(asPoolClient(client), {
+    issueId: "issue-1",
+    companyId: "company-1",
+    actor: "operator",
+    expectedStatusVersion: 4,
+    targetStatus: "cancelled"
+  });
+
+  assert.deepEqual(result, { id: "issue-1", identifier: "R2-1", status: "cancelled", statusVersion: 5 });
+  const update = client.queries.find((query) => query.sql.startsWith("UPDATE issues"));
+  assert.ok(update?.sql.includes("execution_lock_id = CASE WHEN $1::task_status = 'cancelled' THEN NULL"));
+  assert.equal(update?.sql.includes("execution_lock_id = $6::uuid"), false);
+  const heartbeat = client.queries.find((query) => query.sql.startsWith("UPDATE heartbeat_runs"));
+  assert.deepEqual(heartbeat?.values, ["operator_cancelled", "00000000-0000-4000-8000-000000000999"]);
 });

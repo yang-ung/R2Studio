@@ -66,7 +66,7 @@
 - exponential backoff, jitter, dead-letter/수동 재개
 - stagnation/progress score와 동일 오류 반복 중단
 - 전체 deadline, 변경 파일 수·diff 크기, 외부 action 수의 실제 계수
-- pause/resume/cancel과 lease 갱신·crash recovery
+- pause/resume과 lease 갱신·crash recovery
 - scope include/exclude의 OS 수준 filesystem/network containment
 - Runtime abort, durable Worker instance recovery, error fingerprint 기반 backoff·명시적 재개
 
@@ -75,11 +75,12 @@
 - 계약 누락·도구 불일치·고위험·web/외부 action·반복/실패/예약 비용/월 예산 초과가 Runtime 호출과 비용 예약 전에 차단되는 통합 테스트가 있다.
 - lease 충돌·만료 결과가 상태를 덮어쓰지 않고 `superseded`로 남는 통합 테스트가 있다.
 - 성공, 정체, 예산 소진, timeout, 승인 대기의 종료 경로가 통합 테스트로 재현되고 동일 오류가 무한 반복되지 않는다.
-- operator가 실행을 안전하게 중단하고 재개할 수 있다.
+- operator가 실행 중 Issue를 취소해 늦은 결과 저장을 차단하고, 재개 가능한 상태를 안전하게 재개할 수 있다.
 
 ### Issue 상태 전이 경계 — 부분 구현
 
 - 일반 상태 PATCH에서 `in_review`, `done`, `needs_approval` 직접 전환을 제거했다.
+- operator `cancelled`는 실행 중 Issue lease·review source를 무효화하고 started heartbeat를 `superseded`로 기록한다. 물리 Runtime abort는 별도 범위다.
 - `status_version` CAS로 stale API 요청과 오래된 Worker 결과의 상태 덮어쓰기를 거부한다.
 - 인증된 `owner` 또는 `reviewer`의 comment를 받는 전용 review action이 `in_review → done | blocked`와 human actor principal을 기록한다.
 - Worker/Reviewer checkout은 Issue lease를 claim하고 결과 저장 전에 lease·계약 revision·status version을 재검증한다. 충돌·만료 결과는 `superseded`로 보존한다.

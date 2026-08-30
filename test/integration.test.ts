@@ -1991,6 +1991,77 @@ test("만료된 Issue lease의 Runtime 오류는 현재 상태를 덮지 않고 
   }
 });
 
+test("운영자 취소는 실행 중 Issue lease를 무효화하고 늦은 Runtime 결과를 superseded로 격리한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const priorAgents = await snapshotAgents(pool);
+  let issueId: string | undefined;
+  class CancellingRuntime implements LlmRuntime {
+    public calls = 0;
+
+    public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
+      this.calls += 1;
+      const issue = input.task as { id: string };
+      const current = await pool.query<{ statusVersion: number }>("SELECT status_version AS \"statusVersion\" FROM issues WHERE id = $1", [issue.id]);
+      const cancelled = await request<{ status: string; statusVersion: number }>(`/api/issues/${issue.id}/status`, "PATCH", {
+        status: "cancelled",
+        expectedStatusVersion: current.rows[0]?.statusVersion,
+        comment: "실행 중 확인된 범위 변경 때문에 현재 결과를 폐기합니다."
+      });
+      assert.equal(cancelled.status, "cancelled");
+      return {
+        summary: "취소 뒤 늦게 반환한 Runtime 결과",
+        taskPatch: { status: "in_progress", nextAction: "이 결과는 저장되면 안 됩니다." },
+        checkpoint: { artifacts: ["late-result.md"], verification: ["late result"], blockers: [], nextAction: "저장되면 안 됩니다." }
+      };
+    }
+  }
+  try {
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await activateAgentForWorker(pool, builderAgentId, ["filesystem"]);
+    const issue = await request<{ id: string }>("/api/issues", "POST", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: builderAgentId,
+      title: "실행 중 operator 취소",
+      description: "운영자 취소 뒤 늦은 Runtime 결과가 Issue evidence를 덮어쓰지 않아야 합니다.",
+      acceptanceCriteria: [workspaceCriterion()],
+      executionContract: executionContract({ allowedTools: ["filesystem"] }),
+      priority: 1
+    });
+    issueId = issue.id;
+    const runtime = new CancellingRuntime();
+    assert.equal(await workerWithTestRunner(pool, runtime).tick(), 1);
+
+    const [state, heartbeat, agentLock, checkpoints, products, activity] = await Promise.all([
+      pool.query<{ status: string; statusVersion: number; lockId: string | null; closedAt: Date | null; reviewSource: string | null }>("SELECT status::text AS status, status_version AS \"statusVersion\", execution_lock_id AS \"lockId\", closed_at AS \"closedAt\", review_source_verification_run_id AS \"reviewSource\" FROM issues WHERE id = $1", [issueId]),
+      pool.query<{ status: string; errorMessage: string | null }>("SELECT status, error_message AS \"errorMessage\" FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 1", [issueId]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM agent_execution_locks WHERE agent_id = $1", [builderAgentId]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM issue_checkpoints WHERE issue_id = $1", [issueId]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM work_products WHERE issue_id = $1", [issueId]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM activity_events WHERE issue_id = $1 AND event_type = 'issue.status.changed' AND payload->>'status' = 'cancelled'", [issueId])
+    ]);
+    assert.equal(runtime.calls, 1);
+    assert.deepEqual(state.rows[0]?.status, "cancelled");
+    assert.equal(state.rows[0]?.statusVersion, 3);
+    assert.equal(state.rows[0]?.lockId, null);
+    assert.ok(state.rows[0]?.closedAt);
+    assert.equal(state.rows[0]?.reviewSource, null);
+    assert.deepEqual(heartbeat.rows[0], { status: "superseded", errorMessage: "operator_cancelled" });
+    assert.equal(agentLock.rows[0]?.count, 0);
+    assert.equal(checkpoints.rows[0]?.count, 0);
+    assert.equal(products.rows[0]?.count, 0);
+    assert.equal(activity.rows[0]?.count, 1);
+  } finally {
+    if (issueId) {
+      await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = $1", [issueId]);
+      await pool.query("DELETE FROM issues WHERE id = $1", [issueId]);
+    }
+    await restoreAgents(pool, priorAgents);
+    await pool.end();
+  }
+});
+
 test("Worker startup tick은 crash 뒤 만료된 started run만 supersede하고 Issue lease를 해제한다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const priorAgents = await snapshotAgents(pool);

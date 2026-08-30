@@ -1,6 +1,6 @@
 import type pg from "pg";
 
-export const issueStatuses = ["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed"] as const;
+export const issueStatuses = ["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed", "cancelled"] as const;
 export type IssueStatus = (typeof issueStatuses)[number];
 export type IssueTransitionActor = "operator" | "worker" | "reviewer";
 
@@ -36,10 +36,12 @@ export class IssueTransitionError extends Error {
 
 const transitions: Record<IssueTransitionActor, Partial<Record<IssueStatus, readonly IssueStatus[]>>> = {
   operator: {
-    todo: ["in_progress", "blocked", "failed"],
-    in_progress: ["blocked", "failed"],
-    blocked: ["todo", "in_progress", "failed"],
-    failed: ["todo"]
+    todo: ["in_progress", "blocked", "failed", "cancelled"],
+    in_progress: ["blocked", "failed", "cancelled"],
+    blocked: ["todo", "in_progress", "failed", "cancelled"],
+    in_review: ["cancelled"],
+    needs_approval: ["cancelled"],
+    failed: ["todo", "cancelled"]
   },
   worker: {
     todo: ["in_progress", "blocked", "in_review", "failed"],
@@ -61,8 +63,9 @@ export async function transitionIssue(client: pg.PoolClient, request: IssueTrans
   const row = current.rows[0];
   if (!row) throw new IssueTransitionError(404, "Issue를 찾을 수 없습니다.");
   if (row.statusVersion !== request.expectedStatusVersion) throw new IssueTransitionError(409, "다른 실행이 Issue 상태를 변경했습니다. 최신 상태를 다시 읽으십시오.");
+  const operatorCancellation = request.actor === "operator" && request.targetStatus === "cancelled";
   if (request.executionLockId && (row.executionLockId !== request.executionLockId || !row.executionLockExpiresAt || row.executionLockExpiresAt.getTime() <= Date.now())) throw new IssueTransitionError(409, "Issue checkout lease가 만료되었거나 다른 실행으로 대체되었습니다.");
-  if (!request.executionLockId && row.executionLockId && row.executionLockExpiresAt && row.executionLockExpiresAt.getTime() > Date.now()) throw new IssueTransitionError(409, "실행 중인 Issue 상태는 checkout 종료 뒤에 변경할 수 있습니다.");
+  if (!operatorCancellation && !request.executionLockId && row.executionLockId && row.executionLockExpiresAt && row.executionLockExpiresAt.getTime() > Date.now()) throw new IssueTransitionError(409, "실행 중인 Issue 상태는 checkout 종료 뒤에 변경할 수 있습니다.");
   if (!canTransitionIssue(request.actor, row.status, request.targetStatus)) {
     throw new IssueTransitionError(409, `${row.status}에서 ${request.targetStatus}(으)로 전환할 권한 또는 경로가 없습니다.`);
   }
@@ -72,14 +75,19 @@ export async function transitionIssue(client: pg.PoolClient, request: IssueTrans
     if ((blockers.rows[0]?.count ?? 0) > 0) throw new IssueTransitionError(409, "완료되지 않은 차단 이슈가 있어 상태를 전환할 수 없습니다.");
   }
 
-  const lockCondition = request.executionLockId
+  const lockCondition = operatorCancellation
+    ? ""
+    : request.executionLockId
     ? "AND execution_lock_id = $6::uuid AND execution_lock_expires_at > now()"
     : "AND (execution_lock_id IS NULL OR execution_lock_expires_at <= now())";
   const updated = await client.query<IssueTransitionResult>(
     `UPDATE issues
      SET status = $1::task_status,
          status_version = status_version + 1,
-         closed_at = CASE WHEN $1::task_status = 'done' THEN now() ELSE NULL END
+         closed_at = CASE WHEN $1::task_status IN ('done', 'cancelled') THEN now() ELSE NULL END,
+         execution_lock_id = CASE WHEN $1::task_status = 'cancelled' THEN NULL ELSE execution_lock_id END,
+         execution_lock_expires_at = CASE WHEN $1::task_status = 'cancelled' THEN NULL ELSE execution_lock_expires_at END,
+         review_source_verification_run_id = CASE WHEN $1::task_status = 'cancelled' THEN NULL ELSE review_source_verification_run_id END
      WHERE id = $2 AND company_id = $3 AND status = $4::task_status AND status_version = $5 ${lockCondition}
      RETURNING id, identifier, status::text AS status, status_version AS "statusVersion"`,
     request.executionLockId
@@ -88,6 +96,11 @@ export async function transitionIssue(client: pg.PoolClient, request: IssueTrans
   );
   const result = updated.rows[0];
   if (!result) throw new IssueTransitionError(409, "다른 실행이 Issue 상태를 변경했습니다. 최신 상태를 다시 읽으십시오.");
+  if (operatorCancellation && row.executionLockId) {
+    // Agent lock은 Runtime finally 또는 lease 만료까지 유지한다. 여기서 풀면 아직 끝나지 않은
+    // process와 같은 Agent의 다음 checkout이 겹칠 수 있으므로, Issue 결과만 즉시 무효화한다.
+    await client.query("UPDATE heartbeat_runs SET status = 'superseded', error_message = $1, finished_at = now() WHERE id = $2 AND status = 'started'", ["operator_cancelled", row.executionLockId]);
+  }
   return result;
 }
 

@@ -22,6 +22,9 @@ test("웹은 Issue 재개와 Reviewer 전용 완료 결정을 상태별로 노�
   assert.match(app, /issue\.status === "in_review"/);
   assert.match(app, /\/api\/issues\/\$\{issue\.id\}\/review/);
   assert.match(app, /\/api\/issues\/\$\{issue\.id\}\/status/);
+  assert.match(app, /function cancelIssue\(issue: Issue, runAction: IssueActionRunner\)/);
+  assert.match(app, /status: "cancelled", expectedStatusVersion: issue\.statusVersion/);
+  assert.match(app, /issue\.status !== "done" && issue\.status !== "cancelled"/);
 });
 
 test("웹은 재실행 가능한 Issue의 기준과 계약만 새 revision으로 수정한다", async () => {
