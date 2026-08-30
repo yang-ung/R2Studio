@@ -72,11 +72,27 @@ Worker가 전송한 prompt에 대해 README와 TaskContract를 만족하는 JSON
 
 DB migration, scheduler, 상태 저장 흐름 확인 전용이다. 실제 산출물 품질 검증에는 사용하지 않는다.
 
+## Issue 실행 계약 운영
+
+새 Issue는 수락 조건과 함께 완전한 `executionContract`가 있어야 한다. 운영자는 생성 또는 재개 전에 다음을 확인한다.
+
+1. `GET /api/issues`에서 `executionReady: true`, 현재 `executionContractRevision`, `executionContractDigest`를 확인한다.
+2. scope의 include/exclude path가 의도한 workspace 상대 경로인지, rollback 지침과 escalation owner가 실제로 실행 가능한지 확인한다.
+3. `allowedTools`가 담당 Agent 정책의 부분집합인지 확인한다. Worker는 이 계약 목록만 Runtime에 전달하지만 현재 adapter 권한 경계는 아니다.
+4. 자동 Builder checkout은 `riskClass: high`, `web` 도구가 있으면서 `maxExternalActions: 0`인 계약, `maxExternalActions > 0`을 허용하지 않는다. 각각 Issue Approval과 action accounting이 구현될 때까지 `blocked`가 정상 동작이다.
+5. 계약의 iteration·failure·예약 비용 상한이 담당 Agent의 `estimatedRunCents`와 월 예산을 감당하는지 확인한다. Runtime timeout은 계약과 Agent 정책 중 작은 값으로 제한된다.
+
+계약 revision을 바꾸려면 Issue가 `todo | blocked | failed`여야 하고 활성 checkout lease가 없어야 한다. 최신 `statusVersion`을 읽은 뒤 `PUT /api/issues/:id/execution-contract`를 호출한다. 이 호출은 과거 계약을 수정하지 않고 새 revision/digest와 새 status version을 만든다. 계약을 고친 뒤에는 운영자가 상태 전이 규칙에 따라 `todo`로 재개한다.
+
+기존 Issue는 migration이 임의 계약을 만들지 않으므로 `executionReady: false`일 수 있다. Worker는 이를 Runtime 호출이나 heartbeat run 생성 전에 fail-closed 하며, `blocked` checkpoint와 `issue.checkout.blocked` activity에 해제 행동을 기록한다. 이 상황은 Agent 장애가 아니라 운영자가 계약을 등록해야 하는 상태다.
+
+`scope`, stop condition, rollback, escalation owner는 현재 형식 검증 후 Runtime prompt와 audit에 기록되는 계약 정보다. filesystem sandbox, path별 변경 검증, scope/stop condition 위반 감시, credential 격리, API 인증/RBAC, 실제 external-action count/승인 기록은 아직 없다. 따라서 scope가 있더라도 신뢰할 수 없는 Runtime을 실행하거나 API를 외부에 노출해서는 안 된다.
+
 ## 예산 정책
 
-실행 직전 `estimated_run_cents`를 `monthly_spend_cents`에 예약한다. 월 상한을 넘으면 Runtime을 호출하지 않고 실행을 실패 처리한다.
+실행 계약 preflight를 통과한 Issue run은 실행 직전 `estimated_run_cents`를 `monthly_spend_cents`에 예약한다. Agent 월 상한 또는 현재 계약 revision의 iteration·failure·예약 비용 상한을 넘으면 Runtime을 호출하지 않고 Issue를 `blocked`로 기록한다. 계약별 집계는 같은 Issue·계약 revision의 Reviewer가 아닌 담당 Agent run을 합산하므로 담당자 변경만으로 누적치를 초기화할 수 없고, 새 계약 revision은 별도 예산으로 시작한다. 완료 요청이 verifier evidence에서 실패한 run은 heartbeat `failed`로 기록되어 실패 상한에 포함된다.
 
-현재 예약액은 실제 공급자 청구액이 아니다. 월별 reset과 reconciliation이 구현되지 않았으므로 운영자는 정기적으로 공급자 청구와 DB 예약액을 별도 대조해야 한다. 비용 정확성이 필요한 운영 배포는 로드맵의 비용 수집기를 구현한 뒤 진행한다.
+현재 예약액은 실제 공급자 청구액이나 external action count가 아니다. 월별 reset과 reconciliation이 구현되지 않았으므로 운영자는 정기적으로 공급자 청구와 DB 예약액을 별도 대조해야 한다. 비용 정확성 또는 외부 행동 추적이 필요한 운영 배포는 로드맵의 비용 수집기와 action accounting을 구현한 뒤 진행한다.
 
 ## 승인 정책
 
@@ -89,7 +105,7 @@ DB migration, scheduler, 상태 저장 흐름 확인 전용이다. 실제 산출
 
 ## 배포와 마이그레이션
 
-API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migration은 하나의 DB session에서 advisory lock을 유지하고 파일별 transaction으로 순차 적용된다. `009_issue_verifier_registry.sql`은 기존 Issue의 `acceptance_criteria`가 문자열 배열인지 preflight한다. 비문자 JSON 원소가 있으면 자동 변환하지 않고 migration을 중단하므로, 배포 전에 해당 legacy Issue를 명시적으로 정리해야 한다.
+API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migration은 하나의 DB session에서 advisory lock을 유지하고 파일별 transaction으로 순차 적용된다. `009_issue_verifier_registry.sql`은 기존 Issue의 `acceptance_criteria`가 문자열 배열인지 preflight한다. 비문자 JSON 원소가 있으면 자동 변환하지 않고 migration을 중단하므로, 배포 전에 해당 legacy Issue를 명시적으로 정리해야 한다. `010_issue_execution_contract.sql`은 기존 Issue에 계약을 추측해 backfill하지 않는다. 배포 후 기존 Issue는 계약을 등록하기 전 checkout에서 `blocked`가 되므로, 필요한 Issue의 `statusVersion`과 계약 입력을 미리 준비한다.
 
 운영 절차:
 
@@ -132,13 +148,25 @@ docker compose exec -T postgres pg_dump -U r2studio -d r2studio -Fc > r2studio.d
 - 담당 Issue가 `todo|in_progress`이고 dependency가 해제되었는지 확인한다. `blocked` Issue는 운영자가 재개 전이를 결정해야 한다.
 - execution lock의 만료 시각을 확인한다.
 - 유효 실행 workspace(Project workspace가 있으면 그것, 없으면 Issue 담당 Agent workspace 또는 `runtime/agents/<slug>/workspace`)가 컨테이너에서 존재하는지 확인한다. Project `workspace_path`는 현재 root allowlist가 없으므로 신뢰된 내부 운영자만 설정한다.
+- `GET /api/issues`에서 `executionReady`, 현재 계약 revision/digest와 담당 Agent `allowedTools`를 확인한다. 계약이 없거나 digest 검증, 위험 등급, external action, 도구, 예산 preflight가 실패하면 Runtime은 시작되지 않는다.
+
+### checkout이 Runtime 없이 `blocked`가 됨
+
+1. `/api/issues/:id/activity`에서 최신 checkpoint의 `blockers`, `nextAction`, 그리고 `issue.checkout.blocked` event의 `reasonCode`를 확인한다.
+2. `execution_contract_missing` 또는 `execution_contract_integrity_failed`이면 완전한 계약을 새 revision으로 등록한다.
+3. `approval_required`이면 고위험 계약을 자동 재시도하지 않는다. Issue Approval 모델과 승인 근거가 구현되기 전에는 사람 이관 상태다.
+4. `web_requires_external_action_budget`이면 `web` 도구를 제거한다. 현재는 외부 action accounting이 없으므로 양수 예산으로 바꿔도 실행되지 않는다.
+5. `external_action_budget_unsupported`이면 action accounting 구현 뒤에만 재개한다.
+6. `tool_policy_mismatch`, `agent_monthly_budget_exhausted`, `iteration_budget_exhausted`, `failure_budget_exhausted`, `issue_cost_budget_exhausted`이면 checkpoint의 next action에 맞춰 Agent 정책 또는 새 계약 revision을 조정한다.
+
+preflight blocker는 heartbeat run과 Runtime 비용을 만들지 않는다. 같은 입력을 즉시 재시도하지 말고 계약·환경·예산 중 하나를 실제로 변경한 뒤 `todo`로 재개한다.
 
 ### 완료가 `blocked`로 바뀜
 
 - `/api/issues/:id/activity`의 최신 `verificationRuns`와 `verificationResults`를 먼저 확인한다. checkpoint `verification` 문자열은 관찰 메모이며 PASS 근거가 아니다.
-- current `criteriaRevision`의 모든 Worker result가 `pass`인지, legacy 또는 미등록 verifier가 없는지 확인한다.
+- current `criteriaRevision`과 `executionContractRevision`/digest의 모든 Worker result가 `pass`인지, legacy 또는 미등록 verifier가 없는지 확인한다.
 - `workspace.file.v1`이면 relative artifact path, SHA-256, size와 workspace mount를 확인한다. command verifier면 fixed key의 exit code, timeout, output excerpt를 확인한다.
-- Worker batch는 통과했지만 `done`이 거부되면 Reviewer Worker를 wake해 현재 `criteriaRevision`·`statusVersion`의 별도 Reviewer batch가 PASS했는지 확인한다. Reviewer run 자체가 `error`면 Issue는 `in_review`에 남으므로 runtime/DB 오류를 복구한 뒤 wake한다.
+- Worker batch는 통과했지만 `done`이 거부되면 Reviewer Worker를 wake해 현재 `criteriaRevision`·`statusVersion`·`executionContractRevision`/digest의 별도 Reviewer batch가 PASS했는지 확인한다. Reviewer run 자체가 `error`면 Issue는 `in_review`에 남으므로 runtime/DB 오류를 복구한 뒤 wake한다.
 - checkpoint blocker가 비어 있는지 확인한 뒤, verifier 설정 또는 실제 산출물을 보강하고 새 반복을 실행한다.
 
 ### DB 연결 실패

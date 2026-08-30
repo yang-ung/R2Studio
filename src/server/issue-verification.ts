@@ -1,4 +1,5 @@
 import type pg from "pg";
+import { loadIssueExecutionContract } from "./issue-execution-contract.js";
 import {
   VERIFIER_REGISTRY_DIGEST,
   criteriaContractDigest,
@@ -63,19 +64,21 @@ export async function insertIssueCriteria(client: pg.PoolClient, issueId: string
   }
 }
 
-export async function persistVerificationBatch(client: pg.PoolClient, input: { companyId: string; issueId: string; criteriaRevision: number; issueStatusVersion: number; source: VerificationSource; heartbeatRunId: string | null; actorAgentId: string | null; batch: VerificationBatch }): Promise<string> {
+export async function persistVerificationBatch(client: pg.PoolClient, input: { companyId: string; issueId: string; criteriaRevision: number; issueStatusVersion: number; executionContractRevision: number; executionContractDigest: string; source: VerificationSource; heartbeatRunId: string | null; actorAgentId: string | null; batch: VerificationBatch }): Promise<string> {
   const inserted = await client.query<{ id: string }>(
     `INSERT INTO issue_verification_runs (
-       company_id, issue_id, criteria_revision, issue_status_version, source, heartbeat_run_id, actor_agent_id,
+       company_id, issue_id, criteria_revision, issue_status_version, execution_contract_revision, execution_contract_sha256, source, heartbeat_run_id, actor_agent_id,
        outcome, criteria_fingerprint_sha256, registry_fingerprint_sha256, workspace_fingerprint_sha256,
        environment_fingerprint, artifact_manifest, artifact_manifest_sha256, started_at, finished_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
      RETURNING id`,
     [
       input.companyId,
       input.issueId,
       input.criteriaRevision,
       input.issueStatusVersion,
+      input.executionContractRevision,
+      input.executionContractDigest,
       input.source,
       input.heartbeatRunId,
       input.actorAgentId,
@@ -124,19 +127,36 @@ export async function persistVerificationBatch(client: pg.PoolClient, input: { c
 }
 
 export async function hasCurrentPassingVerificationBatch(client: Queryable, issueId: string, source: VerificationSource): Promise<boolean> {
-  const issue = await client.query<{ criteriaRevision: number; statusVersion: number }>("SELECT criteria_revision AS \"criteriaRevision\", status_version AS \"statusVersion\" FROM issues WHERE id = $1", [issueId]);
+  const issue = await client.query<{ criteriaRevision: number; statusVersion: number; executionContractRevision: number | null }>(
+    `SELECT i.criteria_revision AS "criteriaRevision", i.status_version AS "statusVersion",
+            i.execution_contract_revision AS "executionContractRevision"
+     FROM issues i
+     WHERE i.id = $1`,
+    [issueId]
+  );
   const criteriaRevision = issue.rows[0]?.criteriaRevision;
   const statusVersion = issue.rows[0]?.statusVersion;
-  if (!criteriaRevision || !statusVersion) return false;
+  const executionContractRevision = issue.rows[0]?.executionContractRevision;
+  if (!criteriaRevision || !statusVersion || !executionContractRevision) return false;
+  let executionContractDigest: string;
+  try {
+    const contract = await loadIssueExecutionContract(client, issueId, executionContractRevision);
+    if (!contract) return false;
+    executionContractDigest = contract.digest;
+  } catch {
+    // 승인 경로는 저장된 snapshot을 다시 해시할 수 없으면 evidence를 신뢰하지 않는다.
+    return false;
+  }
   const criteria = await loadIssueCriteria(client, issueId, criteriaRevision);
   if (criteria.length === 0) return false;
   const batch = await client.query<VerificationRunRow>(
     `SELECT id, outcome, registry_fingerprint_sha256 AS "registryDigest", criteria_fingerprint_sha256 AS "contractDigest", artifact_manifest AS "artifactManifest"
      FROM issue_verification_runs
      WHERE issue_id = $1 AND criteria_revision = $2 AND source = $3 AND issue_status_version = $4
+       AND execution_contract_revision = $5 AND execution_contract_sha256 = $6
      ORDER BY finished_at DESC
      LIMIT 1`,
-    [issueId, criteriaRevision, source, statusVersion]
+    [issueId, criteriaRevision, source, statusVersion, executionContractRevision, executionContractDigest]
   );
   const run = batch.rows[0];
   if (!run || run.registryDigest !== VERIFIER_REGISTRY_DIGEST || run.contractDigest !== criteriaContractDigest(criteria)) return false;

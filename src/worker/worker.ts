@@ -1,90 +1,169 @@
 import type pg from "pg";
 import { COMPANY_ID, withTransaction } from "../server/db.js";
+import { loadIssueExecutionContract, type ExecutionContract, type StoredExecutionContract } from "../server/issue-execution-contract.js";
 import { loadIssueCriteria, persistVerificationBatch } from "../server/issue-verification.js";
 import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
 import { compilePrompt, selectWiki, type CheckpointContext, type WikiContext } from "./prompt.js";
 import { resolveWorkspacePath, selectRuntime, type LlmRuntime, type RuntimeAgent } from "./runtime.js";
 import { VERIFIER_REGISTRY_DIGEST, evaluateVerificationBatch, isCompletePassingBatch, type IssueCriterionContract } from "./verifiers.js";
 
-interface AgentRow extends RuntimeAgent { system_prompt: string; allowed_actions: string[]; department_policy: string | null; department_slug: string | null; }
-interface TaskRow { id: string; title: string; objective: string; next_action: string; status: string; priority: number; project_slug: string; requires_review: boolean; requires_approval: boolean; }
-interface IssueRow { id: string; title: string; description: string; status: IssueStatus; statusVersion: number; criteriaRevision: number; priority: number; project_slug: string; project_workspace_path: string | null; assigneeSlug: string | null; assigneeWorkspacePath: string | null; }
+const VERIFIER_MAX_SECONDS = 120;
+const LEASE_GRACE_SECONDS = 90;
+
+const issueSelectColumns = `i.id, i.title, i.description, i.status::text AS status, i.status_version AS "statusVersion",
+  i.criteria_revision AS "criteriaRevision", i.execution_contract_revision AS "executionContractRevision", i.priority,
+  i.execution_lock_id AS "executionLockId", i.execution_lock_expires_at AS "executionLockExpiresAt",
+  COALESCE(p.slug, 'core') AS project_slug, p.workspace_path AS project_workspace_path,
+  owner.slug AS "assigneeSlug", owner.workspace_path AS "assigneeWorkspacePath"`;
+
+interface AgentRow extends RuntimeAgent {
+  system_prompt: string;
+  allowed_actions: string[];
+  department_policy: string | null;
+  department_slug: string | null;
+}
+
+interface AgentPolicyRow {
+  allowedTools: string[];
+  maxRuntimeSeconds: number;
+  maxMonthlyCents: number;
+  monthlySpendCents: number;
+  estimatedRunCents: number;
+}
+
+interface TaskRow {
+  id: string;
+  title: string;
+  objective: string;
+  next_action: string;
+  status: string;
+  priority: number;
+  project_slug: string;
+  requires_review: boolean;
+  requires_approval: boolean;
+}
+
+interface IssueRow {
+  id: string;
+  title: string;
+  description: string;
+  status: IssueStatus;
+  statusVersion: number;
+  criteriaRevision: number;
+  executionContractRevision: number | null;
+  priority: number;
+  executionLockId: string | null;
+  executionLockExpiresAt: Date | null;
+  project_slug: string;
+  project_workspace_path: string | null;
+  assigneeSlug: string | null;
+  assigneeWorkspacePath: string | null;
+}
+
+interface CheckoutBlocker {
+  code: string;
+  message: string;
+  nextAction: string;
+}
+
+interface CheckoutBlocked {
+  kind: "blocked";
+  issueId: string;
+}
+
+interface IssueExecutionClaim {
+  kind: "claimed";
+  issue: IssueRow;
+  criteria: IssueCriterionContract[];
+  contract: StoredExecutionContract;
+  runId: string;
+  executionAgent: AgentRow;
+}
+
+interface ReviewExecutionClaim {
+  kind: "claimed";
+  issue: IssueRow;
+  criteria: IssueCriterionContract[];
+  contract: StoredExecutionContract;
+  runId: string;
+  executionAgent: AgentRow;
+}
+
+class IssueLeaseLostError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "IssueLeaseLostError";
+  }
+}
 
 export class CompanyWorker {
   public constructor(private readonly pool: pg.Pool, private readonly fallbackRuntime?: LlmRuntime) {}
 
   public async tick(): Promise<number> {
     const due = await this.pool.query<AgentRow>(
-      `SELECT a.id, a.slug, a.name, a.role, a.system_prompt, a.allowed_actions, a.runtime_type AS "runtimeType", a.model, a.workspace_path AS "workspacePath", a.codex_home_path AS "codexHomePath", a.max_runtime_seconds AS "maxRuntimeSeconds", a.max_monthly_cents AS "maxMonthlyCents", a.monthly_spend_cents AS "monthlySpendCents", a.estimated_run_cents AS "estimatedRunCents", a.allowed_tools AS "allowedTools", d.policy_markdown AS department_policy, d.slug AS department_slug
-       FROM agents a LEFT JOIN departments d ON d.id = a.department_id WHERE a.company_id = $1 AND a.status = 'active'
-       AND (last_heartbeat_at IS NULL OR last_heartbeat_at + wake_interval_seconds * interval '1 second' <= now())
-       ORDER BY last_heartbeat_at NULLS FIRST`, [COMPANY_ID]
+      `SELECT a.id, a.slug, a.name, a.role, a.system_prompt, a.allowed_actions, a.runtime_type AS "runtimeType", a.model,
+              a.workspace_path AS "workspacePath", a.codex_home_path AS "codexHomePath", a.max_runtime_seconds AS "maxRuntimeSeconds",
+              a.max_monthly_cents AS "maxMonthlyCents", a.monthly_spend_cents AS "monthlySpendCents",
+              a.estimated_run_cents AS "estimatedRunCents", a.allowed_tools AS "allowedTools",
+              d.policy_markdown AS department_policy, d.slug AS department_slug
+       FROM agents a
+       LEFT JOIN departments d ON d.id = a.department_id
+       WHERE a.company_id = $1 AND a.status = 'active'
+         AND (a.last_heartbeat_at IS NULL OR a.last_heartbeat_at + a.wake_interval_seconds * interval '1 second' <= now())
+       ORDER BY a.last_heartbeat_at NULLS FIRST`,
+      [COMPANY_ID]
     );
     for (const agent of due.rows) await this.heartbeat(agent);
     return due.rowCount ?? 0;
   }
 
   private async heartbeat(agent: AgentRow): Promise<void> {
-    const reviewIssue = agent.role === "Reviewer" ? await this.nextReviewIssue() : undefined;
-    if (reviewIssue) {
-      await this.verifyIssueForReview(agent, reviewIssue);
+    if (agent.role === "Reviewer") {
+      const review = await this.claimReviewIssue(agent);
+      if (review?.kind === "claimed") {
+        await this.verifyIssueForReview(agent, review);
+        return;
+      }
+      if (review?.kind === "blocked") return;
+    }
+
+    const issue = await this.claimIssueForExecution(agent);
+    if (issue?.kind === "claimed") {
+      await this.executeIssue(agent, issue);
       return;
     }
-    const issue = await this.nextIssue(agent.id);
-    const criteria = issue ? await loadIssueCriteria(this.pool, issue.id, issue.criteriaRevision) : [];
-    const task = issue ? undefined : await this.nextTask(agent.id);
-    const work: TaskRow | undefined = issue ? this.issueWork(issue, criteria) : task;
-    if (!work) {
-      // 빈 heartbeat에는 LLM 비용을 쓰지 않고 audit만 남겨 다음 wake가 원인을 구분할 수 있게 한다.
-      await withTransaction(this.pool, async (client) => {
-        await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
-        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.idle', $3)", [COMPANY_ID, agent.id, JSON.stringify({ reason: "할당된 실행 가능 업무 없음" })]);
-      });
+    if (issue?.kind === "blocked") return;
+
+    const task = await this.nextTask(agent.id);
+    if (task) {
+      await this.executeTask(agent, task);
       return;
     }
-    const runId = await this.startRun(agent, task?.id ?? null, issue?.id ?? null);
+    await this.recordIdleHeartbeat(agent);
+  }
+
+  private async recordIdleHeartbeat(agent: AgentRow): Promise<void> {
+    await withTransaction(this.pool, async (client) => {
+      await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
+      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.idle', $3)", [COMPANY_ID, agent.id, JSON.stringify({ reason: "할당된 실행 가능 업무 없음" })]);
+    });
+  }
+
+  private async executeTask(agent: AgentRow, task: TaskRow): Promise<void> {
+    const runId = await this.startTaskRun(agent, task.id);
     if (!runId) return;
     try {
-      const budget = await this.pool.query(
+      const budget = await this.pool.query<{ reservedCents: number }>(
         "UPDATE agents SET monthly_spend_cents = monthly_spend_cents + estimated_run_cents WHERE id = $1 AND monthly_spend_cents + estimated_run_cents <= max_monthly_cents RETURNING estimated_run_cents AS \"reservedCents\"",
         [agent.id]
       );
       if (!budget.rowCount) throw new Error("월 실행 예산이 소진되었습니다. 정책을 조정한 뒤 재개해야 합니다.");
       await this.pool.query("UPDATE heartbeat_runs SET reserved_cents = $1 WHERE id = $2", [budget.rows[0]?.reservedCents ?? 0, runId]);
-      const company = await this.pool.query<{ mission: string }>("SELECT mission FROM companies WHERE id = $1", [COMPANY_ID]);
-      const wiki = await this.pool.query<WikiContext>("SELECT path, title, body_markdown AS \"bodyMarkdown\", scope, scope_ref AS \"scopeRef\", tags, authority, expires_at AS \"expiresAt\", updated_at AS \"updatedAt\" FROM wiki_pages WHERE company_id = $1 AND status = 'approved'", [COMPANY_ID]);
-      const selectedWiki = selectWiki(wiki.rows, { departmentSlug: agent.department_slug, agentSlug: agent.slug, projectSlug: work.project_slug, taskText: [work.title, work.objective, work.next_action].join(" ") });
-      const checkpoint = issue ? await this.pool.query<CheckpointContext>("SELECT summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1", [issue.id]) : await this.pool.query<CheckpointContext>("SELECT summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM task_checkpoints WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1", [task?.id]);
-      const executionAgent: AgentRow = { ...agent, workspacePath: issue ? this.issueWorkspacePath(issue, agent) : resolveWorkspacePath(agent) };
-      const runtime = this.fallbackRuntime ?? selectRuntime(executionAgent);
-      const skills = await this.pool.query("SELECT s.slug, s.title, s.description, s.content_markdown AS \"contentMarkdown\" FROM skills s JOIN agent_skill_assignments asa ON asa.skill_id = s.id WHERE asa.agent_id = $1 AND asa.enabled = true AND s.status = 'approved' ORDER BY asa.required DESC, s.updated_at DESC", [agent.id]);
-      const prompt = compilePrompt({ companyMission: company.rows[0]?.mission ?? "", agent: { name: agent.name, role: agent.role, systemPrompt: agent.system_prompt, departmentPolicy: agent.department_policy, allowedActions: agent.allowed_actions, allowedTools: agent.allowedTools }, task: { title: work.title, objective: work.objective, nextAction: work.next_action, status: work.status }, checkpoint: checkpoint.rows[0], wiki: selectedWiki, skills: skills.rows });
-      const result = await runtime.run({ prompt, agent: executionAgent, task: work, wiki: selectedWiki, skills: skills.rows });
-      const requestedStatus = issue ? result.taskPatch?.status : undefined;
-      const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
-      const canEvaluate = Boolean(issue && completionRequested && result.checkpoint && result.checkpoint.blockers.length === 0);
-      const verificationBatch = canEvaluate && issue ? await evaluateVerificationBatch({ criteria, workspacePath: executionAgent.workspacePath }) : undefined;
-      const evidenceComplete = Boolean(verificationBatch && isCompletePassingBatch(criteria, verificationBatch, verificationBatch.results));
+      const executionAgent: AgentRow = { ...agent, workspacePath: resolveWorkspacePath(agent) };
+      const context = await this.loadRuntimeContext(agent, executionAgent, task, "task", task.id);
+      const result = await context.runtime.run({ prompt: context.prompt, agent: executionAgent, task, wiki: context.wiki, skills: context.skills });
       await withTransaction(this.pool, async (client) => {
-        const verificationRunId = issue && verificationBatch ? await persistVerificationBatch(client, { companyId: COMPANY_ID, issueId: issue.id, criteriaRevision: issue.criteriaRevision, issueStatusVersion: issue.statusVersion, source: "worker", heartbeatRunId: runId, actorAgentId: agent.id, batch: verificationBatch }) : null;
-        if (issue && result.taskPatch) {
-          const approvalRequested = requestedStatus === "needs_approval";
-          let targetStatus: IssueStatus | undefined = requestedStatus;
-          let nextAction = result.taskPatch.nextAction;
-          if (completionRequested) {
-            targetStatus = evidenceComplete ? "in_review" : "blocked";
-            if (!evidenceComplete) nextAction = "완료 후보에는 blocker 없는 checkpoint와 현재 criterion revision의 등록 verifier PASS 결과가 모두 필요합니다.";
-          } else if (approvalRequested) {
-            targetStatus = "blocked";
-            nextAction = "Issue 승인 흐름이 아직 구현되지 않았습니다. 필요한 승인 대상과 해제 조건을 기록한 뒤 재개하십시오.";
-          }
-          let persistedStatus = issue.status;
-          if (targetStatus && targetStatus !== issue.status) {
-            persistedStatus = (await transitionIssue(client, { issueId: issue.id, companyId: COMPANY_ID, actor: "worker", expectedStatusVersion: issue.statusVersion, targetStatus })).status;
-          }
-          await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: persistedStatus, evidenceComplete, criteriaRevision: issue.criteriaRevision, verificationRunId, verificationOutcome: verificationBatch?.outcome ?? null, nextAction })]);
-        }
-        if (task && result.taskPatch) {
+        if (result.taskPatch) {
           const requested = result.taskPatch.status;
           const nextStatus = requested === "done" && task.requires_review ? "in_review" : requested === "done" && task.requires_approval ? "needs_approval" : requested;
           await client.query("UPDATE tasks SET status = COALESCE($1, status), next_action = COALESCE($2, next_action) WHERE id = $3", [nextStatus ?? null, result.taskPatch.nextAction ?? null, task.id]);
@@ -92,11 +171,69 @@ export class CompanyWorker {
             await client.query("INSERT INTO approvals (company_id, task_id, requested_by_agent_id, kind, payload) VALUES ($1, $2, $3, 'task_completion', $4)", [COMPANY_ID, task.id, agent.id, JSON.stringify({ requestedStatus: requested, summary: result.summary })]);
           }
         }
-        if (task && result.checkpoint) {
+        if (result.checkpoint) {
           await client.query("INSERT INTO task_checkpoints (task_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [task.id, agent.id, runId, result.summary, JSON.stringify(result.checkpoint.artifacts), JSON.stringify(result.checkpoint.verification), JSON.stringify(result.checkpoint.blockers), result.checkpoint.nextAction]);
         }
-        if (issue && result.checkpoint) {
-          await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [issue.id, agent.id, runId, result.summary, JSON.stringify(result.checkpoint.artifacts), JSON.stringify(result.checkpoint.verification), JSON.stringify(result.checkpoint.blockers), result.checkpoint.nextAction]);
+        await this.persistMemoryCandidates(client, agent.id, task.id, result.memoryCandidates);
+        await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
+        await client.query("UPDATE heartbeat_runs SET status = 'succeeded', summary = $1, finished_at = now() WHERE id = $2", [result.summary, runId]);
+        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'heartbeat.succeeded', $3)", [COMPANY_ID, agent.id, JSON.stringify({ runId, taskId: task.id })]);
+      });
+    } catch (error: unknown) {
+      await this.failTaskRun(agent.id, runId, task.id, error);
+    } finally {
+      await this.pool.query("DELETE FROM agent_execution_locks WHERE agent_id = $1 AND run_id = $2", [agent.id, runId]);
+    }
+  }
+
+  private async executeIssue(agent: AgentRow, claim: IssueExecutionClaim): Promise<void> {
+    const { issue, criteria, contract, runId, executionAgent } = claim;
+    try {
+      const work = this.issueWork(issue, criteria, contract.contract);
+      const context = await this.loadRuntimeContext(agent, executionAgent, work, "issue", issue.id);
+      const result = await context.runtime.run({ prompt: context.prompt, agent: executionAgent, task: work, wiki: context.wiki, skills: context.skills });
+      const requestedStatus = result.taskPatch?.status;
+      const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
+      const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
+      const verificationBatch = canEvaluate ? await evaluateVerificationBatch({ criteria, workspacePath: executionAgent.workspacePath }) : undefined;
+      const evidenceComplete = Boolean(verificationBatch && isCompletePassingBatch(criteria, verificationBatch, verificationBatch.results));
+
+      await withTransaction(this.pool, async (client) => {
+        await this.assertIssueLease(client, claim);
+        const verificationRunId = verificationBatch ? await persistVerificationBatch(client, {
+          companyId: COMPANY_ID,
+          issueId: issue.id,
+          criteriaRevision: issue.criteriaRevision,
+          issueStatusVersion: issue.statusVersion,
+          executionContractRevision: contract.revision,
+          executionContractDigest: contract.digest,
+          source: "worker",
+          heartbeatRunId: runId,
+          actorAgentId: agent.id,
+          batch: verificationBatch
+        }) : null;
+        let persistedStatus = issue.status;
+        let persistedStatusVersion = issue.statusVersion;
+        let nextAction = result.taskPatch?.nextAction ?? "다음 checkpoint에서 수락 조건과 실행 계약을 다시 확인합니다.";
+        if (result.taskPatch) {
+          const approvalRequested = requestedStatus === "needs_approval";
+          let targetStatus: IssueStatus | undefined = requestedStatus;
+          if (completionRequested) {
+            targetStatus = evidenceComplete ? "in_review" : "blocked";
+            if (!evidenceComplete) nextAction = "완료 후보에는 blocker 없는 checkpoint와 현재 criterion revision의 등록 verifier PASS 결과가 모두 필요합니다.";
+          } else if (approvalRequested) {
+            targetStatus = "blocked";
+            nextAction = "Issue 승인 흐름이 아직 구현되지 않았습니다. 필요한 승인 대상과 해제 조건을 기록한 뒤 재개하십시오.";
+          }
+          if (targetStatus && targetStatus !== issue.status) {
+            const transition = await transitionIssue(client, { issueId: issue.id, companyId: COMPANY_ID, actor: "worker", expectedStatusVersion: issue.statusVersion, targetStatus, executionLockId: runId });
+            persistedStatus = transition.status;
+            persistedStatusVersion = transition.statusVersion;
+          }
+        }
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: persistedStatus, statusVersion: persistedStatusVersion, evidenceComplete, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationRunId, verificationOutcome: verificationBatch?.outcome ?? null, nextAction })]);
+        if (result.checkpoint) {
+          await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [issue.id, agent.id, runId, result.summary, JSON.stringify(result.checkpoint.artifacts), JSON.stringify(result.checkpoint.verification), JSON.stringify(result.checkpoint.blockers), nextAction]);
           for (const reference of result.checkpoint.artifacts) {
             const kind = reference.startsWith("http://") || reference.startsWith("https://") ? "url" : reference.endsWith(".md") ? "document" : "file";
             await client.query(
@@ -107,122 +244,383 @@ export class CompanyWorker {
             );
           }
         }
-        for (const memory of result.memoryCandidates ?? []) {
-          if (memory.confidence < 0.8) continue;
-          await client.query(
-            `INSERT INTO memory_proposals (company_id, source_agent_id, task_id, title, claim, evidence, reuse_when, confidence)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-            [COMPANY_ID, agent.id, task?.id ?? null, memory.title, memory.claim, memory.evidence, memory.reuseWhen, memory.confidence]
-          );
-        }
+        await this.persistMemoryCandidates(client, agent.id, null, result.memoryCandidates);
+        const verifierRejectedCompletion = completionRequested && !evidenceComplete;
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
-        await client.query("UPDATE heartbeat_runs SET status = 'succeeded', summary = $1, finished_at = now() WHERE id = $2", [result.summary, runId]);
-        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'heartbeat.succeeded', $3)", [COMPANY_ID, agent.id, JSON.stringify({ runId, taskId: task?.id, issueId: issue?.id })]);
+        await client.query("UPDATE heartbeat_runs SET status = $1, summary = $2, error_message = $3, finished_at = now() WHERE id = $4", [verifierRejectedCompletion ? "failed" : "succeeded", result.summary, verifierRejectedCompletion ? "완료 요청이 현재 verifier evidence를 통과하지 못했습니다." : null, runId]);
+        await this.releaseIssueLease(client, issue.id, runId);
+        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, $3, $4)", [COMPANY_ID, agent.id, verifierRejectedCompletion ? "heartbeat.issue.verification_failed" : "heartbeat.succeeded", JSON.stringify({ runId, issueId: issue.id, executionContractRevision: contract.revision })]);
       });
     } catch (error: unknown) {
-      await this.failRun(agent.id, runId, task?.id, error);
+      if (error instanceof IssueLeaseLostError) await this.supersedeRun(agent.id, runId, error.message);
+      else await this.failClaimedIssueRun(agent.id, claim, "worker", error);
     } finally {
       await this.pool.query("DELETE FROM agent_execution_locks WHERE agent_id = $1 AND run_id = $2", [agent.id, runId]);
     }
   }
 
-  private async verifyIssueForReview(agent: AgentRow, issue: IssueRow): Promise<void> {
-    const runId = await this.startRun(agent, null, issue.id);
-    if (!runId) return;
+  private async verifyIssueForReview(agent: AgentRow, claim: ReviewExecutionClaim): Promise<void> {
+    const { issue, criteria, contract, runId, executionAgent } = claim;
     try {
-      const criteria = await loadIssueCriteria(this.pool, issue.id, issue.criteriaRevision);
-      const executionAgent: AgentRow = { ...agent, workspacePath: this.issueWorkspacePath(issue, agent) };
       const batch = await evaluateVerificationBatch({ criteria, workspacePath: executionAgent.workspacePath });
       const evidenceComplete = isCompletePassingBatch(criteria, batch, batch.results);
       await withTransaction(this.pool, async (client) => {
-        const verificationRunId = await persistVerificationBatch(client, { companyId: COMPANY_ID, issueId: issue.id, criteriaRevision: issue.criteriaRevision, issueStatusVersion: issue.statusVersion, source: "reviewer", heartbeatRunId: runId, actorAgentId: agent.id, batch });
+        await this.assertIssueLease(client, claim);
+        const verificationRunId = await persistVerificationBatch(client, {
+          companyId: COMPANY_ID,
+          issueId: issue.id,
+          criteriaRevision: issue.criteriaRevision,
+          issueStatusVersion: issue.statusVersion,
+          executionContractRevision: contract.revision,
+          executionContractDigest: contract.digest,
+          source: "reviewer",
+          heartbeatRunId: runId,
+          actorAgentId: agent.id,
+          batch
+        });
         let persistedStatus = issue.status;
-        if (!evidenceComplete) persistedStatus = (await transitionIssue(client, { issueId: issue.id, companyId: COMPANY_ID, actor: "reviewer", expectedStatusVersion: issue.statusVersion, targetStatus: "blocked" })).status;
-        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.review.verification.completed', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, verificationRunId, criteriaRevision: issue.criteriaRevision, verificationOutcome: batch.outcome, evidenceComplete, status: persistedStatus })]);
+        let persistedStatusVersion = issue.statusVersion;
+        if (!evidenceComplete) {
+          const transition = await transitionIssue(client, { issueId: issue.id, companyId: COMPANY_ID, actor: "reviewer", expectedStatusVersion: issue.statusVersion, targetStatus: "blocked", executionLockId: runId });
+          persistedStatus = transition.status;
+          persistedStatusVersion = transition.statusVersion;
+        }
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.review.verification.completed', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, verificationRunId, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationOutcome: batch.outcome, evidenceComplete, status: persistedStatus, statusVersion: persistedStatusVersion })]);
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
         await client.query("UPDATE heartbeat_runs SET status = 'succeeded', summary = $1, finished_at = now() WHERE id = $2", [evidenceComplete ? "Reviewer verifier batch가 모든 criterion을 통과했습니다. 신뢰된 내부 운영자의 최종 결정을 기다립니다." : "Reviewer verifier batch가 실패하여 Issue를 blocked로 전환했습니다.", runId]);
-        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'heartbeat.review.verification.succeeded', $3)", [COMPANY_ID, agent.id, JSON.stringify({ runId, issueId: issue.id, verificationRunId, evidenceComplete })]);
+        await this.releaseIssueLease(client, issue.id, runId);
+        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'heartbeat.review.verification.succeeded', $3)", [COMPANY_ID, agent.id, JSON.stringify({ runId, issueId: issue.id, verificationRunId, evidenceComplete, executionContractRevision: contract.revision })]);
       });
     } catch (error: unknown) {
-      await this.failRun(agent.id, runId, undefined, error);
+      if (error instanceof IssueLeaseLostError) await this.supersedeRun(agent.id, runId, error.message);
+      else await this.failClaimedIssueRun(agent.id, claim, "reviewer", error);
     } finally {
       await this.pool.query("DELETE FROM agent_execution_locks WHERE agent_id = $1 AND run_id = $2", [agent.id, runId]);
     }
   }
 
-  private async startRun(agent: AgentRow, taskId: string | null, issueId: string | null): Promise<string | undefined> {
-    const started = await this.pool.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, task_id, issue_id, status) VALUES ($1, $2, $3, $4, 'started') RETURNING id", [COMPANY_ID, agent.id, taskId, issueId]);
+  private async claimIssueForExecution(agent: AgentRow): Promise<IssueExecutionClaim | CheckoutBlocked | undefined> {
+    try {
+      return await withTransaction(this.pool, async (client) => {
+        const selected = await client.query<IssueRow>(
+          `SELECT ${issueSelectColumns}
+           FROM issues i
+           LEFT JOIN projects p ON p.id = i.project_id
+           LEFT JOIN agents owner ON owner.id = i.assignee_agent_id
+           WHERE i.company_id = $1 AND i.assignee_agent_id = $2 AND i.status IN ('todo', 'in_progress')
+             AND (i.execution_lock_id IS NULL OR i.execution_lock_expires_at <= now())
+             AND NOT EXISTS (SELECT 1 FROM issue_dependencies d JOIN issues b ON b.id = d.blocker_issue_id WHERE d.issue_id = i.id AND b.status <> 'done')
+           ORDER BY i.priority ASC, i.updated_at ASC
+           FOR UPDATE OF i SKIP LOCKED
+           LIMIT 1`,
+          [COMPANY_ID, agent.id]
+        );
+        const issue = selected.rows[0];
+        if (!issue) return undefined;
+        const contractResult = await this.loadContractForCheckout(client, issue);
+        if (contractResult.blocker) {
+          await this.recordPreflightBlock(client, agent, issue, undefined, contractResult.blocker);
+          return { kind: "blocked", issueId: issue.id };
+        }
+        const contract = contractResult.contract!;
+        const policy = await this.loadAgentPolicyForUpdate(client, agent.id);
+        const blocker = await this.findWorkerPreflightBlocker(client, issue, policy, contract);
+        if (blocker) {
+          await this.recordPreflightBlock(client, agent, issue, contract, blocker);
+          return { kind: "blocked", issueId: issue.id };
+        }
+        const criteria = await loadIssueCriteria(client, issue.id, issue.criteriaRevision);
+        const effectiveAgent: AgentRow = { ...agent, allowedTools: policy.allowedTools, maxRuntimeSeconds: policy.maxRuntimeSeconds, maxMonthlyCents: policy.maxMonthlyCents, monthlySpendCents: policy.monthlySpendCents, estimatedRunCents: policy.estimatedRunCents };
+        const executionAgent: AgentRow = { ...effectiveAgent, workspacePath: this.issueWorkspacePath(issue, effectiveAgent), allowedTools: [...contract.contract.allowedTools], maxRuntimeSeconds: Math.min(policy.maxRuntimeSeconds, contract.contract.budget.maxRuntimeSeconds) };
+        const leaseSeconds = this.issueLeaseSeconds(executionAgent.maxRuntimeSeconds, criteria.length);
+        const started = await client.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, issue_id, status, execution_contract_revision, execution_contract_sha256) VALUES ($1, $2, $3, 'started', $4, $5) RETURNING id", [COMPANY_ID, agent.id, issue.id, contract.revision, contract.digest]);
+        const runId = started.rows[0]?.id;
+        if (!runId) throw new Error("Issue heartbeat run을 생성하지 못했습니다.");
+        if (!(await this.acquireAgentLock(client, agent.id, runId, leaseSeconds))) {
+          await client.query("DELETE FROM heartbeat_runs WHERE id = $1 AND status = 'started'", [runId]);
+          return undefined;
+        }
+        const claimed = await client.query<{ status: IssueStatus; statusVersion: number }>(
+          `UPDATE issues
+           SET status = CASE WHEN status = 'todo' THEN 'in_progress'::task_status ELSE status END,
+               status_version = status_version + CASE WHEN status = 'todo' THEN 1 ELSE 0 END,
+               execution_lock_id = $1, execution_lock_expires_at = now() + $2 * interval '1 second'
+           WHERE id = $3 AND company_id = $4 AND status_version = $5 AND execution_contract_revision = $6
+             AND (execution_lock_id IS NULL OR execution_lock_expires_at <= now())
+           RETURNING status::text AS status, status_version AS "statusVersion"`,
+          [runId, leaseSeconds, issue.id, COMPANY_ID, issue.statusVersion, contract.revision]
+        );
+        const claim = claimed.rows[0];
+        if (!claim) throw new IssueLeaseLostError("Issue checkout claim이 다른 실행과 충돌했습니다.");
+        const reserved = await client.query<{ reservedCents: number }>("UPDATE agents SET monthly_spend_cents = monthly_spend_cents + estimated_run_cents WHERE id = $1 AND monthly_spend_cents + estimated_run_cents <= max_monthly_cents RETURNING estimated_run_cents AS \"reservedCents\"", [agent.id]);
+        const reservedCents = reserved.rows[0]?.reservedCents;
+        if (reservedCents === undefined) throw new Error("월 실행 예산이 checkout 사이에 소진되었습니다.");
+        await client.query("UPDATE heartbeat_runs SET reserved_cents = $1 WHERE id = $2", [reservedCents, runId]);
+        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'heartbeat.issue.claimed', $3)", [COMPANY_ID, agent.id, JSON.stringify({ runId, issueId: issue.id, executionContractRevision: contract.revision, executionContractDigest: contract.digest, leaseSeconds })]);
+        return { kind: "claimed", issue: { ...issue, status: claim.status, statusVersion: claim.statusVersion, executionLockId: runId }, criteria, contract, runId, executionAgent };
+      });
+    } catch (error: unknown) {
+      if (error instanceof IssueLeaseLostError) return undefined;
+      throw error;
+    }
+  }
+
+  private async claimReviewIssue(agent: AgentRow): Promise<ReviewExecutionClaim | CheckoutBlocked | undefined> {
+    try {
+      return await withTransaction(this.pool, async (client) => {
+        const selected = await client.query<IssueRow>(
+          `SELECT ${issueSelectColumns}
+           FROM issues i
+           LEFT JOIN projects p ON p.id = i.project_id
+           LEFT JOIN agents owner ON owner.id = i.assignee_agent_id
+           LEFT JOIN issue_execution_contracts contract ON contract.issue_id = i.id AND contract.execution_contract_revision = i.execution_contract_revision
+           WHERE i.company_id = $1 AND i.status = 'in_review'
+             AND (i.execution_lock_id IS NULL OR i.execution_lock_expires_at <= now())
+             AND NOT EXISTS (
+               SELECT 1 FROM issue_verification_runs vr
+               WHERE vr.issue_id = i.id AND vr.criteria_revision = i.criteria_revision AND vr.issue_status_version = i.status_version
+                 AND vr.execution_contract_revision = i.execution_contract_revision AND vr.execution_contract_sha256 = contract.contract_sha256
+                 AND vr.source = 'reviewer' AND vr.registry_fingerprint_sha256 = $2
+             )
+           ORDER BY i.priority ASC, i.updated_at ASC
+           FOR UPDATE OF i SKIP LOCKED
+           LIMIT 1`,
+          [COMPANY_ID, VERIFIER_REGISTRY_DIGEST]
+        );
+        const issue = selected.rows[0];
+        if (!issue) return undefined;
+        const contractResult = await this.loadContractForCheckout(client, issue);
+        if (contractResult.blocker) {
+          await this.recordPreflightBlock(client, agent, issue, undefined, contractResult.blocker);
+          return { kind: "blocked", issueId: issue.id };
+        }
+        const contract = contractResult.contract!;
+        const contractBlocker = this.findExecutionContractPreflightBlocker(contract);
+        if (contractBlocker) {
+          await this.recordPreflightBlock(client, agent, issue, contract, contractBlocker);
+          return { kind: "blocked", issueId: issue.id };
+        }
+        const criteria = await loadIssueCriteria(client, issue.id, issue.criteriaRevision);
+        const executionAgent: AgentRow = { ...agent, workspacePath: this.issueWorkspacePath(issue, agent) };
+        const leaseSeconds = this.issueLeaseSeconds(0, criteria.length);
+        const started = await client.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, issue_id, status, execution_contract_revision, execution_contract_sha256) VALUES ($1, $2, $3, 'started', $4, $5) RETURNING id", [COMPANY_ID, agent.id, issue.id, contract.revision, contract.digest]);
+        const runId = started.rows[0]?.id;
+        if (!runId) throw new Error("Reviewer heartbeat run을 생성하지 못했습니다.");
+        if (!(await this.acquireAgentLock(client, agent.id, runId, leaseSeconds))) {
+          await client.query("DELETE FROM heartbeat_runs WHERE id = $1 AND status = 'started'", [runId]);
+          return undefined;
+        }
+        const claimed = await client.query(
+          `UPDATE issues
+           SET execution_lock_id = $1, execution_lock_expires_at = now() + $2 * interval '1 second'
+           WHERE id = $3 AND company_id = $4 AND status = 'in_review' AND status_version = $5 AND execution_contract_revision = $6
+             AND (execution_lock_id IS NULL OR execution_lock_expires_at <= now())
+           RETURNING id`,
+          [runId, leaseSeconds, issue.id, COMPANY_ID, issue.statusVersion, contract.revision]
+        );
+        if (!claimed.rowCount) throw new IssueLeaseLostError("Reviewer Issue checkout claim이 다른 실행과 충돌했습니다.");
+        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'heartbeat.review.claimed', $3)", [COMPANY_ID, agent.id, JSON.stringify({ runId, issueId: issue.id, executionContractRevision: contract.revision, executionContractDigest: contract.digest, leaseSeconds })]);
+        return { kind: "claimed", issue: { ...issue, executionLockId: runId }, criteria, contract, runId, executionAgent };
+      });
+    } catch (error: unknown) {
+      if (error instanceof IssueLeaseLostError) return undefined;
+      throw error;
+    }
+  }
+
+  private async loadContractForCheckout(client: pg.PoolClient, issue: IssueRow): Promise<{ contract?: StoredExecutionContract; blocker?: CheckoutBlocker }> {
+    if (!issue.executionContractRevision) return { blocker: { code: "execution_contract_missing", message: "실행 계약 revision이 없는 기존 Issue는 checkout할 수 없습니다.", nextAction: "scope, allowedTools, riskClass, budget, stopConditions, rollbackPlan, escalationOwner를 포함한 실행 계약을 등록하십시오." } };
+    try {
+      const contract = await loadIssueExecutionContract(client, issue.id, issue.executionContractRevision);
+      if (!contract) return { blocker: { code: "execution_contract_missing", message: "Issue가 가리키는 실행 계약 snapshot을 찾을 수 없습니다.", nextAction: "Issue 실행 계약을 새 revision으로 다시 등록하고 상태를 todo로 전환하십시오." } };
+      return { contract };
+    } catch (error: unknown) {
+      return { blocker: { code: "execution_contract_integrity_failed", message: error instanceof Error ? error.message : String(error), nextAction: "계약 snapshot의 무결성과 입력 형식을 확인한 뒤 새 실행 계약 revision을 등록하십시오." } };
+    }
+  }
+
+  private async loadAgentPolicyForUpdate(client: pg.PoolClient, agentId: string): Promise<AgentPolicyRow> {
+    const result = await client.query<AgentPolicyRow>(
+      `SELECT allowed_tools AS "allowedTools", max_runtime_seconds AS "maxRuntimeSeconds", max_monthly_cents AS "maxMonthlyCents",
+              monthly_spend_cents AS "monthlySpendCents", estimated_run_cents AS "estimatedRunCents"
+       FROM agents WHERE id = $1 AND company_id = $2 FOR UPDATE`,
+      [agentId, COMPANY_ID]
+    );
+    const policy = result.rows[0];
+    if (!policy) throw new Error("checkout할 직원을 찾을 수 없습니다.");
+    return policy;
+  }
+
+  private async findWorkerPreflightBlocker(client: pg.PoolClient, issue: IssueRow, policy: AgentPolicyRow, contract: StoredExecutionContract): Promise<CheckoutBlocker | undefined> {
+    const contractBlocker = this.findExecutionContractPreflightBlocker(contract);
+    if (contractBlocker) return contractBlocker;
+    const unavailableTools = contract.contract.allowedTools.filter((tool) => !policy.allowedTools.includes(tool));
+    if (unavailableTools.length > 0) return { code: "tool_policy_mismatch", message: `실행 계약이 요구한 도구(${unavailableTools.join(", ")})가 담당 Agent 정책에 없습니다.`, nextAction: "Agent 정책을 확장하거나 실행 계약의 allowedTools를 담당 Agent 권한의 부분집합으로 수정하십시오." };
+    if (policy.monthlySpendCents + policy.estimatedRunCents > policy.maxMonthlyCents) return { code: "agent_monthly_budget_exhausted", message: "담당 Agent의 월 실행 예산이 다음 실행 예약 비용을 감당하지 못합니다.", nextAction: "Agent 월 예산 또는 예약 비용을 조정한 뒤 Issue를 todo로 재개하십시오." };
+    const usage = await client.query<{ runCount: number; failureCount: number; reservedCents: number }>(
+      `SELECT count(*)::int AS "runCount", count(*) FILTER (WHERE h.status = 'failed')::int AS "failureCount", COALESCE(sum(h.reserved_cents), 0)::int AS "reservedCents"
+       FROM heartbeat_runs h
+       JOIN agents a ON a.id = h.agent_id
+       WHERE h.issue_id = $1 AND h.execution_contract_revision = $2 AND a.role <> 'Reviewer'`,
+      [issue.id, contract.revision]
+    );
+    const totals = usage.rows[0] ?? { runCount: 0, failureCount: 0, reservedCents: 0 };
+    if (totals.runCount >= contract.contract.budget.maxIterations) return { code: "iteration_budget_exhausted", message: `현재 계약 revision의 checkout 횟수 ${totals.runCount}회가 최대 ${contract.contract.budget.maxIterations}회에 도달했습니다.`, nextAction: "기존 checkpoint를 검토해 접근을 변경하거나, 근거와 함께 새 실행 계약 revision의 반복 상한을 승인하십시오." };
+    if (totals.failureCount >= contract.contract.budget.maxFailures) return { code: "failure_budget_exhausted", message: `현재 계약 revision의 실패 run ${totals.failureCount}회가 최대 ${contract.contract.budget.maxFailures}회에 도달했습니다.`, nextAction: "실패 원인을 수정하고 rollback 또는 escalation 계획을 갱신한 뒤 새 계약 revision으로 재개하십시오." };
+    if (totals.reservedCents + policy.estimatedRunCents > contract.contract.budget.maxCostCents) return { code: "issue_cost_budget_exhausted", message: `Issue 비용 상한 ${contract.contract.budget.maxCostCents} cent가 다음 예약 비용을 감당하지 못합니다.`, nextAction: "Issue 비용 예산을 근거와 함께 갱신하거나 더 낮은 비용의 Agent 정책을 선택하십시오." };
+    return undefined;
+  }
+
+  private findExecutionContractPreflightBlocker(contract: StoredExecutionContract): CheckoutBlocker | undefined {
+    if (contract.contract.riskClass === "high") return { code: "approval_required", message: "고위험 실행 계약은 Issue Approval 모델이 구현되기 전에는 자동 checkout할 수 없습니다.", nextAction: "승인자, 실행 범위, rollback 검증을 기록한 Issue Approval을 만든 뒤 재개하십시오." };
+    if (contract.contract.allowedTools.includes("web") && contract.contract.budget.maxExternalActions === 0) return { code: "web_requires_external_action_budget", message: "web 도구는 네트워크 접근을 열 수 있으므로 maxExternalActions가 0인 계약에서는 실행할 수 없습니다.", nextAction: "web 도구를 제거하거나, 외부 action 승인·accounting이 구현된 뒤 명시적 외부 action 예산으로 새 계약 revision을 등록하십시오." };
+    if (contract.contract.budget.maxExternalActions > 0) return { code: "external_action_budget_unsupported", message: "외부 action 계수와 승인 기록이 아직 구현되지 않아 maxExternalActions가 1 이상인 계약은 실행할 수 없습니다.", nextAction: "외부 action 수를 0으로 제한하거나 Issue Approval과 action accounting 구현 뒤 재개하십시오." };
+    return undefined;
+  }
+
+  private async recordPreflightBlock(client: pg.PoolClient, agent: AgentRow, issue: IssueRow, contract: StoredExecutionContract | undefined, blocker: CheckoutBlocker): Promise<void> {
+    const updated = await client.query<{ statusVersion: number }>(
+      `UPDATE issues
+       SET status = 'blocked', status_version = status_version + 1, closed_at = NULL,
+           execution_lock_id = NULL, execution_lock_expires_at = NULL
+       WHERE id = $1 AND company_id = $2 AND status_version = $3
+       RETURNING status_version AS "statusVersion"`,
+      [issue.id, COMPANY_ID, issue.statusVersion]
+    );
+    const next = updated.rows[0];
+    if (!next) throw new IssueLeaseLostError("Issue checkout blocker 기록이 다른 상태 변경과 충돌했습니다.");
+    await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, NULL, $3, '[]'::jsonb, '[]'::jsonb, $4, $5)", [issue.id, agent.id, `시스템 checkout preflight가 실행 계약 때문에 중단되었습니다: ${blocker.message}`, JSON.stringify([blocker.code]), blocker.nextAction]);
+    await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'system', $3, 'issue.checkout.blocked', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ reasonCode: blocker.code, message: blocker.message, nextAction: blocker.nextAction, statusVersion: next.statusVersion, executionContractRevision: contract?.revision ?? issue.executionContractRevision, executionContractDigest: contract?.digest ?? null })]);
+    await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
+    await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.issue.checkout_blocked', $3)", [COMPANY_ID, agent.id, JSON.stringify({ issueId: issue.id, reasonCode: blocker.code, executionContractRevision: contract?.revision ?? issue.executionContractRevision })]);
+  }
+
+  private async assertIssueLease(client: pg.PoolClient, claim: IssueExecutionClaim | ReviewExecutionClaim): Promise<void> {
+    const current = await client.query<{ status: IssueStatus; statusVersion: number; executionContractRevision: number | null; executionLockId: string | null; executionLockExpiresAt: Date | null }>(
+      `SELECT status::text AS status, status_version AS "statusVersion", execution_contract_revision AS "executionContractRevision",
+              execution_lock_id AS "executionLockId", execution_lock_expires_at AS "executionLockExpiresAt"
+       FROM issues WHERE id = $1 AND company_id = $2 FOR UPDATE`,
+      [claim.issue.id, COMPANY_ID]
+    );
+    const issue = current.rows[0];
+    if (!issue || issue.status !== claim.issue.status || issue.statusVersion !== claim.issue.statusVersion || issue.executionContractRevision !== claim.contract.revision || issue.executionLockId !== claim.runId || !issue.executionLockExpiresAt || issue.executionLockExpiresAt.getTime() <= Date.now()) throw new IssueLeaseLostError("Issue checkout lease가 만료되었거나 상태·계약 revision이 변경되었습니다.");
+  }
+
+  private async releaseIssueLease(client: pg.PoolClient, issueId: string, runId: string): Promise<void> {
+    await client.query("UPDATE issues SET execution_lock_id = NULL, execution_lock_expires_at = NULL WHERE id = $1 AND execution_lock_id = $2", [issueId, runId]);
+  }
+
+  private async failClaimedIssueRun(agentId: string, claim: IssueExecutionClaim | ReviewExecutionClaim, source: "worker" | "reviewer", error: unknown): Promise<void> {
+    const message = error instanceof Error ? error.message : String(error);
+    const settled = await withTransaction(this.pool, async (client) => {
+      const updated = await client.query<{ statusVersion: number }>(
+        `UPDATE issues
+         SET status = 'blocked', status_version = status_version + 1, closed_at = NULL,
+             execution_lock_id = NULL, execution_lock_expires_at = NULL
+         WHERE id = $1 AND company_id = $2 AND status = $3::task_status AND status_version = $4
+           AND execution_lock_id = $5 AND execution_lock_expires_at > now() AND execution_contract_revision = $6
+         RETURNING status_version AS "statusVersion"`,
+        [claim.issue.id, COMPANY_ID, claim.issue.status, claim.issue.statusVersion, claim.runId, claim.contract.revision]
+      );
+      const transition = updated.rows[0];
+      if (!transition) return false;
+      const blockerCode = `${source}_run_failed`;
+      await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, '[]'::jsonb, '[]'::jsonb, $5, $6)", [claim.issue.id, agentId, claim.runId, `${source} 실행이 실패해 자동 재시도를 중단했습니다: ${message.slice(0, 2_000)}`, JSON.stringify([blockerCode]), "오류를 재현하고 계약·환경·rollback 계획을 갱신한 뒤 운영자가 todo로 재개하십시오."]);
+      await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'system', $3, 'issue.execution.failed', $4)", [COMPANY_ID, claim.issue.id, agentId, JSON.stringify({ runId: claim.runId, source, error: message.slice(0, 1_000), reasonCode: blockerCode, statusVersion: transition.statusVersion, executionContractRevision: claim.contract.revision, executionContractDigest: claim.contract.digest })]);
+      await client.query("UPDATE heartbeat_runs SET status = 'failed', error_message = $1, finished_at = now() WHERE id = $2", [message.slice(0, 5_000), claim.runId]);
+      await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agentId]);
+      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.issue.failed', $3)", [COMPANY_ID, agentId, JSON.stringify({ runId: claim.runId, issueId: claim.issue.id, source, error: message.slice(0, 1_000) })]);
+      return true;
+    });
+    if (!settled) await this.supersedeRun(agentId, claim.runId, "Issue checkout lease가 다른 실행으로 대체되어 결과를 저장하지 않았습니다.");
+  }
+
+  private async supersedeRun(agentId: string, runId: string, message: string): Promise<void> {
+    await withTransaction(this.pool, async (client) => {
+      await client.query("UPDATE heartbeat_runs SET status = 'superseded', error_message = $1, finished_at = now() WHERE id = $2 AND status = 'started'", [message.slice(0, 5_000), runId]);
+      await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agentId]);
+      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.superseded', $3)", [COMPANY_ID, agentId, JSON.stringify({ runId, reason: message.slice(0, 1_000) })]);
+    });
+  }
+
+  private async startTaskRun(agent: AgentRow, taskId: string): Promise<string | undefined> {
+    const started = await this.pool.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, task_id, status) VALUES ($1, $2, $3, 'started') RETURNING id", [COMPANY_ID, agent.id, taskId]);
     const runId = started.rows[0]?.id;
     if (!runId) throw new Error("heartbeat run을 생성하지 못했습니다.");
     const lock = await this.pool.query(
       `INSERT INTO agent_execution_locks (agent_id, run_id, expires_at) VALUES ($1, $2, now() + $3 * interval '1 second')
        ON CONFLICT (agent_id) DO UPDATE SET run_id = EXCLUDED.run_id, locked_at = now(), expires_at = EXCLUDED.expires_at
        WHERE agent_execution_locks.expires_at < now() RETURNING agent_id`,
-      [agent.id, runId, agent.maxRuntimeSeconds + 60]
+      [agent.id, runId, agent.maxRuntimeSeconds + LEASE_GRACE_SECONDS]
     );
     if (lock.rowCount) return runId;
-    // 실행 잠금 충돌은 작업 실패가 아니므로 started run을 남기지 않는다.
     await this.pool.query("DELETE FROM heartbeat_runs WHERE id = $1 AND status = 'started'", [runId]);
     return undefined;
   }
 
-  private async failRun(agentId: string, runId: string, taskId: string | undefined, error: unknown): Promise<void> {
+  private async acquireAgentLock(client: pg.PoolClient, agentId: string, runId: string, leaseSeconds: number): Promise<boolean> {
+    const lock = await client.query(
+      `INSERT INTO agent_execution_locks (agent_id, run_id, expires_at) VALUES ($1, $2, now() + $3 * interval '1 second')
+       ON CONFLICT (agent_id) DO UPDATE SET run_id = EXCLUDED.run_id, locked_at = now(), expires_at = EXCLUDED.expires_at
+       WHERE agent_execution_locks.expires_at < now() RETURNING agent_id`,
+      [agentId, runId, leaseSeconds]
+    );
+    return Boolean(lock.rowCount);
+  }
+
+  private async failTaskRun(agentId: string, runId: string, taskId: string, error: unknown): Promise<void> {
     const message = error instanceof Error ? error.message : String(error);
     await this.pool.query("UPDATE agents SET status = 'error' WHERE id = $1", [agentId]);
     await this.pool.query("UPDATE heartbeat_runs SET status = 'failed', error_message = $1, finished_at = now() WHERE id = $2", [message.slice(0, 5_000), runId]);
-    if (taskId) await this.pool.query("UPDATE tasks SET run_attempts = run_attempts + 1, last_error = $1 WHERE id = $2", [message.slice(0, 5_000), taskId]);
-    await this.pool.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.failed', $3)", [COMPANY_ID, agentId, JSON.stringify({ runId, error: message.slice(0, 1000) })]);
+    await this.pool.query("UPDATE tasks SET run_attempts = run_attempts + 1, last_error = $1 WHERE id = $2", [message.slice(0, 5_000), taskId]);
+    await this.pool.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.failed', $3)", [COMPANY_ID, agentId, JSON.stringify({ runId, error: message.slice(0, 1_000) })]);
   }
 
-  private issueWork(issue: IssueRow, criteria: readonly IssueCriterionContract[]): TaskRow {
-    const acceptanceCriteria = criteria.map((criterion) => {
-      if (criterion.legacy) return `- [${criterion.id}] ${criterion.description} (legacy: verifier 미구성)`;
-      return `- [${criterion.id}] ${criterion.description}\n  verifierKey: ${criterion.verifierKey}\n  verifierConfig: ${JSON.stringify(criterion.verifierConfig)}`;
-    }).join("\n") || "- 구성된 수락 조건이 없습니다.";
-    return { id: issue.id, title: issue.title, objective: `${issue.description}\n\n수락 조건:\n${acceptanceCriteria}`, next_action: "수락 조건을 만족하는 다음 검증 가능한 행동을 수행한다.", status: issue.status, priority: issue.priority, project_slug: issue.project_slug, requires_review: true, requires_approval: false };
+  private async loadRuntimeContext(agent: AgentRow, executionAgent: AgentRow, work: TaskRow, checkpointKind: "task" | "issue", checkpointId: string): Promise<{ runtime: LlmRuntime; prompt: string; wiki: WikiContext[]; skills: unknown[] }> {
+    const [company, wiki, checkpoint, skills] = await Promise.all([
+      this.pool.query<{ mission: string }>("SELECT mission FROM companies WHERE id = $1", [COMPANY_ID]),
+      this.pool.query<WikiContext>("SELECT path, title, body_markdown AS \"bodyMarkdown\", scope, scope_ref AS \"scopeRef\", tags, authority, expires_at AS \"expiresAt\", updated_at AS \"updatedAt\" FROM wiki_pages WHERE company_id = $1 AND status = 'approved'", [COMPANY_ID]),
+      this.pool.query<CheckpointContext>(checkpointKind === "issue" ? "SELECT summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1" : "SELECT summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM task_checkpoints WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1", [checkpointId]),
+      this.pool.query("SELECT s.slug, s.title, s.description, s.content_markdown AS \"contentMarkdown\" FROM skills s JOIN agent_skill_assignments asa ON asa.skill_id = s.id WHERE asa.agent_id = $1 AND asa.enabled = true AND s.status = 'approved' ORDER BY asa.required DESC, s.updated_at DESC", [agent.id])
+    ]);
+    const selectedWiki = selectWiki(wiki.rows, { departmentSlug: agent.department_slug, agentSlug: agent.slug, projectSlug: work.project_slug, taskText: [work.title, work.objective, work.next_action].join(" ") });
+    const prompt = compilePrompt({ companyMission: company.rows[0]?.mission ?? "", agent: { name: agent.name, role: agent.role, systemPrompt: agent.system_prompt, departmentPolicy: agent.department_policy, allowedActions: agent.allowed_actions, allowedTools: executionAgent.allowedTools }, task: { title: work.title, objective: work.objective, nextAction: work.next_action, status: work.status }, checkpoint: checkpoint.rows[0], wiki: selectedWiki, skills: skills.rows });
+    return { runtime: this.fallbackRuntime ?? selectRuntime(executionAgent), prompt, wiki: selectedWiki, skills: skills.rows };
+  }
+
+  private async persistMemoryCandidates(client: pg.PoolClient, agentId: string, taskId: string | null, candidates: readonly { title: string; claim: string; evidence: string; reuseWhen: string; confidence: number }[] | undefined): Promise<void> {
+    for (const memory of candidates ?? []) {
+      if (memory.confidence < 0.8) continue;
+      await client.query("INSERT INTO memory_proposals (company_id, source_agent_id, task_id, title, claim, evidence, reuse_when, confidence) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [COMPANY_ID, agentId, taskId, memory.title, memory.claim, memory.evidence, memory.reuseWhen, memory.confidence]);
+    }
+  }
+
+  private issueWork(issue: IssueRow, criteria: readonly IssueCriterionContract[], contract: ExecutionContract): TaskRow {
+    const acceptanceCriteria = criteria.map((criterion) => criterion.legacy ? `- [${criterion.id}] ${criterion.description} (legacy: verifier 미구성)` : `- [${criterion.id}] ${criterion.description}\n  verifierKey: ${criterion.verifierKey}\n  verifierConfig: ${JSON.stringify(criterion.verifierConfig)}`).join("\n") || "- 구성된 수락 조건이 없습니다.";
+    const executionContract = [
+      `scope include: ${contract.scope.includePaths.join(", ")}`,
+      `scope exclude: ${contract.scope.excludePaths.join(", ") || "없음"}`,
+      `scope summary: ${contract.scope.summary}`,
+      `allowed tools: ${contract.allowedTools.join(", ")}`,
+      `risk class: ${contract.riskClass}`,
+      `budget: iterations=${contract.budget.maxIterations}, runtimeSeconds=${contract.budget.maxRuntimeSeconds}, costCents=${contract.budget.maxCostCents}, failures=${contract.budget.maxFailures}, externalActions=${contract.budget.maxExternalActions}`,
+      `stop conditions: ${JSON.stringify(contract.stopConditions)}`,
+      `rollback: ${contract.rollbackPlan.strategy} — ${contract.rollbackPlan.instructions}`,
+      `escalation owner: ${contract.escalationOwner}`
+    ].join("\n");
+    return { id: issue.id, title: issue.title, objective: `${issue.description}\n\n실행 계약(변경 불가):\n${executionContract}\n\n수락 조건:\n${acceptanceCriteria}`, next_action: "실행 계약 범위 안에서 수락 조건을 만족하는 다음 검증 가능한 행동을 수행한다. 범위·민감정보·승인·verifier 충돌이 발생하면 즉시 checkpoint blocker와 escalation을 기록한다.", status: issue.status, priority: issue.priority, project_slug: issue.project_slug, requires_review: true, requires_approval: false };
   }
 
   private issueWorkspacePath(issue: IssueRow, fallbackAgent: AgentRow): string {
-    return resolveWorkspacePath({
-      slug: issue.assigneeSlug ?? fallbackAgent.slug,
-      workspacePath: issue.project_workspace_path ?? issue.assigneeWorkspacePath ?? fallbackAgent.workspacePath
-    });
+    return resolveWorkspacePath({ slug: issue.assigneeSlug ?? fallbackAgent.slug, workspacePath: issue.project_workspace_path ?? issue.assigneeWorkspacePath ?? fallbackAgent.workspacePath });
+  }
+
+  private issueLeaseSeconds(runtimeSeconds: number, criterionCount: number): number {
+    return Math.max(runtimeSeconds, 0) + Math.max(criterionCount, 1) * VERIFIER_MAX_SECONDS + LEASE_GRACE_SECONDS;
   }
 
   private async nextTask(agentId: string): Promise<TaskRow | undefined> {
-    const result = await this.pool.query<TaskRow>(
-      `SELECT id, title, objective, next_action, status, priority, project_slug, requires_review, requires_approval FROM tasks
-       WHERE company_id = $1 AND owner_agent_id = $2 AND status IN ('todo', 'in_progress', 'blocked')
-       ORDER BY priority ASC, updated_at ASC LIMIT 1`, [COMPANY_ID, agentId]
-    );
-    return result.rows[0];
-  }
-
-  private async nextIssue(agentId: string): Promise<IssueRow | undefined> {
-    const result = await this.pool.query<IssueRow>(
-      `SELECT i.id, i.title, i.description, i.status::text AS status, i.status_version AS "statusVersion", i.criteria_revision AS "criteriaRevision", i.priority, COALESCE(p.slug, 'core') AS project_slug, p.workspace_path AS project_workspace_path,
-              owner.slug AS "assigneeSlug", owner.workspace_path AS "assigneeWorkspacePath"
-       FROM issues i LEFT JOIN projects p ON p.id = i.project_id LEFT JOIN agents owner ON owner.id = i.assignee_agent_id
-       WHERE i.company_id = $1 AND i.assignee_agent_id = $2 AND i.status IN ('todo', 'in_progress')
-       AND NOT EXISTS (SELECT 1 FROM issue_dependencies d JOIN issues b ON b.id = d.blocker_issue_id WHERE d.issue_id = i.id AND b.status <> 'done')
-       ORDER BY i.priority ASC, i.updated_at ASC LIMIT 1`, [COMPANY_ID, agentId]
-    );
-    return result.rows[0];
-  }
-
-  private async nextReviewIssue(): Promise<IssueRow | undefined> {
-    const result = await this.pool.query<IssueRow>(
-      `SELECT i.id, i.title, i.description, i.status::text AS status, i.status_version AS "statusVersion", i.criteria_revision AS "criteriaRevision", i.priority, COALESCE(p.slug, 'core') AS project_slug, p.workspace_path AS project_workspace_path,
-              owner.slug AS "assigneeSlug", owner.workspace_path AS "assigneeWorkspacePath"
-       FROM issues i LEFT JOIN projects p ON p.id = i.project_id LEFT JOIN agents owner ON owner.id = i.assignee_agent_id
-       WHERE i.company_id = $1 AND i.status = 'in_review'
-       AND NOT EXISTS (
-         SELECT 1 FROM issue_verification_runs vr
-         WHERE vr.issue_id = i.id AND vr.criteria_revision = i.criteria_revision AND vr.issue_status_version = i.status_version
-           AND vr.source = 'reviewer' AND vr.registry_fingerprint_sha256 = $2
-       )
-       ORDER BY i.priority ASC, i.updated_at ASC LIMIT 1`, [COMPANY_ID, VERIFIER_REGISTRY_DIGEST]
-    );
+    const result = await this.pool.query<TaskRow>("SELECT id, title, objective, next_action, status, priority, project_slug, requires_review, requires_approval FROM tasks WHERE company_id = $1 AND owner_agent_id = $2 AND status IN ('todo', 'in_progress', 'blocked') ORDER BY priority ASC, updated_at ASC LIMIT 1", [COMPANY_ID, agentId]);
     return result.rows[0];
   }
 }

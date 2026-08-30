@@ -25,7 +25,7 @@ export class OpenAIResponsesRuntime implements LlmRuntime {
   public constructor(apiKey = process.env.OPENAI_API_KEY, client?: Pick<OpenAI, "responses">) { if (!apiKey && !client) throw new Error("OPENAI_API_KEY가 필요합니다."); this.client = client ?? new OpenAI({ apiKey: apiKey! }); }
   public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
     if (!input.agent.model) throw new Error(`${input.agent.slug}에 OpenAI model 설정이 필요합니다.`);
-    const response = await this.client.responses.create({ model: input.agent.model, instructions: "반드시 지정된 JSON 객체만 반환한다. Markdown fence나 부가 설명을 쓰지 않는다.", input: input.prompt, max_output_tokens: 8_000 });
+    const response = await this.client.responses.create({ model: input.agent.model, instructions: "반드시 지정된 JSON 객체만 반환한다. Markdown fence나 부가 설명을 쓰지 않는다.", input: input.prompt, max_output_tokens: 8_000 }, { signal: AbortSignal.timeout(input.agent.maxRuntimeSeconds * 1_000) });
     return runtimeResultSchema.parse(JSON.parse(response.output_text));
   }
 }
@@ -84,7 +84,32 @@ function sandboxFor(tools: readonly string[]): "read-only" | "workspace-write" |
   // Docker의 컨테이너 경계를 별도 sandbox로 사용하면 bwrap namespace 권한 없이도 직원 workspace에 산출물을 남길 수 있다.
   return process.env.CODEX_USE_CONTAINER_SANDBOX === "true" ? "danger-full-access" : "workspace-write";
 }
-async function runCodex(executable: string, args: string[], cwd: string, codexHome: string, timeoutSeconds: number): Promise<string> { return new Promise((resolve, reject) => { const child = spawn(executable, args, { cwd, env: { ...process.env, CODEX_HOME: codexHome }, stdio: ["pipe", "pipe", "pipe"] }); let stdout = ""; let stderr = ""; const timer = setTimeout(() => child.kill("SIGTERM"), timeoutSeconds * 1_000); child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); }); child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); }); child.on("error", (error) => { clearTimeout(timer); reject(error); }); child.on("close", (code, signal) => { clearTimeout(timer); if (code === 0) resolve(stdout); else reject(Object.assign(new Error(`exit=${code ?? "null"} signal=${signal ?? "none"}`), { stdout, stderr, killed: signal !== null, signal })); }); child.stdin.end(); }); }
+async function runCodex(executable: string, args: string[], cwd: string, codexHome: string, timeoutSeconds: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, args, { cwd, env: codexChildEnvironment(codexHome), stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill("SIGTERM"), timeoutSeconds * 1_000);
+    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stdout);
+      else reject(Object.assign(new Error(`exit=${code ?? "null"} signal=${signal ?? "none"}`), { stdout, stderr, killed: signal !== null, signal }));
+    });
+    child.stdin.end();
+  });
+}
+function codexChildEnvironment(codexHome: string): NodeJS.ProcessEnv {
+  const environment: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome };
+  // Codex child는 Worker DB에 연결할 이유가 없으므로, 관례적인 PostgreSQL 연결 변수를 넘기지 않는다.
+  for (const name of ["DATABASE_URL", "PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD", "PGSSLMODE", "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD", "LLM_RUNTIME_URL", "LLM_RUNTIME_TOKEN"]) delete environment[name];
+  return environment;
+}
 function formatProcessError(error: unknown): string { if (!(error instanceof Error)) return String(error); const detail = error as Error & { stdout?: string; stderr?: string; killed?: boolean; signal?: string | null }; return [error.message, detail.killed ? "killed=true" : "", detail.signal ? `signal=${detail.signal}` : "", detail.stderr?.trim() ? `stderr=${detail.stderr.trim().slice(-2_000)}` : "", detail.stdout?.trim() ? `stdout=${detail.stdout.trim().slice(-1_000)}` : ""].filter(Boolean).join(" | "); }
 function extractJsonObject(stdout: string): unknown | undefined {
   for (const line of stdout.trim().split("\n").reverse()) {

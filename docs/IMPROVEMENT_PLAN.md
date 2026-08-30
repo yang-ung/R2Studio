@@ -16,9 +16,9 @@
 | 항목 | 결과 | 한계 |
 |---|---|---|
 | `npm run typecheck` | 통과 | TypeScript 정적 검증만 수행 |
-| `npm test` | 14개 통과, integration 9개 skip | DB/API가 없으면 실제 흐름을 검증하지 않음 |
+| `npm test` | 14개 통과, integration 11개 skip | DB/API가 없으면 실제 흐름을 검증하지 않음 |
 | `docker compose up -d --build postgres api` | PostgreSQL healthy, API health 200 | Worker·Web lifecycle은 아직 미검증 |
-| `npm run test:integration` | 9개 통과, skip 0 | 현재 개발 DB를 사용하므로 테스트 격리가 필요 |
+| `npm run test:integration` | 11개 통과, skip 0 | 현재 개발 DB를 사용하므로 테스트 격리가 필요 |
 
 ## 확인된 약점과 처리 상태
 
@@ -27,7 +27,7 @@
 | P0 | 해소 | migration runner가 `Pool`의 여러 연결에서 advisory lock·transaction을 수행 | API와 Worker 동시 기동 시 migration 직렬화·원자성이 깨질 수 있었음 | PostgreSQL의 과거 lock/transaction 경고와 `src/server/migrate.ts` |
 | P0 | 해소 | Issue identifier가 `MAX + 1` 방식 | 동시 생성에서 unique violation과 작업 생성 실패가 가능했음 | 과거 PostgreSQL unique violation 로그와 `src/server/app.ts` |
 | P0 | in_review | Runtime verification 문자열 수에 의존하던 완료 gate | criterion ID·고정 registry·Worker/Reviewer 별도 batch로 자기보고 우회를 차단했으나 read-only verifier sandbox와 immutable evidence copy는 아직 없다 | `src/worker/verifiers.ts`, `src/server/issue-verification.ts`, `src/worker/worker.ts` |
-| P0 | Issue 계약에 scope, verifier, risk, budget, stop, rollback, escalation이 없음 | Worker가 실행 가능한 계약과 단순 메모를 구분할 수 없음 | `docs/LOOP_ENGINEERING.md`, Issue 입력 schema |
+| P0 | in_review | 실행 계약의 API-level append-only snapshot·checkout gate는 구현됐지만 DB write 권한 분리·immutable evidence·scope OS 경계·RBAC·action accounting이 없다 | 신뢰되지 않은 workspace나 외부 action을 안전하게 허용할 수 없고, Reviewer PASS 뒤 workspace 변경을 자동 감지하지 못함 | `010_issue_execution_contract.sql`, `src/server/issue-execution-contract.ts`, `src/worker/worker.ts` |
 | P0 | 인증·권한·tenant 격리·workspace root allowlist가 없음 | 외부 노출 또는 잘못된 내부 호출이 정책·지식·상태를 변조할 수 있음 | `docs/SECURITY.md` |
 | P1 | Worker lifecycle과 Compose recovery가 검증되지 않음 | DB 종료 시 Worker가 비정상 종료하고 복구 경로가 불명확 | 기존 container log, `src/worker/index.ts` |
 | P1 | Legacy Task와 Issue가 동시에 실행 모델로 남아 있음 | 상태·감사·기억 provenance가 분리됨 | `src/worker/worker.ts`, `docs/ROADMAP.md` |
@@ -112,7 +112,7 @@ rollback:
 
 ### P0-2 — 실행 계약·Reviewer 상태 전이·낙관적 동시성
 
-상태: `in_progress`
+상태: `in_review`
 
 범위:
 
@@ -126,28 +126,40 @@ rollback:
 - 일반 상태 PATCH는 `todo | in_progress | blocked | failed`만 받고 `expectedStatusVersion`을 필수로 요구한다. `in_review`, `done`, `needs_approval` 직접 요청은 `400`이다.
 - Worker도 중앙 전이 모듈을 사용하며, 완료 후보는 evidence gate 뒤 `in_review`로만 전환한다. Issue Approval 모델이 없으므로 `needs_approval` 요청은 `blocked`로 바꾼다.
 - 활성 Reviewer agent ID, comment, version을 받는 review endpoint가 `in_review → done | blocked`를 comment/activity와 한 transaction으로 기록한다.
+- `010_issue_execution_contract.sql`은 Issue별 실행 계약을 revision과 canonical SHA-256 digest로 별도 snapshot한다. 애플리케이션 API는 새 revision만 추가하며, 새 `POST /api/issues`는 계약 누락·형식 오류를 `400`으로 거부하고 기존 Issue처럼 계약 revision이 없는 행은 실행 시 fail-closed 한다.
+- 계약에는 상대 include/exclude scope, 허용 도구 집합, 위험도, 반복·Runtime·비용·실패·외부 action 한도, 중단 조건, rollback 계획, escalation owner가 필수다. 경로 escape·중복 값·서로 모순되는 예산은 입력 단계에서 거부한다.
+- 계약 변경은 `todo | blocked | failed`에서만 `PUT /api/issues/:id/execution-contract`로 새 revision을 append하고 `expectedStatusVersion` CAS를 요구한다. checkout lease가 살아 있으면 criteria·계약 변경을 거부한다. 활동 조회는 현재 계약과 revision 이력을 함께 반환한다.
+- Worker와 Reviewer는 `FOR UPDATE SKIP LOCKED`로 Issue를 claim하고 Issue lease·agent lock·heartbeat·예산 예약·`todo → in_progress` 전이를 하나의 transaction에서 기록한다. 결과 저장도 lease ID, status version, 계약 revision/digest를 다시 비교한다. 잃은 lease의 heartbeat는 `superseded`로 보존하며 stale evidence는 상태를 바꾸지 못한다.
+- checkout 전 preflight는 계약 digest, 직원 허용 도구, 위험도, web/외부 action 예산, 월간/Issue 예산을 검사한다. 실패하면 Runtime 호출·heartbeat 생성·비용 예약 없이 Issue를 `blocked`하고 checkpoint/activity/audit만 남긴다. `web`은 네트워크 접근을 열 수 있어 외부 action 예산이 0이어도 차단하며, 양수 external action 예산도 accounting 부재로 차단한다. Runtime에는 계약 도구의 교집합과 더 작은 Runtime 한도만 전달한다.
+- 같은 Issue·계약 revision의 Reviewer가 아닌 Worker run을 기준으로 반복·실패·예약 비용을 집계한다. completion 요청이 verifier evidence에서 실패하면 heartbeat도 `failed`로 기록해 `maxFailures`에 반영한다.
+- Reviewer batch와 완료 freshness 판정은 계약 revision/digest를 포함한다. 계약 revision이 바뀌면 과거 Reviewer PASS는 `done` 근거로 재사용되지 않으며, 승인 시 현재 contract snapshot을 다시 해시해 저장 digest 불일치를 fail-closed 한다.
 
 남은 범위:
 
-- Issue 입력에 scope, allowed tools, risk class, budget, stop conditions, rollback, escalation owner를 추가한다.
-- Reviewer의 caller 인증·RBAC와 read-only verifier sandbox/immutable evidence를 구현한다.
-- CAS 충돌 Worker run을 `failed`가 아닌 명시적 `superseded` 상태로 보존한다.
+- `scope`는 prompt/checkpoint 정책일 뿐 filesystem sandbox나 workspace root allowlist가 아니다. path containment, read-only verifier image, immutable evidence copy, child env/DB network 분리가 필요하다. Codex child에는 PostgreSQL 연결 변수를 전달하지 않지만, 이것만으로 hostile Runtime 격리가 되지는 않는다.
+- Reviewer caller 인증·RBAC, 계약 snapshot DB write 권한 분리, 외부 action 승인과 action accounting은 아직 없다. 따라서 `high` 위험도, `web` 도구, 외부 action 한도가 0보다 큰 계약은 현재 안전하게 실행하지 않고 `blocked`한다.
+- Reviewer PASS 뒤 workspace artifact·package script가 변경됐는지 자동 검증하지 않으며, workspace fingerprint는 경로 hash다. 승인 시 재검증 또는 immutable evidence/content snapshot이 필요하다.
+- 반복 오류 fingerprint, backoff, stagnation 판정, 실제 비용 정산, scope 기반 diff/file 변경 검증은 P1 이후에 추가한다.
 
 수락 조건과 verifier:
 
 | 수락 조건 | 상태 | 실제 verifier |
 |---|---|---|
-| 계약이 불완전한 Issue는 checkout되지 않는다 | 미구현 | API/Worker 통합 테스트 추가 필요 |
+| 계약이 불완전하거나 정책과 맞지 않는 Issue는 Runtime 호출·heartbeat·비용 예약 없이 checkout에서 차단된다 | 구현됨 | 계약 누락/도구 불일치 integration 테스트와 preflight 기록 assertion |
 | 일반 상태 변경으로 완료를 우회할 수 없다 | 구현됨 | API 통합 테스트 |
 | stale PATCH가 현재 상태를 덮어쓰지 못한다 | 구현됨 | 병렬 PATCH 통합 테스트 |
 | Reviewer 승인·반려가 comment/activity와 함께 한 번만 기록된다 | 구현됨 | API/DB 통합 테스트 |
+| 계약 revision 변경 뒤 과거 Reviewer PASS가 완료 근거로 재사용되지 않는다 | 구현됨 | revision upgrade 후 `approve` 거부 integration 테스트 |
+| 만료된 lease의 Runtime 오류가 최신 Issue 상태를 덮지 않고 run이 `superseded`가 된다 | 구현됨 | lease 만료 Runtime 오류 integration 테스트 |
+| `web` 권한·외부 action 예산 계약이 Runtime 전에 차단된다 | 구현됨 | `web + maxExternalActions: 0`, 양수 예산 integration 테스트 |
+| contract snapshot 내용이 digest 없이 직접 바뀌면 완료 승인이 거부된다 | 구현됨 | Reviewer PASS 뒤 DB 변조 approval `409` integration 테스트 |
 
 검증 checkpoint (2026-08-30):
 
 - `npm run typecheck` 통과
-- `npm test` 통과: 14개 통과, API/DB integration 9개는 환경 미주입으로 skip
-- `docker compose up -d --build api` 후 `/api/health` 200
-- `npm run test:integration` 통과: 9개 통과, skip 0. 일반 완료 우회 거부, 상태 version 누락/오래됨 거부, 병렬 PATCH 하나만 성공, Reviewer 승인·반려 audit, Worker evidence transition과 동일 상태 heartbeat의 version 유지를 확인
+- `npm test` 통과: 14개 통과, API/DB integration 11개는 환경 미주입으로 skip
+- `docker compose up -d --build postgres api` 후 `010_issue_execution_contract.sql` 적용 및 `/api/health` 200
+- `npm run test:integration` 통과: 11개 통과, skip 0. 일반 완료 우회 거부, 상태 version 누락/오래됨 거부, 병렬 PATCH 하나만 성공, Reviewer 승인·반려 audit, 계약 누락·도구 불일치·web/외부 action preflight 차단, Runtime tool/time clamp, verifier 실패 예산, lease 만료 결과 superseded, 계약 revision 및 digest 변조 뒤 Reviewer approval 거부를 확인
 
 ### P0-3 — 외부 노출 전 최소 보안 경계
 

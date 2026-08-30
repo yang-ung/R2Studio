@@ -7,6 +7,7 @@ Company
 ├─ Department ─ Agent ─ AgentSkillAssignment ─ Skill
 ├─ Goal ─ Project ─ Issue ─┬─ IssueDependency
 │                          ├─ IssueAcceptanceCriterion ─ VerificationRun ─ VerificationResult
+│                          ├─ IssueExecutionContract
 │                          ├─ IssueComment
 │                          ├─ IssueCheckpoint
 │                          ├─ WorkProduct
@@ -30,12 +31,13 @@ Company
 | `agents` | 역할·Runtime·예산·실행 정책 | 회사 내 slug 고유, wake ≥ 60초, runtime ≤ 7200초 |
 | `goals` | 수락 조건을 가진 성과 목표 | 상태는 draft부터 achieved/cancelled까지 |
 | `projects` | workspace와 Goal 연결 | 회사 내 slug 고유 |
-| `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, 비어 있지 않은 호환용 문자열 배열, `criteria_revision`, priority 1–5, `status_version` CAS |
+| `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, 비어 있지 않은 호환용 문자열 배열, `criteria_revision`, nullable `execution_contract_revision`, priority 1–5, `status_version` CAS |
 | `issue_acceptance_criteria` | Issue 수락 조건의 revision별 권위 계약 | `(issue, revision, criterion_id)`와 position 고유; legacy row는 verifier가 없어 PASS 불가 |
-| `issue_verification_runs` | 한 revision 전체를 평가한 Worker/Reviewer batch | source, 계약/registry/workspace fingerprint, 환경 fingerprint, artifact manifest, outcome을 함께 저장 |
+| `issue_execution_contracts` | Issue 실행 범위·도구·위험·예산·중단·복구·이관의 revision snapshot | `(issue, execution_contract_revision)` PK, 정규화한 계약의 SHA-256 digest 보존; API는 기존 row를 수정하지 않고 새 revision만 insert |
+| `issue_verification_runs` | 한 revision 전체를 평가한 Worker/Reviewer batch | criterion/실행 계약 revision과 digest, registry/workspace fingerprint, 환경 fingerprint, artifact manifest, outcome을 함께 저장 |
 | `issue_verification_results` | batch 안의 criterion별 고정 verifier 결과 | batch당 criterion 하나, 현재 revision criterion FK, outcome/exit code/duration/output·artifact hash 저장 |
 | `issue_dependencies` | Issue blocker 그래프 | 자기 참조 금지, pair 고유; cycle은 아직 DB에서 차단하지 않음 |
-| `heartbeat_runs` | Runtime 호출 단위 | started/succeeded/failed, 예약 비용과 대상 기록 |
+| `heartbeat_runs` | Runtime 호출 단위 | started/succeeded/failed/superseded, 예약 비용·대상·실행 계약 revision/digest 기록 |
 | `issue_checkpoints` | 반복 간 구조화 상태 | summary, artifacts, verification 관찰 메모, blockers, next action; 자동 완료 근거는 아님 |
 | `issue_comments` | 상태·리뷰 근거 | actor와 Markdown 의견을 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `work_products` | 검토 가능한 산출물 | file/url/commit/test_report/document/other |
@@ -43,7 +45,7 @@ Company
 | `memory_proposals` | 에이전트가 제안한 기억 | confidence 0–1, 승인 전 Wiki에서 제외 |
 | `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능 |
 | `approvals` | 고위험/완료/예산/Skill 승인 | pending/approved/rejected |
-| `activity_events` | Issue 중심 활동 기록 | actor, 상태 version, review decision payload를 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
+| `activity_events` | Issue 중심 활동 기록 | actor, 상태 version, review decision·checkout blocker payload를 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `audit_events` | 회사 중심 상태 변경 감사 | actor와 event type 저장 |
 
 ## Issue 실행 상태
@@ -52,7 +54,7 @@ Company
 
 | 상태 | 의미 | 자동 전환 원칙 |
 |---|---|---|
-| `todo` | 실행 대기 | blocker가 없고 담당자가 활성 상태면 checkout 가능 |
+| `todo` | 실행 대기 | blocker가 없고 담당자가 활성 상태이며 유효 실행 계약 preflight를 통과하면 checkout 가능 |
 | `in_progress` | 반복 실행 중 | Worker 또는 운영자가 정해진 전이표 안에서 변경 |
 | `blocked` | 외부 입력 또는 근거 부족 | blocker 해소 또는 계획 변경 후 재개 |
 | `in_review` | Worker batch PASS, Reviewer 재검증 대기 | Worker가 도달할 수 있는 완료 후보의 최대 상태 |
@@ -60,7 +62,26 @@ Company
 | `done` | Reviewer 결정으로 확정된 완료 | Goal 집계에 반영, 일반 PATCH와 Worker는 직접 전환 불가 |
 | `failed` | 실행 실패 | 오류 분류와 재시도 정책 필요 |
 
-Issue 상태 갱신은 `status_version`과 현재 `status`를 WHERE 조건으로 함께 확인하는 compare-and-swap(CAS)다. 성공한 전이만 version을 1 증가시키며, 동일 상태 heartbeat는 version을 바꾸지 않는다. 상태·comment·activity는 하나의 transaction으로 저장한다. `in_review → done | blocked`는 활성 Reviewer agent ID를 요구하는 전용 review action만 가능하고, `done`에는 현재 revision의 Reviewer source PASS batch가 있어야 한다. 이 ID 검사는 구조적 workflow 분리와 audit에 쓰이지만 caller 인증은 P0-3에서 추가한다.
+Issue 상태 갱신은 `status_version`과 현재 `status`를 WHERE 조건으로 함께 확인하는 compare-and-swap(CAS)다. 성공한 전이만 version을 1 증가시키며, 동일 상태 heartbeat는 version을 바꾸지 않는다. 상태·comment·activity는 하나의 transaction으로 저장한다. checkout은 `execution_lock_id`, `execution_lock_expires_at`, 현재 `execution_contract_revision`도 함께 비교해 한 Issue의 실행 lease를 잡는다. 계약을 수정하려면 활성 lease가 없어야 하며 새 revision과 새 status version을 transaction으로 기록한다. `in_review → done | blocked`는 활성 Reviewer agent ID를 요구하는 전용 review action만 가능하고, `done`에는 현재 criterion revision, Issue status version, 실행 계약 revision/digest와 모두 일치하는 Reviewer source PASS batch가 있어야 한다. 이 ID 검사는 구조적 workflow 분리와 audit에 쓰이지만 caller 인증은 P0-3에서 추가한다.
+
+## 실행 계약과 checkout
+
+`issues.execution_contract_revision`은 현재 계약 snapshot을 가리킨다. 새 API Issue는 revision 1을 반드시 만들지만, `010_issue_execution_contract.sql` 이전의 Issue는 `NULL`을 유지한다. `NULL`은 안전한 기본값이 아니며 Worker와 Reviewer는 checkout이 시도되면 이를 거부하는 fail-closed 상태다. 운영자는 `todo | blocked | failed` 상태에서 새 계약 revision을 등록한 뒤 재개해야 한다.
+
+`issue_execution_contracts`에는 다음 값을 분리해 저장한다.
+
+- scope JSON (`includePaths`, `excludePaths`, `summary`)
+- Agent에 전달할 `allowed_tools`, `risk_class`
+- iteration, runtime, cost, failure, external-action 상한
+- 고정 stop condition object
+- rollback strategy와 지침, escalation owner
+- 순서가 정규화된 계약 JSON의 SHA-256 digest와 생성 시각
+
+API 경로는 append-only revision 모델을 사용한다. 즉 새 계약은 과거 snapshot을 갱신하지 않고 `(issue_id, revision)` 새 row를 insert하고 `issues.execution_contract_revision`을 이동시킨다. 다만 DB에는 row `UPDATE`/`DELETE`를 직접 금지하는 trigger나 RLS가 아직 없으므로, 직접 DB 쓰기가 가능한 운영자는 이 audit 성질을 훼손할 수 있다. `approve` 경로는 현재 snapshot을 다시 canonical hash로 검증해 digest 없는 단순 변조는 거부하지만, DB write 권한 분리를 대체하지는 않는다.
+
+Worker는 Runtime을 호출하기 전에 현재 계약의 SHA-256을 재계산해 검증하고, 담당 Agent 정책과의 도구 부분집합, Agent 월 예산, 같은 Issue·계약 revision의 Reviewer가 아닌 run/실패/예약 비용 합계를 확인한다. `high` risk, `web` 도구와 `maxExternalActions: 0`의 조합, `maxExternalActions > 0`, 계약 누락 또는 무결성 오류는 checkout을 즉시 `blocked`로 끝낸다. 이 preflight에는 `heartbeat_runs` row를 만들지 않지만, checkpoint와 `issue.checkout.blocked` activity/audit event를 남긴다. 통과한 run과 verifier batch는 모두 계약 revision/digest를 외래 키와 함께 저장한다.
+
+계약의 `scope`와 stop condition은 현재 형식 검증 후 prompt에 전달·기록되는 값일 뿐이다. 파일시스템 경계나 경로별 sandbox가 아니며, 실제 변경 path·scope 위반·stop condition 신호를 DB나 Worker가 감시하지 않는다. `maxExternalActions`도 호출 단위 계수·승인 기록이 구현될 때까지 0이 아닌 값이면 실행을 막는 fail-closed 스위치다. `web`은 네트워크 접근을 열 수 있어 action accounting이 없는 현재 구현에서는 0 예산과도 양립하지 않는다.
 
 ## Criterion과 verifier provenance
 
@@ -68,7 +89,7 @@ Issue 상태 갱신은 `status_version`과 현재 `status`를 WHERE 조건으로
 
 문자열 배열로 생성한 기존 Issue는 migration `009_issue_verifier_registry.sql`이 `ac-001` 형식 legacy row로 backfill한다. 원문은 보존하지만 `verifier_key = NULL`이므로 Worker와 Reviewer 모두 fail-closed 한다. 운영자는 `PUT /api/issues/:id/acceptance-criteria`로 `todo | blocked | failed` Issue에 새 revision을 추가한다. 과거 revision과 verifier 결과는 audit을 위해 남는다.
 
-각 `issue_verification_run`은 한 번의 전체 criterion batch다. 서로 다른 실행의 PASS를 섞지 않는다. Worker와 Reviewer는 별도 batch를 남기며, batch에는 계약/registry fingerprint, canonical workspace 경로의 hash, 환경 fingerprint, artifact manifest SHA-256이 포함된다. `workspace_fingerprint_sha256`은 workspace **내용 스냅샷이 아니라 경로 식별자**다. result는 verifier definition digest, outcome, exit code, duration, stdout/stderr SHA-256, 제한된 output excerpt, 필요한 artifact hash를 보존한다. Worker의 `checkpoint.verification`은 이 테이블을 대체할 수 없다.
+각 `issue_verification_run`은 한 번의 전체 criterion batch다. 서로 다른 실행의 PASS를 섞지 않는다. Worker와 Reviewer는 별도 batch를 남기며, batch에는 criterion 계약/registry fingerprint, 현재 실행 계약 revision/digest, canonical workspace 경로의 hash, 환경 fingerprint, artifact manifest SHA-256이 포함된다. `workspace_fingerprint_sha256`은 workspace **내용 스냅샷이 아니라 경로 식별자**다. result는 verifier definition digest, outcome, exit code, duration, stdout/stderr SHA-256, 제한된 output excerpt, 필요한 artifact hash를 보존한다. Worker의 `checkpoint.verification`은 이 테이블을 대체할 수 없다.
 
 ## 기억과 지식
 
@@ -92,11 +113,16 @@ Issue 상태 갱신은 `status_version`과 현재 `status`를 WHERE 조건으로
 
 `009_issue_verifier_registry.sql`은 기존 `acceptance_criteria`의 모든 원소가 JSON string인지 먼저 검사한다. 비문자 legacy 값이 있으면 자동 변환하지 않고 migration을 실패시킨다. 이는 임의 JSON을 verifier 계약으로 오인하지 않기 위한 fail-closed 정책이다.
 
+`010_issue_execution_contract.sql`은 `issues.execution_contract_revision`과 Issue checkout lease 만료 시각을 추가하고, API가 append-only로 관리하는 `issue_execution_contracts` table을 만든다. 기존 Issue에 추측한 계약 revision을 backfill하지 않는다. 따라서 migration 직후 기존 Issue는 `execution_contract_revision = NULL`이며 실행하지 않고 차단 checkpoint로 이관된다. 같은 migration은 `heartbeat_runs`, `issue_verification_runs`에 계약 revision/digest와 해당 `(issue, revision)` 외래 키를 추가하고, lease 상실 결과를 보존하는 `heartbeat_runs.status = superseded`를 허용한다.
+
 ## 알려진 데이터 위험
 
 - dependency cycle 검사가 없다.
 - dependency를 `in_review` 또는 `done` Issue에 추가하는 정책과 cycle 검사가 아직 없다.
-- Runtime 실행 중 CAS가 실패했을 때 checkpoint·산출물을 `superseded` 결과로 별도 보존하는 모델이 없다. 현재 transaction은 해당 Runtime 결과 저장을 rollback하고 heartbeat를 실패 처리한다.
+- Runtime 실행 중 checkout lease 또는 계약 revision이 바뀌면 heartbeat는 `superseded`로 남기지만, 그 Runtime의 checkpoint·산출물·verifier 결과는 현재 Issue 상태에 저장하지 않는다. 실행 시작 뒤 계약을 바꿔도 이미 수행된 모델 호출을 취소하거나 격리하지는 못한다.
+- scope는 prompt 값일 뿐 OS/filesystem sandbox가 아니다. Agent가 실행 workspace 밖을 읽거나 쓰지 못하게 하는 경계, 변경 path의 독립 검증, 읽기 전용 verifier workspace는 아직 없다.
+- 실행 계약의 `allowed_tools`는 Worker가 Runtime에 전달하는 정책 목록이다. adapter 수준의 도구 권한, credential 분리, API 인증/RBAC가 없으므로 적대적 Runtime을 차단하는 보안 경계가 아니다.
+- `maxExternalActions`는 0보다 크면 fail-closed 하고, `web` 도구도 0 예산에서 네트워크를 열 수 있어 현재 checkout할 수 없다. action별 idempotency key·승인 범위·실제 action count·실제 공급자 비용 정산은 없다. iteration/failure/reserved-cost 집계는 같은 Issue·계약 revision의 Reviewer가 아닌 Agent run을 합산하지만 새 계약 revision은 누적 한도를 새로 시작한다.
 - verifier registry의 고정 command는 Worker가 쓰기 가능한 workspace에서 실행된다. source-controlled argv 주입은 막지만, Agent가 package script 자체를 바꾸는 위협까지 격리하지는 못한다. 읽기 전용 verifier image/asset과 별도 evidence store는 P1 항목이다.
 - artifact manifest는 hash와 metadata만 보존하며 immutable evidence copy를 아직 만들지 않는다. workspace fingerprint도 경로 hash일 뿐 파일 트리 스냅샷이 아니므로, 검증 뒤 파일 변경을 완전히 차단하려면 evidence store와 Reviewer sandbox를 추가해야 한다.
 - verifier output excerpt는 4 KiB로 제한하지만 secret redaction은 아직 하지 않는다. verifier가 비밀을 출력하지 않도록 하고, 프로덕션 전 redaction 회귀 테스트와 저장 정책을 추가해야 한다.

@@ -24,22 +24,27 @@ Worker ─ Runtime(OpenAI / Codex / HTTP / deterministic)
 
 - Zod 기반 API 및 Runtime 출력 검증
 - 실행 시간과 월 예산 예약 상한
-- 직원별 execution lock
+- 직원별 Agent execution lease와 Issue execution lease. Builder/Reviewer는 `FOR UPDATE SKIP LOCKED`로 후보를 고르고, lease를 잃은 결과는 저장하지 않고 `superseded`로 남김
+- 새 Issue에 필수인 API-level append-only 실행 계약 revision/SHA-256 snapshot. 계약 누락·무결성 실패는 checkout fail-closed
+- Builder Runtime 전 계약 preflight: Agent 도구 불일치, 고위험 등급, `web` 도구·외부 action 예산, 계약별 반복·실패·예약 비용 상한, Agent 월 예산을 `blocked`로 기록
+- Issue Builder Runtime의 유효 도구 집합을 계약 `allowedTools`로 축소하고 timeout을 Agent/계약 상한 중 작은 값으로 축소
 - `workspace.file.v1`의 유효 실행 workspace containment, 일반 파일, symlink 거부, 크기 상한, SHA-256 artifact manifest
 - source-controlled verifier registry: criterion Runtime/API 입력의 command·argv·환경을 거부하고, fixed argv에는 shell을 사용하지 않음. 단, Project `workspacePath`는 별도 API 정책 입력이며 현재 root allowlist가 없어 verifier cwd의 보안 경계가 아님
 - Codex 직원별 workspace/CODEX_HOME 분리
 - 컨테이너 sandbox와 제한된 volume mount
 - Docker build context에서 `.env`, Codex 인증 경로, 로컬 실행 상태와 생성물을 제외
 - 승인된 Wiki/Skill만 Runtime 컨텍스트에 제공
-- Builder와 Reviewer의 별도 verifier batch 및 `in_review → done | blocked` 전용 Reviewer workflow/activity audit. 단, 요청 본문의 `reviewerAgentId`는 인증된 주체가 아니므로 권한 통제가 아니다.
+- Builder와 Reviewer의 별도 verifier batch 및 `in_review → done | blocked` 전용 Reviewer workflow/activity audit. verifier batch는 criterion·status·실행 계약 revision/digest·registry fingerprint가 모두 현재 값일 때만 재사용하고, 승인 시 현재 계약 snapshot을 다시 해시한다. 단, 요청 본문의 `reviewerAgentId`는 인증된 주체가 아니므로 권한 통제가 아니다.
 
 현재 verifier command는 Agent가 쓰기 가능한 workspace에서 실행된다. 따라서 source-controlled command injection은 막지만 Agent가 수정한 `package.json` script까지 신뢰 경계 밖으로 분리하지는 못한다. verifier batch의 workspace fingerprint도 canonical 경로 hash일 뿐 파일 내용 snapshot이 아니며, artifact hash는 immutable copy 없이 저장된다. 읽기 전용 verifier image, evidence copy store, registry 변경 RBAC, Project workspace root allowlist는 프로덕션 전 필수 강화 항목이다.
 
 verifier stdout/stderr의 hash와 최대 4 KiB excerpt가 DB/API activity에 저장된다. 크기는 제한하지만 secret redaction은 아직 구현하지 않았으므로, verifier가 credential을 출력하지 않게 하고 프로덕션 전 redaction·retention 정책과 회귀 테스트를 추가해야 한다.
 
-Compose의 쓰기 가능한 Codex Runtime은 현재 `danger-full-access` sandbox와 전체 Worker 환경을 상속한다. Worker에는 `DATABASE_URL`과 Codex 인증 volume이 있고 `runtime/agents` 전체가 쓰기 mount되어 있으므로, 이는 협력적 내부 Runtime을 위한 편의 경계일 뿐 적대적 Runtime을 격리하지 않는다. Docker socket을 mount하지 않는 것은 별도 제한이다. Runtime child env 축소, DB network 분리, per-agent volume, non-root 실행은 P0-3 blocker다.
+Codex CLI child는 `DATABASE_URL`, 관례적인 PostgreSQL 변수, HTTP Runtime 연결 변수를 전달받지 않는다. 다만 다른 Worker 환경 변수와 Codex 인증 경로, `runtime/agents` 쓰기 범위가 남을 수 있으며 sandbox도 adapter 설정에 의존한다. 이는 협력적 내부 Runtime을 위한 편의 경계일 뿐 적대적 Runtime을 격리하지 않는다. Docker socket을 mount하지 않는 것은 별도 제한이다. secret allowlist, DB network 분리, per-agent volume, non-root 실행은 P0-3 blocker다.
 
-고위험 외부 행동 금지는 현재 prompt·정책 문구와 감사 기록일 뿐 강제 action adapter가 아니다. 실제 외부 tool을 추가하기 전에는 allowlist, 위험 등급, dry-run, idempotency, 승인 집행을 구현해야 한다.
+실행 계약의 scope include/exclude와 stop condition은 prompt/checkpoint 정책이며 OS filesystem·network containment가 아니다. `allowedTools`와 timeout은 Runtime invocation에서 축소하지만, 이것도 credential 권한·외부 action adapter·host sandbox를 완전하게 대체하지 않는다.
+
+Builder와 Reviewer는 `high` risk 계약, `web` 도구가 있는 계약, `maxExternalActions > 0` 계약을 실행 전에 차단한다. `web`은 0 예산에서도 네트워크를 열 수 있으므로 현재 승인/action accounting 모델에서는 실행할 수 없다. 이는 실제 승인과 action accounting이 없을 때 자동 외부 행동을 방지하는 fail-closed 정책이다. Issue Approval record, 승인자 identity, action별 dry-run·idempotency·실행/rollback accounting이 구현되기 전에는 그러한 계약을 실행할 수 없다.
 
 ## 프로덕션 전 필수 구현
 
@@ -53,6 +58,7 @@ Compose의 쓰기 가능한 Codex Runtime은 현재 `danger-full-access` sandbox
 8. dependency·artifact·URL의 SSRF/path traversal 검증 강화
 9. prompt injection 테스트와 악성 Wiki/Skill 격리
 10. 공급망 취약점, 컨테이너 image, dependency pinning 검사
+11. 실행 계약 scope의 OS 수준 filesystem/network containment와 외부 action accounting
 
 ## 비밀 관리
 

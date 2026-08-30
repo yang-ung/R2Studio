@@ -9,7 +9,7 @@ R2Studio는 여러 LLM 직원을 지속적으로 실행하면서도 업무 상�
 - 완료는 모델의 선언이 아니라 실제 산출물과 검증 근거로 판정한다.
 - 장기기억은 승인된 Wiki이며 대화 전문이나 임의 embedding 저장소가 아니다.
 - 외부·비가역 행동은 명시적 승인 경계 밖에서 실행하지 않는다.
-- 반복은 예산과 종료 조건을 가진다. 현재 미구현된 제어는 로드맵에 표시한다.
+- Issue 실행은 revision된 실행 계약의 checkout preflight를 통과한 뒤에만 시작한다. 현재 미구현된 제어는 로드맵에 표시한다.
 
 ## 컴포넌트
 
@@ -41,18 +41,19 @@ Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migra
 ## 업무 실행 흐름
 
 1. Worker가 `active`이고 wake interval이 지난 직원을 조회한다.
-2. 직원별 execution lock을 획득한다.
-3. blocker가 없고 해당 직원에게 할당된 Issue를 우선 선택한다. 없으면 Legacy Task를 선택한다.
-4. Issue가 Project workspace에 연결되어 있으면 그것을, 아니면 Issue 담당 Agent의 workspace(없으면 직원 slug 기반 기본 workspace)를 유효 실행 workspace로 사용한다. Reviewer도 동일 Issue workspace를 사용한다.
-5. 승인·범위·만료를 만족하는 Wiki 최대 12개와 승인된 Skill을 선택한다.
-6. 역할 정책, 업무, 수락 조건, 컨텍스트, JSON 출력 계약으로 prompt를 구성한다.
-7. 예상 비용을 월 예산에 원자적으로 예약하고 Runtime을 호출한다.
-8. Zod schema로 결과를 검증한다.
+2. Builder 또는 Reviewer는 후보 Issue를 transaction 안에서 `FOR UPDATE SKIP LOCKED`로 선택한다. Builder는 `todo`·`in_progress`, Reviewer는 아직 현재 revision evidence가 없는 `in_review` Issue만 고른다.
+3. 현재 실행 계약 revision과 SHA-256 snapshot을 읽고 checkout preflight를 수행한다. Builder는 계약 누락·무결성 실패, Agent 도구 불일치, 고위험, `web` 도구, 외부 action 예산, Issue 반복·실패·예약 비용 상한, Agent 월 예산 부족을 Runtime 전에 `blocked` checkpoint/activity로 남긴다. Reviewer는 계약 누락·무결성 실패·고위험·`web`/외부 action 계약을 verifier 시작 전에 차단한다.
+4. 통과한 경우 heartbeat run을 만들고 Agent lease와 Issue lease를 run ID에 묶어 claim한다. Builder는 비용 예약까지 성공해야 Runtime으로 진행한다.
+5. Issue가 Project workspace에 연결되어 있으면 그것을, 아니면 Issue 담당 Agent의 workspace(없으면 직원 slug 기반 기본 workspace)를 유효 실행 workspace로 사용한다. Reviewer도 동일 Issue workspace를 재사용한다.
+6. Builder Runtime의 유효 도구 집합은 실행 계약 `allowedTools`로 축소하고, timeout은 `min(Agent maxRuntimeSeconds, contract maxRuntimeSeconds)`로 축소한다. 실행 계약의 scope·stop condition·rollback·escalation은 prompt와 checkpoint 지침으로 함께 전달된다.
+7. 승인·범위·만료를 만족하는 Wiki 최대 12개와 승인된 Skill을 선택하고, 역할 정책·업무·수락 조건·실행 계약·컨텍스트·JSON 출력 계약으로 prompt를 구성한다.
+8. Zod schema로 Runtime 결과를 검증한다.
 9. 완료 후보면 Runtime checkpoint의 blocker를 확인한 뒤, 현재 criterion revision의 source-controlled verifier batch를 유효 실행 workspace에서 실행한다.
 10. Worker batch가 모든 criterion을 PASS하면 `in_review`, 아니면 `blocked`로 결정한다. `checkpoint.verification`은 관찰 메모로만 저장한다.
-11. 상태 변경, checkpoint, work product, verifier batch/result, memory proposal, heartbeat run, activity/audit event를 동일 transaction으로 원자 저장한다.
-12. `in_review` Issue는 Reviewer Worker가 현재 `status_version`과 registry digest용 verifier를 별도 heartbeat에서 재실행한다. Reviewer batch가 PASS한 뒤 신뢰된 내부 운영자의 review action이 `done`을 확정한다.
-13. lock을 해제하고 다음 scheduler tick을 기다린다.
+11. 결과를 저장하기 직전에 status/version·계약 revision·Issue lease 만료 여부를 다시 확인한다. lease가 달라졌거나 만료되었으면 결과를 저장하지 않고 heartbeat run을 `superseded`로 기록한다.
+12. 정상 결과의 상태 변경, checkpoint, work product, verifier batch/result, memory proposal, heartbeat run, activity/audit event를 같은 transaction으로 저장하고 Issue lease를 해제한다.
+13. `in_review` Issue는 Reviewer Worker가 같은 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 verifier를 별도 heartbeat에서 재실행한다. Reviewer batch가 PASS한 뒤 신뢰된 내부 운영자의 review action이 `done`을 확정한다.
+14. Agent lease를 해제하고 다음 scheduler tick을 기다린다.
 
 할당 업무가 없는 직원은 `last_heartbeat_at`만 갱신하며 LLM 호출과 heartbeat run을 만들지 않는다.
 
@@ -67,9 +68,11 @@ Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migra
 - 일반 `PATCH /issues/:id/status`는 `todo`, `in_progress`, `blocked`, `failed` 사이의 정해진 운영 전이만 수행한다. `in_review`, `done`, `needs_approval`은 이 경로에서 입력 검증으로 거부한다.
 - 모든 Issue 상태 변경은 읽은 `status_version`을 `expectedStatusVersion`으로 제출하는 compare-and-swap(CAS)다. version 또는 출발 상태가 달라지면 `409`이고, 상태·comment·activity는 같은 transaction에서 rollback된다.
 - 미완료 dependency가 있으면 진행·리뷰·완료 상태로 전환할 수 없다.
-- `done` 또는 `in_review`를 요청한 Runtime 결과는 blocker 없는 checkpoint와 현재 criterion revision 전체의 Worker verifier PASS batch가 있을 때만 `in_review`가 된다. 모델의 verification 문장 수와 artifact 선언은 gate에 사용하지 않는다.
+- Issue는 scope, 허용 도구, risk class, 반복·시간·비용·실패·외부 action 상한, stop condition, rollback, escalation owner를 가진 revision된 실행 계약이 있어야 checkout할 수 있다. 기존 Issue처럼 계약 revision이 없거나 snapshot digest가 맞지 않으면 fail-closed로 `blocked`가 된다.
+- `done` 또는 `in_review`를 요청한 Runtime 결과는 blocker 없는 checkpoint와 현재 criterion revision·실행 계약 revision/digest 전체에 대응하는 Worker verifier PASS batch가 있을 때만 `in_review`가 된다. 모델의 verification 문장 수와 artifact 선언은 gate에 사용하지 않는다.
 - `workspace.file.v1`은 유효 실행 workspace 내부의 일반 파일을 `realpath`, 크기 상한, SHA-256으로 확인한다. `npm.*` key는 source-controlled 고정 argv, 정리된 환경, timeout, 출력 상한으로 실행한다. legacy criterion·미등록 key·missing/symlink artifact는 fail-closed다.
-- Reviewer Worker가 `in_review` Issue의 registry를 별도 batch로 재실행한다. batch는 현재 `criteria_revision`, `status_version`, registry digest와 일치해야 하며, 정상 결과 batch의 실패는 `blocked`, PASS batch는 신뢰된 내부 운영자의 review action을 통해 `done` 또는 `blocked`를 기록한다. 현재 agent ID 검사는 인증이 아니라 구조적 workflow 분리이며, P0-3 RBAC 전에는 신뢰 경계가 아니다.
+- Reviewer Worker가 `in_review` Issue의 registry를 별도 batch로 재실행한다. batch는 현재 `criteria_revision`, `status_version`, 실행 계약 revision/digest, registry digest와 일치해야 하며, 정상 결과 batch의 실패는 `blocked`, PASS batch는 신뢰된 내부 운영자의 review action을 통해 `done` 또는 `blocked`를 기록한다. 현재 agent ID 검사는 인증이 아니라 구조적 workflow 분리이며, P0-3 RBAC 전에는 신뢰 경계가 아니다.
+- Builder의 고위험·`web`·`maxExternalActions > 0` 계약은 Issue Approval과 action accounting이 구현될 때까지 checkout 전에 `blocked`된다. 해당 계약은 Reviewer verifier도 시작하지 않는다.
 - Goal의 `achieved`는 연결 Issue가 하나 이상이고 모두 `done`이며 work product가 있을 때만 허용된다.
 
 세부 반복 계약은 [루프 엔지니어링](LOOP_ENGINEERING.md), API 상태 규칙은 [API 문서](API.md)를 따른다.
@@ -104,11 +107,12 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 ## 트랜잭션과 동시성
 
 - DB 다중 변경은 `withTransaction`을 사용한다.
-- agent execution lock은 동일 직원의 중복 실행을 막는다.
+- Agent execution lease는 동일 직원의 중복 실행을 막고, Issue execution lease는 하나의 Issue를 Builder 또는 Reviewer 중 하나만 checkout하게 한다.
+- Builder와 Reviewer의 Issue 선택은 `FOR UPDATE SKIP LOCKED`를 사용하고, lease claim은 status version·계약 revision·만료 조건을 다시 확인한다.
 - migration은 하나의 `PoolClient`의 PostgreSQL advisory lock과 파일 단위 transaction으로 직렬화한다.
 - Issue identifier는 PostgreSQL sequence로 생성해 동시 API 요청에서도 고유성을 보장한다.
-- Issue 상태 변경은 `status_version`과 기존 status를 조건으로 하는 CAS이며, Worker도 같은 전이 모듈을 사용한다. 따라서 stale API 요청과 오래된 Runtime 결과가 상태를 덮어쓰지 못한다.
-- dependency cycle과 checkout 결과의 superseded 처리 등 남은 동시성 위험은 [데이터 모델](DATA_MODEL.md)에 기록한다.
+- Issue 상태 변경은 `status_version`과 기존 status를 조건으로 하는 CAS이며, Worker도 같은 전이 모듈과 Issue lease를 사용한다. 따라서 stale API 요청과 lease를 잃은 Runtime/Reviewer 결과가 상태를 덮어쓰지 못하며, 후자는 `superseded` run으로 보존한다.
+- lease 갱신·crash recovery, dependency cycle 등 남은 동시성 위험은 [데이터 모델](DATA_MODEL.md)에 기록한다.
 
 ## 안전 경계
 
@@ -117,7 +121,9 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 - verifier registry는 source code에 고정되어 있고 criterion Runtime/API 입력은 command, argv, 환경을 제공할 수 없다. 다만 Project `workspacePath`는 별도 API 정책 입력이며 현재 root allowlist가 없어 command verifier cwd의 보안 경계가 아니다.
 - 승인되지 않은 Wiki와 Skill은 컨텍스트에 포함하지 않는다.
 - 외부 발송, 배포, 결제, 삭제는 현재 도구로 제공하지 않는다.
-- `allowedTools`는 정책 선언이며 외부 행동 adapter가 아니다.
+- Issue Builder Runtime의 `allowedTools`는 계약 값으로 축소되고 timeout도 계약 상한으로 축소된다. 그러나 `allowedTools`는 외부 행동 adapter·OS 권한 allowlist 전체를 대체하지 않는다.
+- 실행 계약의 scope include/exclude는 prompt와 checkpoint 정책이다. workspace filesystem 또는 네트워크의 OS 수준 containment를 집행하지 않으므로 보안 경계가 아니다.
+- Builder의 고위험 계약과 외부 action 예산은 자동 실행하지 않고 checkout 전에 막는다. 승인 record·action accounting·idempotency가 생기기 전에는 이를 해제할 수 없다.
 
 프로덕션 요구사항은 [보안 모델](SECURITY.md)을 따른다.
 
@@ -126,11 +132,12 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 - 인증 없는 단일 회사 프로토타입
 - 단일 scheduler와 DB polling
 - Task/Issue 이중 실행 모델
-- 실제 비용 정산, token telemetry, retry backoff 부재
+- 실제 비용 정산, token telemetry, error fingerprint·stagnation 판정, retry backoff 부재
 - OpenAPI, pagination, API versioning 부재
 - 자동 backup, retention, distributed tracing 부재
 - registry command가 Agent write workspace의 package script를 실행하고 Project workspace root allowlist가 없으므로 read-only verifier image/evidence store 부재
 - workspace fingerprint가 파일 내용 snapshot이 아니고 verifier output excerpt redaction이 부재
+- 실행 계약 scope의 OS 수준 집행, 외부 action accounting·승인 resume, lease 갱신/복구 부재
 - benchmark suite 부재
 
 구현 우선순위와 완료 정의는 [로드맵](ROADMAP.md)에 있다.

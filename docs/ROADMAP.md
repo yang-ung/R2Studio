@@ -25,19 +25,28 @@
 
 ### 루프 제어 plane — 부분 구현
 
-현재 heartbeat, agent lock, timeout, 예산 예약, checkpoint, evidence gate는 구현되어 있다.
+현재 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, timeout, 예산 예약이 구현되어 있다.
+
+- 새 Issue는 scope, 허용 도구, risk class, 반복·시간·예약 비용·실패·외부 action 상한, stop condition, rollback, escalation owner를 가진 API-level append-only 실행 계약 revision/SHA-256 snapshot을 필수로 저장한다.
+- Builder checkout은 계약 누락·무결성 실패, Agent 도구 불일치, `high` risk, `web` 도구, `maxExternalActions > 0`, 같은 Issue·계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산을 Runtime 전에 차단한다. 차단 시 비용을 예약하거나 Runtime을 호출하지 않고 Issue를 `blocked`로 기록한다.
+- Builder Runtime은 계약 도구 집합으로 축소되고 timeout은 Agent/계약 상한 중 작은 값이 된다. scope include/exclude는 prompt/checkpoint 정책이며 아직 OS containment가 아니다.
+- Builder와 Reviewer는 `FOR UPDATE SKIP LOCKED` 선택 후 Agent/Issue lease를 claim한다. 저장 시 lease·status/version·계약 revision이 달라지면 결과는 `superseded` run으로 보존된다.
+- 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 외부 action accounting과 Issue Approval이 없으므로 그러한 계약은 자동 실행하지 않는다.
 
 추가 구현:
 
-- Issue별 반복·실패·시간·비용 상한
 - `iteration_number`, `stop_reason`, `error_class`, `error_fingerprint`
 - exponential backoff, jitter, dead-letter/수동 재개
-- pause/resume/cancel과 lease 갱신
+- stagnation/progress score와 동일 오류 반복 중단
+- 전체 deadline, 변경 파일 수·diff 크기, 외부 action 수의 실제 계수
+- pause/resume/cancel과 lease 갱신·crash recovery
+- scope include/exclude의 OS 수준 filesystem/network containment
 
 완료 기준:
 
-- 성공, 정체, 예산 소진, timeout, 승인 대기의 종료 경로가 통합 테스트로 재현된다.
-- 동일 오류가 무한 반복되지 않는다.
+- 계약 누락·도구 불일치·고위험·web/외부 action·반복/실패/예약 비용/월 예산 초과가 Runtime 호출과 비용 예약 전에 차단되는 통합 테스트가 있다.
+- lease 충돌·만료 결과가 상태를 덮어쓰지 않고 `superseded`로 남는 통합 테스트가 있다.
+- 성공, 정체, 예산 소진, timeout, 승인 대기의 종료 경로가 통합 테스트로 재현되고 동일 오류가 무한 반복되지 않는다.
 - operator가 실행을 안전하게 중단하고 재개할 수 있다.
 
 ### Issue 상태 전이 경계 — 부분 구현
@@ -45,14 +54,15 @@
 - 일반 상태 PATCH에서 `in_review`, `done`, `needs_approval` 직접 전환을 제거했다.
 - `status_version` CAS로 stale API 요청과 오래된 Worker 결과의 상태 덮어쓰기를 거부한다.
 - 활성 Reviewer agent ID와 comment를 요구하는 전용 review action이 `in_review → done | blocked`를 기록한다.
-- Reviewer Worker가 현재 criterion revision·status version·registry digest의 registry를 별도 batch로 재실행하며, `done`에는 Reviewer PASS batch가 필요하다.
+- Worker/Reviewer checkout은 Issue lease를 claim하고 결과 저장 전에 lease·계약 revision·status version을 재검증한다. 충돌·만료 결과는 `superseded`로 보존한다.
+- Reviewer Worker가 현재 criterion revision·실행 계약 revision/digest·status version·registry digest의 registry를 별도 batch로 재실행하며, `done`에는 Reviewer PASS batch가 필요하다.
 
 추가 구현:
 
 - 인증된 caller의 Reviewer RBAC
 - Reviewer verifier의 read-only sandbox와 immutable review artifact
 - Issue별 Approval 레코드, 승인/반려 resume·rollback 경로
-- Worker CAS 충돌을 실패 대신 `superseded` 실행으로 보존
+- lease 갱신, stale lease 회수, in-flight crash recovery
 
 완료 기준:
 
@@ -62,7 +72,7 @@
 
 ### 외부 행동 승인 — 부분 구현
 
-Approval 데이터 모델과 결정 API는 있으나 실제 action adapter와 연결되지 않았다.
+Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 action adapter는 연결되지 않았다. 현재 Builder는 `high` risk 또는 `maxExternalActions > 0` 실행 계약을 checkout 전에 `blocked`로 막아, 승인/action accounting이 없는 자동 실행을 fail-closed 한다.
 
 추가 구현:
 
@@ -78,6 +88,7 @@ Approval 데이터 모델과 결정 API는 있으나 실제 action adapter와 �
 
 ### Secret·sandbox 강화 — 부분 구현
 
+- 실행 계약 scope include/exclude는 prompt/checkpoint 정책이며 filesystem·network의 OS 수준 경계가 아니다.
 - secret manager 연동과 로그 redaction
 - Runtime별 egress allowlist
 - workspace mount 최소화와 read-only 기본값
@@ -95,11 +106,12 @@ Approval 데이터 모델과 결정 API는 있으나 실제 action adapter와 �
 - Issue criterion ID와 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`의 source-controlled verifier를 연결했다.
 - Worker/Reviewer가 별도 batch로 exit code, duration, stdout/stderr hash, environment/workspace/contract/registry fingerprint, artifact manifest를 남긴다.
 - Runtime의 `checkpoint.verification`은 관찰 메모로 분리했고, legacy 문자열 criterion은 fail-closed 한다.
+- execution contract revision/digest가 현재 Issue와 일치할 때만 verifier batch를 완료 근거로 재사용한다. workspace fingerprint는 canonical path hash여서 파일 내용 snapshot은 아니다.
 
 추가 구현:
 
 - schema/HTTP/SQL verifier 표준 interface와 typed result artifact
-- read-only verifier image/asset, immutable evidence copy, timeout/exit fixture 확장
+- read-only verifier image/asset, immutable evidence copy와 workspace content fingerprint, timeout/exit fixture 확장
 - registry 변경 RBAC와 command가 Agent-modified package script를 신뢰하지 않도록 하는 sandbox
 
 완료 기준:
@@ -110,10 +122,14 @@ Approval 데이터 모델과 결정 API는 있으나 실제 action adapter와 �
 
 ### TaskContract v1 — 부분 구현
 
-- 입력과 결과 schema 분리
-- criterion ID와 verification 구조화
+- Runtime 결과 schema, criterion ID/verification 구조화, Issue 실행 계약 revision/digest와 Runtime 유효 도구·timeout 축소는 구현되어 있다.
+
+추가 구현:
+
+- portable input/output schema 분리
 - artifact hash, media type, producer, provenance
 - version negotiation과 backward compatibility
+- contract scope의 OS 집행과 external action adapter 계약
 
 완료 기준:
 
@@ -124,6 +140,8 @@ Approval 데이터 모델과 결정 API는 있으나 실제 action adapter와 �
 
 - PostgreSQL sequence 기반 Issue identifier
 - Issue `status_version` 기반 CAS와 병렬 PATCH 충돌 거부
+- `FOR UPDATE SKIP LOCKED` 후보 선택, Agent/Issue lease claim, lease 상실 결과의 `superseded` 보존
+- append-only execution contract revision과 revision/digest를 포함한 heartbeat·verifier provenance
 
 추가 구현:
 
@@ -131,6 +149,7 @@ Approval 데이터 모델과 결정 API는 있으나 실제 action adapter와 �
 - 완료/리뷰 상태에 새 dependency를 추가하는 정책
 - Wiki revision history와 rollback
 - 월 비용 period와 실제 사용량 reconciliation
+- lease renewal, stale lease recovery, 다중 Worker crash recovery
 
 완료 기준:
 
@@ -216,13 +235,13 @@ Task와 Issue의 중복 모델을 제거하거나 명확한 migration 경계를 
 
 ## 권장 구현 순서
 
-1. 인증·권한과 secret 통제
-2. Issue별 루프 budget/stop reason/backoff
-3. verifier registry와 TaskContract v1
-4. 동시성·dependency·Wiki revision 무결성
-5. telemetry와 benchmark suite
-6. action approval의 실제 집행
+1. 인증·권한과 secret/sandbox 통제
+2. Issue Approval·외부 action accounting·scope의 OS 수준 집행
+3. error fingerprint·stagnation·backoff·dead-letter를 포함한 루프 제어
+4. verifier content snapshot/immutable evidence와 TaskContract v1
+5. lease recovery·dependency·Wiki revision 무결성
+6. telemetry와 benchmark suite
 7. queue/HA와 backup/restore
-8. versioned API와 외부 tool 확장
+8. versioned API와 승인형 외부 tool 확장
 
 각 단계는 앞 단계의 제어와 측정 기반을 재사용한다. 새로운 자율 기능을 먼저 추가하고 나중에 guardrail을 붙이는 순서는 허용하지 않는다.

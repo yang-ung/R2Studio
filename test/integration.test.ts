@@ -14,10 +14,28 @@ const integrationSkip = !apiBase || !databaseUrl;
 const builderAgentId = "00000000-0000-4000-8000-000000000012";
 const reviewerAgentId = "00000000-0000-4000-8000-000000000013";
 
-interface AgentSnapshot { id: string; status: string; lastHeartbeatAt: Date | null; workspacePath: string | null; monthlySpendCents: number; }
+interface AgentSnapshot { id: string; status: string; lastHeartbeatAt: Date | null; workspacePath: string | null; monthlySpendCents: number; allowedTools: string[]; }
 
 function workspaceCriterion(id = "report-exists", artifactPath = "report.md"): object {
   return { id, description: "등록된 보고서 파일이 workspace 내부에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath } };
+}
+
+function executionContract(overrides: Partial<Record<string, unknown>> = {}): object {
+  const base = {
+    scope: { includePaths: ["."], excludePaths: [], summary: "이 Issue의 수락 조건과 관련된 workspace 파일만 변경한다." },
+    allowedTools: ["filesystem", "git", "test"],
+    riskClass: "low",
+    budget: { maxIterations: 8, maxRuntimeSeconds: 300, maxCostCents: 10_000, maxFailures: 3, maxExternalActions: 0 },
+    stopConditions: { stopOnScopeViolation: true, stopOnSensitiveInput: true, stopOnApprovalRequired: true, stopOnVerifierConflict: true },
+    rollbackPlan: { strategy: "git_revert", instructions: "이 Issue가 만든 변경만 되돌린 뒤 verifier를 다시 실행한다." },
+    escalationOwner: "Engineering on-call"
+  };
+  return { ...base, ...overrides };
+}
+
+function withExecutionContract(body: unknown): unknown {
+  if (!body || typeof body !== "object" || Array.isArray(body) || "executionContract" in body) return body;
+  return { ...body, executionContract: executionContract() };
 }
 
 test("API와 PostgreSQL의 스킬 승인·직원 배정 흐름", { skip: integrationSkip }, async () => {
@@ -73,7 +91,7 @@ test("Worker heartbeat는 Legacy Task 상태와 checkpoint를 하나의 DB 흐�
   const priorAgents = await snapshotAgents(pool);
   try {
     await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
-    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, allowed_tools = $2 WHERE id = $1", [builderAgentId, JSON.stringify(["filesystem", "git", "test"])]);
     const created = await pool.query<{ id: string }>("INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, priority, requires_review) VALUES ($1, $2, $3, $4, $5, 1, false) RETURNING id", [COMPANY_ID, builderAgentId, "Worker E2E 업무", "heartbeat가 체크포인트를 남기는지 검증한다.", "결정론적 실행을 시작한다."]);
     taskId = created.rows[0]?.id;
     assert.ok(taskId);
@@ -92,7 +110,7 @@ test("Worker heartbeat는 Legacy Task 상태와 checkpoint를 하나의 DB 흐�
   }
 });
 
-test("Issue 계약 API는 legacy 호환·구조화 criterion·revision·dependency를 함께 강제한다", { skip: integrationSkip }, async () => {
+test("Issue 계약 API는 실행 계약·criterion revision·dependency를 함께 강제한다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const suffix = Date.now();
   const issueIds: string[] = [];
@@ -116,18 +134,38 @@ test("Issue 계약 API는 legacy 호환·구조화 criterion·revision·dependen
     assert.equal(duplicateId.status, 400);
     const unknownVerifier = await issueRequest("POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "미등록 verifier 이슈", description: "임의 명령 verifier는 거부되어야 합니다.", acceptanceCriteria: [{ id: "unsafe", description: "임의 shell 명령은 허용하지 않는다.", verifierKey: "shell.exec.v1", verifierConfig: { command: "touch sentinel" } }], priority: 3 });
     assert.equal(unknownVerifier.status, 400);
+    const missingExecutionContract = await fetch(`${apiBase}/api/issues`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "계약 없는 이슈", description: "새 Issue는 실행 계약 없이는 생성되면 안 됩니다.", acceptanceCriteria: [workspaceCriterion()] }) });
+    assert.equal(missingExecutionContract.status, 400);
+    const malformedExecutionContract = await issueRequest("POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "잘못된 실행 계약", description: "정의되지 않은 tool은 실행 계약에서 거부되어야 합니다.", acceptanceCriteria: [workspaceCriterion()], executionContract: executionContract({ allowedTools: ["filesystem", "shell"] }) });
+    assert.equal(malformedExecutionContract.status, 400);
 
-    const legacy = await request<{ id: string; statusVersion: number; criteriaRevision: number }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "Legacy 수락 조건", description: "기존 문자열 입력을 읽기 호환으로 보존합니다.", acceptanceCriteria: ["예전 기준도 조회되어야 한다"], priority: 3 });
+    const legacy = await request<{ id: string; statusVersion: number; criteriaRevision: number; executionContractRevision: number; executionReady: boolean }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "Legacy 수락 조건", description: "문자열 수락 조건도 실행 계약과 함께 저장합니다.", acceptanceCriteria: ["예전 기준도 조회되어야 한다"], priority: 3 });
     issueIds.push(legacy.id);
     assert.equal(legacy.criteriaRevision, 1);
+    assert.equal(legacy.executionContractRevision, 1);
+    assert.equal(legacy.executionReady, true);
     const upgraded = await request<{ criteriaRevision: number; statusVersion: number }>(`/api/issues/${legacy.id}/acceptance-criteria`, "PUT", { expectedStatusVersion: legacy.statusVersion, acceptanceCriteria: [workspaceCriterion("report", "report.md")], comment: "legacy 계약을 registry verifier로 교체한다." });
     assert.equal(upgraded.criteriaRevision, 2);
     assert.equal(upgraded.statusVersion, 2);
-    const issues = await request<Array<{ id: string; acceptanceCriteria: string[]; criteriaRevision: number; criteria: Array<{ id: string; verifierKey: string | null; legacy: boolean }> }>>("/api/issues", "GET");
+    const issues = await request<Array<{ id: string; acceptanceCriteria: string[]; criteriaRevision: number; executionContractRevision: number | null; executionReady: boolean; executionContract: { riskClass: string; budget: { maxIterations: number } } | null; criteria: Array<{ id: string; verifierKey: string | null; legacy: boolean }> }>>("/api/issues", "GET");
     const listedLegacy = issues.find((issue) => issue.id === legacy.id);
     assert.deepEqual(listedLegacy?.acceptanceCriteria, ["등록된 보고서 파일이 workspace 내부에 존재한다."]);
     assert.equal(listedLegacy?.criteriaRevision, 2);
+    assert.equal(listedLegacy?.executionContractRevision, 1);
+    assert.equal(listedLegacy?.executionReady, true);
+    assert.equal(listedLegacy?.executionContract?.riskClass, "low");
+    assert.equal(listedLegacy?.executionContract?.budget.maxIterations, 8);
     assert.deepEqual(listedLegacy?.criteria, [{ id: "report", description: "등록된 보고서 파일이 workspace 내부에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "report.md" }, legacy: false }]);
+
+    const contractUpdated = await request<{ statusVersion: number; executionContractRevision: number; executionReady: boolean }>(`/api/issues/${legacy.id}/execution-contract`, "PUT", { expectedStatusVersion: upgraded.statusVersion, executionContract: executionContract({ budget: { maxIterations: 9, maxRuntimeSeconds: 240, maxCostCents: 9_000, maxFailures: 3, maxExternalActions: 0 } }), comment: "반복 예산을 검토해 새 계약 revision을 등록한다." });
+    assert.equal(contractUpdated.executionContractRevision, 2);
+    assert.equal(contractUpdated.statusVersion, 3);
+    assert.equal(contractUpdated.executionReady, true);
+    const staleContractUpdate = await fetch(`${apiBase}/api/issues/${legacy.id}/execution-contract`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ expectedStatusVersion: upgraded.statusVersion, executionContract: executionContract(), comment: "오래된 version은 거부된다." }) });
+    assert.equal(staleContractUpdate.status, 409);
+    const contractHistory = await request<{ executionContracts: Array<{ executionContractRevision: number }>; comments: Array<{ bodyMarkdown: string }> }>(`/api/issues/${legacy.id}/activity`, "GET");
+    assert.deepEqual(contractHistory.executionContracts.map((contract) => contract.executionContractRevision), [2, 1]);
+    assert.equal(contractHistory.comments.some((comment) => comment.bodyMarkdown.includes("새 계약 revision")), true);
 
     const blocker = await request<{ id: string }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "차단 이슈", description: "후속 이슈가 시작되기 전에 완료되어야 합니다.", acceptanceCriteria: [workspaceCriterion("blocker", "blocker.md")], priority: 1 });
     const blocked = await request<{ id: string; statusVersion: number }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "후속 이슈", description: "차단 이슈 완료 후 실행되어야 합니다.", acceptanceCriteria: [workspaceCriterion("dependent", "dependent.md")], priority: 2 });
@@ -227,7 +265,7 @@ test("Worker는 Issue를 우선 checkout하고 checkpoint와 activity를 남긴�
   const priorAgents = await snapshotAgents(pool);
   try {
     await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
-    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, allowed_tools = $2 WHERE id = $1", [builderAgentId, JSON.stringify(["filesystem", "git", "test"])]);
     const created = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Issue Worker E2E", description: "Worker가 Issue 실행을 우선하는지 검증합니다.", acceptanceCriteria: [workspaceCriterion()], priority: 1 });
     issueId = created.id;
     assert.equal(await new CompanyWorker(pool, new DeterministicRuntime()).tick(), 1);
@@ -238,6 +276,114 @@ test("Worker는 Issue를 우선 checkout하고 checkpoint와 activity를 남긴�
     assert.equal(issue.rows[0]?.statusVersion, 2);
     assert.equal(checkpoint.rows[0]?.count, 1);
     assert.equal(activity.rows[0]?.count, 1);
+  } finally {
+    if (issueId) {
+      await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = $1", [issueId]);
+      await pool.query("DELETE FROM issues WHERE id = $1", [issueId]);
+    }
+    await restoreAgents(pool, priorAgents);
+    await pool.end();
+  }
+});
+
+test("실행 계약 checkout gate는 Runtime 비용 전에 누락 계약과 도구 불일치를 차단한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const issueIds: string[] = [];
+  const priorAgents = await snapshotAgents(pool);
+  class CountingRuntime implements LlmRuntime {
+    public calls = 0;
+
+    public async run(): Promise<RuntimeResult> {
+      this.calls += 1;
+      return { summary: "실행되면 안 되는 Runtime", taskPatch: { status: "in_progress", nextAction: "차단되어야 한다." }, checkpoint: { artifacts: [], verification: [], blockers: [], nextAction: "차단되어야 한다." } };
+    }
+  }
+  try {
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, allowed_tools = $2 WHERE id = $1", [builderAgentId, JSON.stringify(["filesystem", "git", "test"])]);
+    const missing = await request<{ id: string }>('/api/issues', 'POST', { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: '계약 누락 checkout', description: '기존 Issue의 누락 계약은 Runtime 호출 전에 차단되어야 합니다.', acceptanceCriteria: [workspaceCriterion()], priority: 1 });
+    issueIds.push(missing.id);
+    await pool.query("UPDATE issues SET execution_contract_revision = NULL WHERE id = $1", [missing.id]);
+    const beforeSpend = await pool.query<{ monthlySpendCents: number }>("SELECT monthly_spend_cents AS \"monthlySpendCents\" FROM agents WHERE id = $1", [builderAgentId]);
+    const runtime = new CountingRuntime();
+    assert.equal(await new CompanyWorker(pool, runtime).tick(), 1);
+    const missingState = await pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [missing.id]);
+    const missingRunCount = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE issue_id = $1", [missing.id]);
+    const missingCheckpoint = await pool.query<{ blockers: string[] }>("SELECT blockers FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1", [missing.id]);
+    const missingEvent = await pool.query<{ reasonCode: string }>("SELECT payload->>'reasonCode' AS \"reasonCode\" FROM activity_events WHERE issue_id = $1 AND event_type = 'issue.checkout.blocked' ORDER BY created_at DESC LIMIT 1", [missing.id]);
+    const afterSpend = await pool.query<{ monthlySpendCents: number }>("SELECT monthly_spend_cents AS \"monthlySpendCents\" FROM agents WHERE id = $1", [builderAgentId]);
+    assert.equal(runtime.calls, 0);
+    assert.deepEqual(missingState.rows[0], { status: "blocked", statusVersion: 2 });
+    assert.equal(missingRunCount.rows[0]?.count, 0);
+    assert.deepEqual(missingCheckpoint.rows[0]?.blockers, ["execution_contract_missing"]);
+    assert.equal(missingEvent.rows[0]?.reasonCode, "execution_contract_missing");
+    assert.equal(afterSpend.rows[0]?.monthlySpendCents, beforeSpend.rows[0]?.monthlySpendCents);
+
+    await pool.query("UPDATE agents SET last_heartbeat_at = NULL, allowed_tools = $2 WHERE id = $1", [builderAgentId, JSON.stringify(["filesystem", "git"])]);
+    const mismatch = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "도구 불일치 checkout", description: "Agent policy에 없는 도구를 요구하는 계약은 Runtime 호출 전에 차단되어야 합니다.", acceptanceCriteria: [workspaceCriterion()], executionContract: executionContract({ allowedTools: ["test"] }), priority: 1 });
+    issueIds.push(mismatch.id);
+    assert.equal(await new CompanyWorker(pool, runtime).tick(), 1);
+    const mismatchState = await pool.query<{ status: string }>("SELECT status::text AS status FROM issues WHERE id = $1", [mismatch.id]);
+    const mismatchEvent = await pool.query<{ reasonCode: string }>("SELECT payload->>'reasonCode' AS \"reasonCode\" FROM activity_events WHERE issue_id = $1 AND event_type = 'issue.checkout.blocked' ORDER BY created_at DESC LIMIT 1", [mismatch.id]);
+    assert.equal(runtime.calls, 0);
+    assert.equal(mismatchState.rows[0]?.status, "blocked");
+    assert.equal(mismatchEvent.rows[0]?.reasonCode, "tool_policy_mismatch");
+
+    await pool.query("UPDATE agents SET last_heartbeat_at = NULL, allowed_tools = $2 WHERE id = $1", [builderAgentId, JSON.stringify(["filesystem", "git", "test", "web"])]);
+    const webWithoutBudget = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "외부 예산 없는 web checkout", description: "web 권한은 외부 action 예산이 0인 계약에서 Runtime 전에 차단되어야 합니다.", acceptanceCriteria: [workspaceCriterion()], executionContract: executionContract({ allowedTools: ["web"] }), priority: 1 });
+    issueIds.push(webWithoutBudget.id);
+    assert.equal(await new CompanyWorker(pool, runtime).tick(), 1);
+    const webState = await pool.query<{ status: string }>("SELECT status::text AS status FROM issues WHERE id = $1", [webWithoutBudget.id]);
+    const webEvent = await pool.query<{ reasonCode: string }>("SELECT payload->>'reasonCode' AS \"reasonCode\" FROM activity_events WHERE issue_id = $1 AND event_type = 'issue.checkout.blocked' ORDER BY created_at DESC LIMIT 1", [webWithoutBudget.id]);
+    assert.equal(runtime.calls, 0);
+    assert.equal(webState.rows[0]?.status, "blocked");
+    assert.equal(webEvent.rows[0]?.reasonCode, "web_requires_external_action_budget");
+
+    await pool.query("UPDATE agents SET last_heartbeat_at = NULL, allowed_tools = $2 WHERE id = $1", [builderAgentId, JSON.stringify(["filesystem", "git", "test"])]);
+    const externalBudget = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "미지원 외부 action checkout", description: "action accounting이 없으면 양수 외부 action 예산도 Runtime 전에 차단되어야 합니다.", acceptanceCriteria: [workspaceCriterion()], executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 8, maxRuntimeSeconds: 300, maxCostCents: 10_000, maxFailures: 3, maxExternalActions: 1 } }), priority: 1 });
+    issueIds.push(externalBudget.id);
+    assert.equal(await new CompanyWorker(pool, runtime).tick(), 1);
+    const externalEvent = await pool.query<{ reasonCode: string }>("SELECT payload->>'reasonCode' AS \"reasonCode\" FROM activity_events WHERE issue_id = $1 AND event_type = 'issue.checkout.blocked' ORDER BY created_at DESC LIMIT 1", [externalBudget.id]);
+    assert.equal(runtime.calls, 0);
+    assert.equal(externalEvent.rows[0]?.reasonCode, "external_action_budget_unsupported");
+  } finally {
+    if (issueIds.length) await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = ANY($1::uuid[])", [issueIds]);
+    if (issueIds.length) await pool.query("DELETE FROM issues WHERE id = ANY($1::uuid[])", [issueIds]);
+    await restoreAgents(pool, priorAgents);
+    await pool.end();
+  }
+});
+
+test("만료된 Issue lease의 Runtime 오류는 현재 상태를 덮지 않고 superseded로 보존한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const priorAgents = await snapshotAgents(pool);
+  let issueId: string | undefined;
+  class ExpiringRuntime implements LlmRuntime {
+    public calls = 0;
+
+    public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
+      this.calls += 1;
+      const issue = input.task as { id: string };
+      await pool.query("UPDATE issues SET execution_lock_expires_at = now() - interval '1 second' WHERE id = $1", [issue.id]);
+      throw new Error("의도적으로 만료된 lease 뒤에 발생한 Runtime 오류");
+    }
+  }
+  try {
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, allowed_tools = $2 WHERE id = $1", [builderAgentId, JSON.stringify(["filesystem"])]);
+    const issue = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "만료 lease Runtime 오류", description: "만료된 checkout은 오래된 Runtime 오류가 상태를 덮어쓰면 안 됩니다.", acceptanceCriteria: [workspaceCriterion()], executionContract: executionContract({ allowedTools: ["filesystem"] }), priority: 1 });
+    issueId = issue.id;
+    const runtime = new ExpiringRuntime();
+    assert.equal(await new CompanyWorker(pool, runtime).tick(), 1);
+    const state = await pool.query<{ status: string; statusVersion: number; lockId: string | null }>("SELECT status::text AS status, status_version AS \"statusVersion\", execution_lock_id AS \"lockId\" FROM issues WHERE id = $1", [issueId]);
+    const heartbeat = await pool.query<{ status: string }>("SELECT status FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 1", [issueId]);
+    const superseded = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM audit_events WHERE event_type = 'heartbeat.superseded' AND payload->>'runId' = (SELECT id::text FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 1)", [issueId]);
+    assert.equal(runtime.calls, 1);
+    assert.equal(state.rows[0]?.status, "in_progress");
+    assert.equal(state.rows[0]?.statusVersion, 2);
+    assert.ok(state.rows[0]?.lockId);
+    assert.equal(heartbeat.rows[0]?.status, "superseded");
+    assert.equal(superseded.rows[0]?.count, 1);
   } finally {
     if (issueId) {
       await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = $1", [issueId]);
@@ -259,11 +405,13 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
 
   class FixedRuntime implements LlmRuntime {
     public readonly prompts: string[] = [];
+    public readonly invocations: RuntimeInvocation[] = [];
 
     public constructor(private readonly checkpoint: RuntimeResult["checkpoint"], private readonly status: "done" | "in_review" = "done") {}
 
     public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
       this.prompts.push(input.prompt);
+      this.invocations.push(input);
       return { summary: "registry evidence integration", taskPatch: { status: this.status, nextAction: "검토 요청" }, checkpoint: this.checkpoint };
     }
   }
@@ -271,20 +419,26 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
   try {
     await writeFile(report, "verified report", "utf8");
     await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
-    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = $2 WHERE id = $1", [builderAgentId, workspace]);
-    const candidate = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Registry PASS Issue", description: "Worker와 Reviewer가 동일 registry를 독립 실행합니다.", acceptanceCriteria: [workspaceCriterion("report", "report.md")], priority: 1 });
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, workspace, JSON.stringify(["filesystem", "git", "test"])]);
+    const candidate = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Registry PASS Issue", description: "Worker와 Reviewer가 동일 registry를 독립 실행합니다.", acceptanceCriteria: [workspaceCriterion("report", "report.md")], executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 8, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 3, maxExternalActions: 0 } }), priority: 1 });
     issueIds.push(candidate.id);
     const runtimeCheckpoint = { artifacts: ["https://example.com/untrusted"], verification: [`sh -c touch ${sentinel}`], blockers: [], nextAction: "검토 요청" };
     const firstRuntime = new FixedRuntime(runtimeCheckpoint);
     assert.equal(await new CompanyWorker(pool, firstRuntime).tick(), 1);
     assert.match(firstRuntime.prompts[0] ?? "", /verifierKey: workspace\.file\.v1/);
     assert.match(firstRuntime.prompts[0] ?? "", /"artifactPath":"report\.md"/);
+    assert.match(firstRuntime.prompts[0] ?? "", /실행 계약\(변경 불가\)/);
+    assert.match(firstRuntime.prompts[0] ?? "", /rollback: git_revert/);
+    assert.deepEqual(firstRuntime.invocations[0]?.agent.allowedTools, ["filesystem"]);
+    assert.equal(firstRuntime.invocations[0]?.agent.maxRuntimeSeconds, 30);
     const builderState = await pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [candidate.id]);
     assert.equal(builderState.rows[0]?.status, "in_review");
-    assert.equal(builderState.rows[0]?.statusVersion, 2);
-    const workerEvidence = await pool.query<{ outcome: string; artifactSha: string; duration: number }>("SELECT r.outcome, v.artifact_sha256 AS \"artifactSha\", v.duration_ms AS duration FROM issue_verification_runs r JOIN issue_verification_results v ON v.verification_run_id = r.id WHERE r.issue_id = $1 AND r.source = 'worker'", [candidate.id]);
+    assert.equal(builderState.rows[0]?.statusVersion, 3);
+    const workerEvidence = await pool.query<{ outcome: string; artifactSha: string; duration: number; executionContractRevision: number; executionContractDigest: string }>("SELECT r.outcome, r.execution_contract_revision AS \"executionContractRevision\", r.execution_contract_sha256 AS \"executionContractDigest\", v.artifact_sha256 AS \"artifactSha\", v.duration_ms AS duration FROM issue_verification_runs r JOIN issue_verification_results v ON v.verification_run_id = r.id WHERE r.issue_id = $1 AND r.source = 'worker'", [candidate.id]);
     assert.equal(workerEvidence.rows[0]?.outcome, "passed");
     assert.match(workerEvidence.rows[0]?.artifactSha ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(workerEvidence.rows[0]?.executionContractRevision, 1);
+    assert.match(workerEvidence.rows[0]?.executionContractDigest ?? "", /^[0-9a-f]{64}$/);
     assert.ok((workerEvidence.rows[0]?.duration ?? -1) >= 0);
     await assert.rejects(access(sentinel));
 
@@ -292,46 +446,68 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
     const directApprove = await fetch(`${apiBase}/api/issues/${candidate.id}/review`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reviewerAgentId, decision: "approve", expectedStatusVersion: builderState.rows[0]?.statusVersion, comment: "Reviewer batch 없이 완료를 시도한다." }) });
     assert.equal(directApprove.status, 409);
     await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [builderAgentId]);
-    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = $2 WHERE id = $1", [reviewerAgentId, reviewerWorkspace]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = $2, allowed_tools = $3 WHERE id = $1", [reviewerAgentId, reviewerWorkspace, JSON.stringify(["filesystem", "git", "test"])]);
     assert.equal(await new CompanyWorker(pool, new FixedRuntime(runtimeCheckpoint)).tick(), 1);
     const reviewerEvidence = await pool.query<{ outcome: string; count: number }>("SELECT r.outcome, count(v.*)::int AS count FROM issue_verification_runs r JOIN issue_verification_results v ON v.verification_run_id = r.id WHERE r.issue_id = $1 AND r.source = 'reviewer' GROUP BY r.outcome", [candidate.id]);
     assert.deepEqual(reviewerEvidence.rows[0], { outcome: "passed", count: 1 });
 
     const rejectedAfterPass = await request<{ status: string; statusVersion: number }>(`/api/issues/${candidate.id}/review`, "POST", { reviewerAgentId, decision: "reject", expectedStatusVersion: builderState.rows[0]?.statusVersion, comment: "동일 계약의 재실행과 Reviewer freshness를 검증하기 위해 반려한다." });
     assert.equal(rejectedAfterPass.status, "blocked");
-    assert.equal(rejectedAfterPass.statusVersion, 3);
-    const resumed = await request<{ status: string; statusVersion: number }>(`/api/issues/${candidate.id}/status`, "PATCH", { status: "todo", expectedStatusVersion: rejectedAfterPass.statusVersion, comment: "동일 criterion revision으로 재실행한다." });
+    assert.equal(rejectedAfterPass.statusVersion, 4);
+    const revisedContract = await request<{ statusVersion: number; executionContractRevision: number }>(`/api/issues/${candidate.id}/execution-contract`, "PUT", { expectedStatusVersion: rejectedAfterPass.statusVersion, executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 8, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 3, maxExternalActions: 0 } }), comment: "Reviewer 반려 뒤 새 execution contract revision을 등록한다." });
+    assert.equal(revisedContract.executionContractRevision, 2);
+    assert.equal(revisedContract.statusVersion, 5);
+    const resumed = await request<{ status: string; statusVersion: number }>(`/api/issues/${candidate.id}/status`, "PATCH", { status: "todo", expectedStatusVersion: revisedContract.statusVersion, comment: "새 execution contract revision으로 재실행한다." });
     assert.equal(resumed.status, "todo");
-    assert.equal(resumed.statusVersion, 4);
+    assert.equal(resumed.statusVersion, 6);
     await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [reviewerAgentId]);
-    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = $2 WHERE id = $1", [builderAgentId, workspace]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, workspace, JSON.stringify(["filesystem", "git", "test"])]);
     assert.equal(await new CompanyWorker(pool, new FixedRuntime(runtimeCheckpoint)).tick(), 1);
     const rerunState = await pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [candidate.id]);
-    assert.deepEqual(rerunState.rows[0], { status: "in_review", statusVersion: 5 });
-    const staleApprove = await fetch(`${apiBase}/api/issues/${candidate.id}/review`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reviewerAgentId, decision: "approve", expectedStatusVersion: rerunState.rows[0]?.statusVersion, comment: "이전 cycle의 Reviewer PASS는 새 cycle을 승인할 수 없다." }) });
+    assert.deepEqual(rerunState.rows[0], { status: "in_review", statusVersion: 8 });
+    const staleApprove = await fetch(`${apiBase}/api/issues/${candidate.id}/review`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reviewerAgentId, decision: "approve", expectedStatusVersion: rerunState.rows[0]?.statusVersion, comment: "이전 contract revision의 Reviewer PASS는 새 계약을 승인할 수 없다." }) });
     assert.equal(staleApprove.status, 409);
     await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [builderAgentId]);
-    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = $2 WHERE id = $1", [reviewerAgentId, reviewerWorkspace]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = $2, allowed_tools = $3 WHERE id = $1", [reviewerAgentId, reviewerWorkspace, JSON.stringify(["filesystem", "git", "test"])]);
     assert.equal(await new CompanyWorker(pool, new FixedRuntime(runtimeCheckpoint)).tick(), 1);
-    const freshReviewerEvidence = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM issue_verification_runs WHERE issue_id = $1 AND source = 'reviewer' AND issue_status_version = $2", [candidate.id, rerunState.rows[0]?.statusVersion]);
+    const freshReviewerEvidence = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM issue_verification_runs WHERE issue_id = $1 AND source = 'reviewer' AND issue_status_version = $2 AND execution_contract_revision = 2", [candidate.id, rerunState.rows[0]?.statusVersion]);
     assert.equal(freshReviewerEvidence.rows[0]?.count, 1);
+    const originalContract = await pool.query<{ scope: unknown }>("SELECT scope FROM issue_execution_contracts WHERE issue_id = $1 AND execution_contract_revision = 2", [candidate.id]);
+    assert.ok(originalContract.rows[0]);
+    await pool.query("UPDATE issue_execution_contracts SET scope = jsonb_set(scope, '{summary}', '\"digest가 갱신되지 않은 직접 DB 변경은 승인 근거가 될 수 없습니다.\"'::jsonb) WHERE issue_id = $1 AND execution_contract_revision = 2", [candidate.id]);
+    const tamperedApprove = await fetch(`${apiBase}/api/issues/${candidate.id}/review`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reviewerAgentId, decision: "approve", expectedStatusVersion: rerunState.rows[0]?.statusVersion, comment: "digest가 맞지 않는 계약 snapshot은 완료를 승인할 수 없다." }) });
+    assert.equal(tamperedApprove.status, 409);
+    await pool.query("UPDATE issue_execution_contracts SET scope = $1::jsonb WHERE issue_id = $2 AND execution_contract_revision = 2", [JSON.stringify(originalContract.rows[0]?.scope), candidate.id]);
     const approved = await request<{ status: string; statusVersion: number }>(`/api/issues/${candidate.id}/review`, "POST", { reviewerAgentId, decision: "approve", expectedStatusVersion: rerunState.rows[0]?.statusVersion, comment: "현재 cycle의 독립 Reviewer verifier batch를 확인하고 승인한다." });
     assert.equal(approved.status, "done");
-    assert.equal(approved.statusVersion, 6);
+    assert.equal(approved.statusVersion, 9);
     const activity = await request<{ verificationRuns: Array<{ source: string; outcome: string }>; verificationResults: Array<{ criterionId: string }> }>(`/api/issues/${candidate.id}/activity`, "GET");
     assert.deepEqual(activity.verificationRuns.map((run) => run.source).sort(), ["reviewer", "reviewer", "worker", "worker"]);
     assert.equal(activity.verificationResults.filter((result) => result.criterionId === "report").length, 4);
 
     await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [reviewerAgentId]);
-    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = $2 WHERE id = $1", [builderAgentId, workspace]);
-    const missing = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Registry FAIL Issue", description: "Runtime 자기보고만으로 review 진입할 수 없음을 검증합니다.", acceptanceCriteria: [workspaceCriterion("missing", "missing.md")], priority: 1 });
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, workspace, JSON.stringify(["filesystem", "git", "test"])]);
+    const missing = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Registry FAIL Issue", description: "Runtime 자기보고만으로 review 진입할 수 없음을 검증합니다.", acceptanceCriteria: [workspaceCriterion("missing", "missing.md")], executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 8, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 1, maxExternalActions: 0 } }), priority: 1 });
     issueIds.push(missing.id);
     assert.equal(await new CompanyWorker(pool, new FixedRuntime(runtimeCheckpoint)).tick(), 1);
     const missingState = await pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [missing.id]);
     const missingEvidence = await pool.query<{ outcome: string }>("SELECT outcome FROM issue_verification_results WHERE issue_id = $1", [missing.id]);
+    const missingHeartbeat = await pool.query<{ status: string }>("SELECT status FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 1", [missing.id]);
     assert.equal(missingState.rows[0]?.status, "blocked");
-    assert.equal(missingState.rows[0]?.statusVersion, 2);
+    assert.equal(missingState.rows[0]?.statusVersion, 3);
     assert.equal(missingEvidence.rows[0]?.outcome, "fail");
+    assert.equal(missingHeartbeat.rows[0]?.status, "failed");
+    const resumedAfterVerifierFailure = await request<{ status: string; statusVersion: number }>(`/api/issues/${missing.id}/status`, "PATCH", { status: "todo", expectedStatusVersion: missingState.rows[0]?.statusVersion, comment: "실패 예산 차단을 검증하기 위해 재개 요청을 기록한다." });
+    assert.equal(resumedAfterVerifierFailure.status, "todo");
+    assert.equal(resumedAfterVerifierFailure.statusVersion, 4);
+    await pool.query("UPDATE agents SET last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
+    const exhaustedRuntime = new FixedRuntime(runtimeCheckpoint);
+    assert.equal(await new CompanyWorker(pool, exhaustedRuntime).tick(), 1);
+    const failureBudgetState = await pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [missing.id]);
+    const failureBudgetEvent = await pool.query<{ reasonCode: string }>("SELECT payload->>'reasonCode' AS \"reasonCode\" FROM activity_events WHERE issue_id = $1 AND event_type = 'issue.checkout.blocked' ORDER BY created_at DESC LIMIT 1", [missing.id]);
+    assert.equal(exhaustedRuntime.invocations.length, 0);
+    assert.deepEqual(failureBudgetState.rows[0], { status: "blocked", statusVersion: 5 });
+    assert.equal(failureBudgetEvent.rows[0]?.reasonCode, "failure_budget_exhausted");
     await assert.rejects(access(sentinel));
   } finally {
     if (issueIds.length) {
@@ -362,16 +538,16 @@ test("할당 업무가 없는 직원은 LLM 실행을 만들지 않고 idle hear
 });
 
 async function snapshotAgents(pool: pg.Pool): Promise<AgentSnapshot[]> {
-  const result = await pool.query<AgentSnapshot>("SELECT id, status, last_heartbeat_at AS \"lastHeartbeatAt\", workspace_path AS \"workspacePath\", monthly_spend_cents AS \"monthlySpendCents\" FROM agents WHERE company_id = $1", [COMPANY_ID]);
+  const result = await pool.query<AgentSnapshot>("SELECT id, status, last_heartbeat_at AS \"lastHeartbeatAt\", workspace_path AS \"workspacePath\", monthly_spend_cents AS \"monthlySpendCents\", allowed_tools AS \"allowedTools\" FROM agents WHERE company_id = $1", [COMPANY_ID]);
   return result.rows;
 }
 
 async function restoreAgents(pool: pg.Pool, agents: readonly AgentSnapshot[]): Promise<void> {
-  for (const agent of agents) await pool.query("UPDATE agents SET status = $1, last_heartbeat_at = $2, workspace_path = $3, monthly_spend_cents = $4 WHERE id = $5", [agent.status, agent.lastHeartbeatAt, agent.workspacePath, agent.monthlySpendCents, agent.id]);
+  for (const agent of agents) await pool.query("UPDATE agents SET status = $1, last_heartbeat_at = $2, workspace_path = $3, monthly_spend_cents = $4, allowed_tools = $5 WHERE id = $6", [agent.status, agent.lastHeartbeatAt, agent.workspacePath, agent.monthlySpendCents, JSON.stringify(agent.allowedTools), agent.id]);
 }
 
 async function issueRequest(method: "POST", body: unknown): Promise<Response> {
-  return fetch(`${apiBase}/api/issues`, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  return fetch(`${apiBase}/api/issues`, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(withExecutionContract(body)) });
 }
 
 async function issueStatus(issueId: string, body: unknown): Promise<Response> {
@@ -379,7 +555,8 @@ async function issueStatus(issueId: string, body: unknown): Promise<Response> {
 }
 
 async function request<T>(path: string, method: string, body?: unknown): Promise<T> {
-  const response = await fetch(`${apiBase}${path}`, { method, headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const payload = path === "/api/issues" && method === "POST" ? withExecutionContract(body) : body;
+  const response = await fetch(`${apiBase}${path}`, { method, headers: { "content-type": "application/json" }, ...(payload === undefined ? {} : { body: JSON.stringify(payload) }) });
   if (!response.ok) throw new Error(`API ${method} ${path}: ${response.status} ${await response.text()}`);
   return response.json() as Promise<T>;
 }

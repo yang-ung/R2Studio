@@ -22,8 +22,8 @@ npm run dev
 
 ## 변경 절차
 
-1. Goal 또는 Issue의 수락 조건을 기계적으로 확인 가능한 문장으로 작성한다.
-2. 관련 코드, migration, API, 테스트, 운영 문서를 함께 식별한다.
+1. Goal 또는 Issue의 수락 조건을 기계적으로 확인 가능한 문장으로 작성하고, Issue에는 scope·도구·위험·예산·중단 조건·rollback·escalation owner를 모두 갖춘 실행 계약을 만든다.
+2. 관련 코드, migration, API, 테스트, 운영 문서를 함께 식별한다. 계약의 각 한도와 상태가 어떤 DB query 또는 verifier로 판정되는지도 함께 적는다.
 3. 실패하는 테스트나 재현 명령으로 현재 상태를 고정한다.
 4. 가장 작은 변경을 구현한다.
 5. 좁은 테스트부터 전체 gate 순서로 검증한다.
@@ -57,7 +57,7 @@ npm run test:integration
 - `test/issue-state.test.ts`: 역할별 Issue 상태 전이표와 terminal 상태 봉쇄
 - `test/openai-runtime.test.ts`: OpenAI adapter
 - `test/codex-runtime.test.ts`: Codex CLI 격리와 schema 호출
-- `test/integration.test.ts`: 실제 PostgreSQL/API/Worker/Reviewer batch 흐름, criterion revision, legacy upgrade, CAS 충돌, evidence gate
+- `test/integration.test.ts`: 실제 PostgreSQL/API/Worker/Reviewer batch 흐름, criterion/실행 계약 revision, legacy upgrade, CAS·checkout lease 충돌, 계약 preflight fail-closed, evidence gate
 
 통합 테스트의 skip은 성공으로 간주하지 않는다. DB 또는 API를 변경했다면 의존 서비스를 기동해 반드시 실행한다.
 
@@ -67,6 +67,7 @@ npm run test:integration
 |---|---|
 | Endpoint, request, status | `API.md`, 관련 통합 테스트 |
 | Table, column, migration | `DATA_MODEL.md`, `OPERATIONS.md` |
+| Issue 실행 계약, checkout 예산/lease | `API.md`, `DATA_MODEL.md`, `OPERATIONS.md`, 관련 통합 테스트 |
 | Runtime, 환경변수 | `README.md`, `.env.example`, `OPERATIONS.md` |
 | Worker 상태 전이 | `ARCHITECTURE.md`, `LOOP_ENGINEERING.md`, TaskContract |
 | 권한·외부 도구 | `SECURITY.md`, 승인 정책 |
@@ -81,6 +82,8 @@ npm run test:integration
 - DB 상태 변경은 불변조건이 여러 query에 걸치면 transaction과 lock을 사용한다.
 - 오류에는 비밀, prompt 전문, 인증 token을 포함하지 않는다.
 - verifier artifact는 Project workspace가 있으면 그것을, 없으면 Issue 담당 Agent workspace 또는 slug 기반 기본 workspace 안의 일반 파일만 허용한다. criterion config는 안전한 상대 경로·source-controlled verifier key만 사용한다. Project workspace path는 현재 root allowlist가 없어 신뢰된 내부 운영자만 설정한다.
+- 새 Issue API는 `executionContract`를 생략할 수 없고, 계약 변경은 새 revision으로만 기록한다. checkout 구현을 바꾸면 계약 누락·무결성 불일치·고위험·external action·도구 불일치·예산 초과에서 Runtime과 heartbeat run이 생기지 않는지 통합 테스트로 검증한다.
+- 계약의 scope와 `allowedTools`는 현재 prompt/Worker 정책 입력이지 OS 권한 경계가 아니다. filesystem sandbox, API 인증/RBAC, external-action idempotency·승인·accounting을 구현하기 전에는 이를 보안 통제로 주장하지 않는다.
 - 외부 action tool은 위험 등급, idempotency key, dry-run, 승인, audit를 갖추기 전 추가하지 않는다.
 
 ## PR/Issue 완료 템플릿

@@ -7,6 +7,8 @@ export type IssueTransitionActor = "operator" | "worker" | "reviewer";
 interface IssueStateRow {
   status: IssueStatus;
   statusVersion: number;
+  executionLockId: string | null;
+  executionLockExpiresAt: Date | null;
 }
 
 export interface IssueTransitionResult {
@@ -22,6 +24,7 @@ export interface IssueTransitionRequest {
   actor: IssueTransitionActor;
   expectedStatusVersion: number;
   targetStatus: IssueStatus;
+  executionLockId?: string;
 }
 
 export class IssueTransitionError extends Error {
@@ -52,10 +55,12 @@ export function canTransitionIssue(actor: IssueTransitionActor, from: IssueStatu
 }
 
 export async function transitionIssue(client: pg.PoolClient, request: IssueTransitionRequest): Promise<IssueTransitionResult> {
-  const current = await client.query<IssueStateRow>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1 AND company_id = $2", [request.issueId, request.companyId]);
+  const current = await client.query<IssueStateRow>("SELECT status::text AS status, status_version AS \"statusVersion\", execution_lock_id AS \"executionLockId\", execution_lock_expires_at AS \"executionLockExpiresAt\" FROM issues WHERE id = $1 AND company_id = $2", [request.issueId, request.companyId]);
   const row = current.rows[0];
   if (!row) throw new IssueTransitionError(404, "Issue를 찾을 수 없습니다.");
   if (row.statusVersion !== request.expectedStatusVersion) throw new IssueTransitionError(409, "다른 실행이 Issue 상태를 변경했습니다. 최신 상태를 다시 읽으십시오.");
+  if (request.executionLockId && (row.executionLockId !== request.executionLockId || !row.executionLockExpiresAt || row.executionLockExpiresAt.getTime() <= Date.now())) throw new IssueTransitionError(409, "Issue checkout lease가 만료되었거나 다른 실행으로 대체되었습니다.");
+  if (!request.executionLockId && row.executionLockId && row.executionLockExpiresAt && row.executionLockExpiresAt.getTime() > Date.now()) throw new IssueTransitionError(409, "실행 중인 Issue 상태는 checkout 종료 뒤에 변경할 수 있습니다.");
   if (!canTransitionIssue(request.actor, row.status, request.targetStatus)) {
     throw new IssueTransitionError(409, `${row.status}에서 ${request.targetStatus}(으)로 전환할 권한 또는 경로가 없습니다.`);
   }
@@ -65,14 +70,19 @@ export async function transitionIssue(client: pg.PoolClient, request: IssueTrans
     if ((blockers.rows[0]?.count ?? 0) > 0) throw new IssueTransitionError(409, "완료되지 않은 차단 이슈가 있어 상태를 전환할 수 없습니다.");
   }
 
+  const lockCondition = request.executionLockId
+    ? "AND execution_lock_id = $6::uuid AND execution_lock_expires_at > now()"
+    : "AND (execution_lock_id IS NULL OR execution_lock_expires_at <= now())";
   const updated = await client.query<IssueTransitionResult>(
     `UPDATE issues
      SET status = $1::task_status,
          status_version = status_version + 1,
          closed_at = CASE WHEN $1::task_status = 'done' THEN now() ELSE NULL END
-     WHERE id = $2 AND company_id = $3 AND status = $4::task_status AND status_version = $5
+     WHERE id = $2 AND company_id = $3 AND status = $4::task_status AND status_version = $5 ${lockCondition}
      RETURNING id, identifier, status::text AS status, status_version AS "statusVersion"`,
-    [request.targetStatus, request.issueId, request.companyId, row.status, request.expectedStatusVersion]
+    request.executionLockId
+      ? [request.targetStatus, request.issueId, request.companyId, row.status, request.expectedStatusVersion, request.executionLockId]
+      : [request.targetStatus, request.issueId, request.companyId, row.status, request.expectedStatusVersion]
   );
   const result = updated.rows[0];
   if (!result) throw new IssueTransitionError(409, "다른 실행이 Issue 상태를 변경했습니다. 최신 상태를 다시 읽으십시오.");

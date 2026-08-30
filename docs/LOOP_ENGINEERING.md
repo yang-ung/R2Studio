@@ -49,6 +49,12 @@ Issue는 실행 전에 다음 정보를 가져야 한다.
 | Rollback | 상태 변경을 되돌리는 방법 |
 | Escalation owner | 사람 또는 Reviewer |
 
+현재 새 Issue는 위 실행 정보를 구조화한 `executionContract`를 API에 함께 제출해야 한다. 계약은 `scope(includePaths, excludePaths, summary)`, `allowedTools`, `riskClass`, `budget(maxIterations, maxRuntimeSeconds, maxCostCents, maxFailures, maxExternalActions)`, 네 개의 필수 stop flag, rollback strategy/instructions, escalation owner로 구성된다. API 저장은 SHA-256 digest를 가진 새 revision snapshot을 추가하며, 기존 Issue처럼 revision이 없거나 snapshot 무결성이 맞지 않으면 checkout은 fail-closed로 `blocked`된다. DB-level UPDATE/DELETE 권한 분리는 아직 없다.
+
+계약 변경은 실행 중이 아닌 `todo`·`blocked`·`failed` Issue에서 `status_version` CAS를 통과할 때만 새 revision으로 만든다. 기존 snapshot은 덮어쓰지 않는다. scope 경로는 workspace 기준 안전한 상대 경로로 입력 검증하지만, 현재 include/exclude는 prompt와 checkpoint에 전달하는 정책일 뿐 filesystem 또는 네트워크의 OS 수준 경계가 아니다.
+
+Builder checkout은 Runtime 전에 계약 누락·무결성 실패, Agent 허용 도구와의 불일치, 고위험 등급, `web` 도구와 0 외부 action 예산의 조합, `maxExternalActions > 0`, 현재 계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산을 검사한다. 하나라도 실패하면 Runtime과 비용 예약 없이 `blocked` checkpoint/activity를 남긴다. 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 실제 승인 record와 외부 action accounting이 없으므로 그러한 계약은 자동 실행할 수 없다.
+
 모호한 “개선한다”, “완벽하게 만든다”를 그대로 종료 조건으로 사용하지 않는다. 예: “API를 개선한다” 대신 “OpenAPI lint 0건, 계약 테스트 통과, 기존 endpoint 호환성 유지”로 쓴다.
 
 ## 3. 반복 단위
@@ -92,42 +98,42 @@ summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact�
 | 현재 revision의 모든 등록 verifier PASS, blocker 없음 | `in_review` | Reviewer verifier 재실행 후 사람에게 인계 |
 | 미충족 조건이 있고 다음 행동이 명확하며 예산 잔여 | `in_progress` | 다음 heartbeat |
 | 사람 입력, credential, 외부 시스템을 기다림 | `blocked` | blocker와 해제 조건 기록 |
-| 고위험·비가역 action 직전 | Legacy Task는 `needs_approval`, Issue는 현재 `blocked` | action plan과 rollback 제출 |
-| 일시적 Runtime/네트워크 오류이며 재시도 여유 | `in_progress` | backoff 후 재시도 |
+| Builder checkout의 고위험·`web` 계약 또는 `maxExternalActions > 0` | `blocked` | Issue Approval·action accounting 구현 전에는 자동 실행하지 않음 |
+| Runtime·Reviewer 오류 | Issue는 `blocked` | 원인과 rollback/escalation을 기록한 뒤 운영자가 재개; 자동 backoff는 P1 |
 | 반복 불가능한 계약/데이터/환경 오류 | `failed` | 오류 분류와 재현 절차 기록 |
 | Reviewer batch PASS 뒤 신뢰된 내부 운영자가 모든 근거를 수락 | `done` | Goal 집계 및 지식 후보 검토 |
 
 ### 현재 Issue 상태 경계
 
-R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 현재 criterion revision 전체의 등록 verifier PASS batch가 있는 완료 후보만 `in_review`로 올린다. Reviewer Worker는 같은 Issue workspace에서 현재 `criteriaRevision`·`statusVersion`·registry digest용 batch를 별도 heartbeat로 다시 실행하고, 최종 `done`은 그 Reviewer PASS batch, 활성 Reviewer agent ID, review comment를 가진 전용 review action만 수행한다. 현재 Reviewer ID는 권한 인증이 아니므로 P0-3 RBAC 전에는 신뢰된 로컬 환경에서만 사용한다.
+R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 현재 criterion revision과 실행 계약 revision/digest 전체의 등록 verifier PASS batch가 있는 완료 후보만 `in_review`로 올린다. Reviewer Worker는 같은 Issue workspace에서 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 batch를 별도 heartbeat로 다시 실행하고, 최종 `done`은 그 Reviewer PASS batch, 활성 Reviewer agent ID, review comment를 가진 전용 review action만 수행한다. 현재 Reviewer ID는 권한 인증이 아니므로 P0-3 RBAC 전에는 신뢰된 로컬 환경에서만 사용한다.
 
-Issue별 Approval 모델은 아직 없어 Worker의 `needs_approval` 요청은 `blocked`로 바뀐다. 이를 실제 승인 대기 상태로 바꾸려면 approval 레코드, 승인자 identity, resume/rollback 계약과 통합 검증을 함께 추가해야 한다. 이 문서의 scope, verifier, risk, budget, stop, rollback, escalation 계약은 아직 Issue DB/API에서 필수화되지 않아 checkout도 막지 않는다. 해당 계약 필수화는 P0-2의 미완료 수락 조건이다.
+Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Agent lease와 Issue lease를 heartbeat run ID에 묶어 claim한다. 결과 저장 직전에 status/version·계약 revision·lease를 재확인하며, lease가 만료되거나 다른 실행으로 바뀌면 결과를 저장하지 않고 run을 `superseded`로 남긴다. Issue별 Approval 모델은 아직 없어 Runtime의 `needs_approval` 요청도 `blocked`로 바뀐다. 실제 승인 대기 상태에는 approval record, 승인자 identity, action accounting, resume/rollback 계약과 통합 검증이 필요하다.
 
 ## 6. 예산과 브레이크
 
-모든 루프는 다음 상한을 가져야 한다. 현재 DB가 모든 항목을 표현하지 못하므로 구현 전까지 Issue 본문에 기록한다.
+현재 Builder는 같은 Issue와 실행 계약 revision의 모든 run에 대해 다음 상한을 기계적으로 집행한다.
 
-- 최대 heartbeat 반복 수
-- 최대 연속 실패 수
-- 최대 동일 오류 반복 수
-- 최대 wall-clock 시간
-- 최대 token 또는 추정 비용
-- 최대 변경 파일 수 또는 diff 크기
-- 외부 action 수
+- 최대 heartbeat 반복 수(`maxIterations`)
+- 최대 실패 run 수(`maxFailures`)
+- 각 Runtime timeout(`min(Agent maxRuntimeSeconds, contract maxRuntimeSeconds)`)
+- 누적 예약 비용(`maxCostCents`)과 Agent 월 예산
+- 외부 action 수: action accounting이 없으므로 `maxExternalActions`는 반드시 `0`이어야 하며, 네트워크를 여는 `web` 도구는 현재 checkout할 수 없음
+
+다음 제어는 아직 자동 집행하지 않는다.
+
+- 동일 오류 fingerprint와 무진전(stagnation) 판정
+- 전체 deadline, 변경 파일 수, diff 크기
+- scope 밖 변경의 실제 filesystem 검출 및 차단
+- 외부 action의 실제 계수·승인·idempotency
+- transient 오류의 backoff, jitter, dead-letter, 자동 재개
 
 권장 초기값은 작은 코드 Issue 기준 최대 8회 반복, 연속 실패 3회, 동일 오류 2회, 총 60분이다. 이는 기본값이지 보편적 정답이 아니다. 업무 크기와 verifier 비용에 따라 사람이 승인해 조정한다.
 
-다음 중 하나면 즉시 중단한다.
-
-- 예산 상한 도달
-- 같은 오류 fingerprint가 허용 횟수만큼 반복
-- 두 checkpoint 연속으로 수락 조건 점수가 개선되지 않음
-- 변경이 허용 scope 밖으로 확장됨
-- credential, 민감정보, prompt injection 의심
-- 삭제·배포·결제·외부 발송 등 승인 대상 도달
-- verifier 자체가 신뢰할 수 없거나 서로 모순됨
+현재 기계적으로 중단하는 조건은 계약/Agent 예산 상한, 계약 누락·무결성 실패, 도구 불일치, 고위험, 외부 action 예산이다. Runtime/Reviewer 오류도 Issue를 `blocked`로 전환한다. 동일 오류 fingerprint, 두 checkpoint의 무진전, scope 위반 실제 탐지, verifier 모순 분류는 P1에서 별도 측정과 stop reason으로 구현해야 한다.
 
 ## 7. 실패 분류와 재시도
+
+현재 Issue Worker는 Runtime 또는 Reviewer 오류를 자동 재시도하지 않고 `blocked`로 기록한다. 아래 분류와 재시도 방식은 P1 구현 목표이며, 현 구현의 동작으로 간주하지 않는다.
 
 | 분류 | 예 | 처리 |
 |---|---|---|
@@ -194,11 +200,12 @@ Issue별 Approval 모델은 아직 없어 Worker의 `needs_approval` 요청은 `
 
 ## 11. 구현에 필요한 제어 기능
 
-현재 R2Studio에는 heartbeat, checkpoint, evidence gate, 예산 예약, 실행 lock이 있다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
+현재 R2Studio에는 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, 실행 계약 revision/digest, 계약별 반복·실패·시간·비용 preflight가 있다. lease를 잃은 결과는 상태를 덮어쓰지 않고 `superseded` run으로 보존한다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
 
-- Issue별 `max_iterations`, `max_failures`, `deadline`, `cost_budget_cents`
 - 반복 번호, 오류 fingerprint, progress score, stop reason 저장
 - transient 오류의 exponential backoff와 dead-letter 상태
+- 전체 deadline, 변경 파일 수·diff 크기, 실제 외부 action 수의 집행
+- scope include/exclude의 filesystem·네트워크 수준 containment
 - read-only verifier image/asset과 immutable evidence store
 - verifier command가 수정된 workspace script를 신뢰하지 않도록 하는 sandbox 분리
 - context/token/cost/latency telemetry

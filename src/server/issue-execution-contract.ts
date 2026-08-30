@@ -1,0 +1,184 @@
+import { createHash } from "node:crypto";
+import { isAbsolute } from "node:path";
+import type pg from "pg";
+import { z } from "zod";
+
+export const executionToolValues = ["filesystem", "git", "test", "web"] as const;
+export type ExecutionTool = (typeof executionToolValues)[number];
+
+const workspaceRelativePathSchema = z.string().trim().min(1).max(500).superRefine((value, context) => {
+  const segments = value.split("/");
+  if (isAbsolute(value) || value.includes("\\") || value.startsWith("~") || segments.some((segment) => segment === "" || segment === "..")) {
+    context.addIssue({ code: "custom", message: "scope 경로는 workspace 기준의 안전한 상대 경로여야 합니다." });
+  }
+});
+
+const uniqueValues = (values: readonly string[]): boolean => new Set(values).size === values.length;
+const isSameOrDescendant = (candidate: string, parent: string): boolean => parent === "." || candidate === parent || candidate.startsWith(`${parent}/`);
+
+export const executionContractInputSchema = z.object({
+  scope: z.object({
+    includePaths: z.array(workspaceRelativePathSchema).min(1).max(40),
+    excludePaths: z.array(workspaceRelativePathSchema).max(40).default([]),
+    summary: z.string().trim().min(10).max(2_000)
+  }).strict(),
+  allowedTools: z.array(z.enum(executionToolValues)).min(1).max(executionToolValues.length),
+  riskClass: z.enum(["low", "medium", "high"]),
+  budget: z.object({
+    maxIterations: z.number().int().min(1).max(100),
+    maxRuntimeSeconds: z.number().int().min(30).max(7_200),
+    maxCostCents: z.number().int().min(0).max(1_000_000),
+    maxFailures: z.number().int().min(1).max(100),
+    maxExternalActions: z.number().int().min(0).max(100)
+  }).strict(),
+  stopConditions: z.object({
+    stopOnScopeViolation: z.literal(true),
+    stopOnSensitiveInput: z.literal(true),
+    stopOnApprovalRequired: z.literal(true),
+    stopOnVerifierConflict: z.literal(true)
+  }).strict(),
+  rollbackPlan: z.object({
+    strategy: z.enum(["git_revert", "manual", "not_applicable"]),
+    instructions: z.string().trim().min(3).max(5_000)
+  }).strict(),
+  escalationOwner: z.string().trim().min(3).max(180)
+}).strict().superRefine((contract, context) => {
+  if (!uniqueValues(contract.scope.includePaths)) context.addIssue({ code: "custom", path: ["scope", "includePaths"], message: "scope includePaths에 중복 경로가 있습니다." });
+  if (!uniqueValues(contract.scope.excludePaths)) context.addIssue({ code: "custom", path: ["scope", "excludePaths"], message: "scope excludePaths에 중복 경로가 있습니다." });
+  if (!uniqueValues(contract.allowedTools)) context.addIssue({ code: "custom", path: ["allowedTools"], message: "allowedTools에 중복 도구가 있습니다." });
+  if (contract.budget.maxFailures > contract.budget.maxIterations) context.addIssue({ code: "custom", path: ["budget", "maxFailures"], message: "maxFailures는 maxIterations 이하이어야 합니다." });
+  for (const excluded of contract.scope.excludePaths) {
+    if (contract.scope.includePaths.some((included) => isSameOrDescendant(included, excluded))) {
+      context.addIssue({ code: "custom", path: ["scope", "excludePaths"], message: "excludePaths는 includePaths 전체를 제외할 수 없습니다." });
+      break;
+    }
+  }
+});
+
+export type ExecutionContract = z.output<typeof executionContractInputSchema>;
+
+export interface StoredExecutionContract {
+  revision: number;
+  digest: string;
+  contract: ExecutionContract;
+  createdAt: Date;
+}
+
+type Queryable = pg.Pool | pg.PoolClient;
+
+interface ContractRow {
+  revision: number;
+  scope: unknown;
+  allowedTools: unknown;
+  riskClass: unknown;
+  maxIterations: unknown;
+  maxRuntimeSeconds: unknown;
+  maxCostCents: unknown;
+  maxFailures: unknown;
+  maxExternalActions: unknown;
+  stopConditions: unknown;
+  rollbackStrategy: unknown;
+  rollbackInstructions: unknown;
+  escalationOwner: unknown;
+  digest: string;
+  createdAt: Date;
+}
+
+export function executionContractDigest(contract: ExecutionContract): string {
+  return sha256(stableJson(normalizeExecutionContract(contract)));
+}
+
+export function executionContractForResponse(contract: ExecutionContract): ExecutionContract {
+  return contract;
+}
+
+export async function loadIssueExecutionContract(client: Queryable, issueId: string, revision: number | null): Promise<StoredExecutionContract | undefined> {
+  if (!revision) return undefined;
+  const result = await client.query<ContractRow>(
+    `SELECT execution_contract_revision AS "revision", scope, allowed_tools AS "allowedTools", risk_class AS "riskClass",
+            max_iterations AS "maxIterations", max_runtime_seconds AS "maxRuntimeSeconds", max_cost_cents AS "maxCostCents",
+            max_failures AS "maxFailures", max_external_actions AS "maxExternalActions", stop_conditions AS "stopConditions",
+            rollback_strategy AS "rollbackStrategy", rollback_instructions AS "rollbackInstructions", escalation_owner AS "escalationOwner",
+            contract_sha256 AS "digest", created_at AS "createdAt"
+     FROM issue_execution_contracts
+     WHERE issue_id = $1 AND execution_contract_revision = $2`,
+    [issueId, revision]
+  );
+  const row = result.rows[0];
+  if (!row) return undefined;
+  const parsed = executionContractInputSchema.safeParse({
+    scope: row.scope,
+    allowedTools: row.allowedTools,
+    riskClass: row.riskClass,
+    budget: {
+      maxIterations: row.maxIterations,
+      maxRuntimeSeconds: row.maxRuntimeSeconds,
+      maxCostCents: row.maxCostCents,
+      maxFailures: row.maxFailures,
+      maxExternalActions: row.maxExternalActions
+    },
+    stopConditions: row.stopConditions,
+    rollbackPlan: { strategy: row.rollbackStrategy, instructions: row.rollbackInstructions },
+    escalationOwner: row.escalationOwner
+  });
+  if (!parsed.success) throw new Error(`Issue 실행 계약 ${issueId}/${revision}이 저장 형식과 맞지 않습니다: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`);
+  if (executionContractDigest(parsed.data) !== row.digest) throw new Error(`Issue 실행 계약 ${issueId}/${revision}의 SHA-256 무결성이 일치하지 않습니다.`);
+  return { revision: row.revision, digest: row.digest, contract: parsed.data, createdAt: row.createdAt };
+}
+
+export async function insertIssueExecutionContract(client: pg.PoolClient, input: { issueId: string; revision: number; contract: ExecutionContract }): Promise<StoredExecutionContract> {
+  const digest = executionContractDigest(input.contract);
+  const inserted = await client.query<{ createdAt: Date }>(
+    `INSERT INTO issue_execution_contracts (
+       issue_id, execution_contract_revision, scope, allowed_tools, risk_class,
+       max_iterations, max_runtime_seconds, max_cost_cents, max_failures, max_external_actions,
+       stop_conditions, rollback_strategy, rollback_instructions, escalation_owner, contract_sha256
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+     RETURNING created_at AS "createdAt"`,
+    [
+      input.issueId,
+      input.revision,
+      JSON.stringify(input.contract.scope),
+      JSON.stringify(input.contract.allowedTools),
+      input.contract.riskClass,
+      input.contract.budget.maxIterations,
+      input.contract.budget.maxRuntimeSeconds,
+      input.contract.budget.maxCostCents,
+      input.contract.budget.maxFailures,
+      input.contract.budget.maxExternalActions,
+      JSON.stringify(input.contract.stopConditions),
+      input.contract.rollbackPlan.strategy,
+      input.contract.rollbackPlan.instructions,
+      input.contract.escalationOwner,
+      digest
+    ]
+  );
+  const createdAt = inserted.rows[0]?.createdAt;
+  if (!createdAt) throw new Error("Issue 실행 계약 snapshot을 저장하지 못했습니다.");
+  return { revision: input.revision, digest, contract: input.contract, createdAt };
+}
+
+function normalizeExecutionContract(contract: ExecutionContract): ExecutionContract {
+  return {
+    ...contract,
+    scope: {
+      ...contract.scope,
+      includePaths: [...contract.scope.includePaths].sort(),
+      excludePaths: [...contract.scope.excludePaths].sort()
+    },
+    allowedTools: [...contract.allowedTools].sort() as ExecutionTool[]
+  };
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${stableJson(object[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}

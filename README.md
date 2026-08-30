@@ -17,6 +17,7 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 ```
 
 - Worker는 기한이 된 직원을 선택하고, 해당 직원에게 할당된 실행 가능한 Issue를 원자적으로 checkout한다.
+- 새 Issue는 scope, 허용 도구, 위험도, 반복·시간·비용 한도, 중단 조건, rollback, escalation owner를 담은 revision 실행 계약을 함께 생성한다. API 경로는 새 snapshot만 추가하고, Worker는 Runtime을 호출하거나 비용을 예약하기 전에 이 계약과 직원 정책을 검사한다.
 - Runtime은 역할·업무·승인된 Wiki·승인된 Skill을 받아 구조화된 결과를 반환한다.
 - Worker는 Issue criterion마다 source-controlled verifier를 실행하고, Runtime의 자기보고와 분리된 batch 결과를 저장한다.
 - Worker batch가 PASS한 완료 요청은 자동 `done`이 아니라 `in_review`로 전환되고, Reviewer Worker가 현재 review cycle용 별도 batch를 재실행한 뒤 **신뢰된 내부 운영자의** review action으로만 `done`이 된다. API caller 인증 전에는 이 workflow를 권한 경계로 간주하지 않는다.
@@ -27,6 +28,7 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 
 - PostgreSQL 기반 회사, 직원, Goal, Project, Issue, Task, Wiki, Skill, 승인, 실행 기록 영속화
 - 직원별 heartbeat 주기, 런타임 제한, 월 예산 예약, 실행 잠금
+- revision·SHA-256으로 식별하는 Issue 실행 계약 snapshot, checkout lease, 위험·도구·예산 사전 차단
 - OpenAI Responses, Codex CLI, HTTP JSON, 결정론적 런타임
 - Wiki 범위·태그·권위·만료·출처 기반 컨텍스트 선택
 - criterion ID·revision·registry batch·artifact hash 기반 완료 검증
@@ -114,5 +116,7 @@ web/                 React/Vite 운영 대시보드
 - 분산 scheduler, queue, 고가용성
 - 자동 rollback, backup scheduler, telemetry backend
 - OpenAPI 자동 생성과 SDK
+
+실행 계약의 `scope`는 현재 Runtime prompt와 checkpoint에 적용하는 정책 정보이며, OS 수준 filesystem sandbox나 workspace root allowlist는 아니다. `web` 도구는 네트워크 접근을 열 수 있으므로 `maxExternalActions: 0`에서도, 외부 action 예산이 0보다 큰 계약도 승인 모델·action accounting이 구현될 때까지 checkout 단계에서 fail-closed로 `blocked` 처리한다. snapshot의 DB-level write 권한 분리와 immutable evidence는 아직 없다.
 
 구현 순서는 [로드맵](docs/ROADMAP.md)을 기준으로 하며, 자율 반복 작업은 [루프 엔지니어링 규약](docs/LOOP_ENGINEERING.md)을 반드시 적용한다.
