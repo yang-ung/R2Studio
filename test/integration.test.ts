@@ -2250,6 +2250,88 @@ test("Worker startup tick은 crash 뒤 만료된 started run만 supersede하고 
   }
 });
 
+test("Reviewer verifier도 같은 run·계약·agent lock이 유지될 때만 lease를 갱신한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const workspaceRoot = join(process.cwd(), "runtime", "agents");
+  await mkdir(workspaceRoot, { recursive: true });
+  const workspace = await mkdtemp(join(workspaceRoot, "r2studio-reviewer-lease-"));
+  const priorAgents = await snapshotAgents(pool);
+  let issueId: string | undefined;
+  let reviewerLeaseProbe = false;
+  let reviewerLeaseExtended = false;
+  const baseRunner = integrationRunner();
+  const runner: RunnerClient = {
+    ...baseRunner,
+    async runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
+      if (reviewerLeaseProbe && issueId) {
+        await pool.query("UPDATE issues SET execution_lock_expires_at = now() + interval '1 second' WHERE id = $1", [issueId]);
+        await pool.query("UPDATE agent_execution_locks SET expires_at = now() + interval '1 second' WHERE agent_id = $1", [reviewerAgentId]);
+        await new Promise<void>((resolve) => setTimeout(resolve, 800));
+        const renewed = await pool.query<{ issueRemaining: number; agentRemaining: number }>(
+          `SELECT EXTRACT(EPOCH FROM i.execution_lock_expires_at - now())::double precision AS "issueRemaining",
+                  EXTRACT(EPOCH FROM lock.expires_at - now())::double precision AS "agentRemaining"
+             FROM issues i
+             JOIN agent_execution_locks lock ON lock.agent_id = $2
+            WHERE i.id = $1`,
+          [issueId, reviewerAgentId]
+        );
+        reviewerLeaseExtended = (renewed.rows[0]?.issueRemaining ?? 0) > 100 && (renewed.rows[0]?.agentRemaining ?? 0) > 100;
+      }
+      return baseRunner.runVerificationBatch(input);
+    }
+  };
+  const runtime: LlmRuntime = {
+    async run(): Promise<RuntimeResult> {
+      return {
+        summary: "Reviewer lease integration 준비",
+        taskPatch: { status: "done", nextAction: "Reviewer verifier를 요청합니다." },
+        checkpoint: { artifacts: ["report.md"], verification: [], blockers: [], nextAction: "Reviewer evidence를 기다립니다." }
+      };
+    }
+  };
+  try {
+    await writeFile(join(workspace, "report.md"), "reviewer lease evidence", "utf8");
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, basename(workspace), JSON.stringify(["filesystem", "git", "test"])]);
+    const issue = await request<{ id: string }>("/api/issues", "POST", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: builderAgentId,
+      title: "Reviewer 장기 verifier lease 갱신",
+      description: "Reviewer batch가 길어져도 동일 claim만 Issue와 Agent lock을 함께 연장해야 합니다.",
+      acceptanceCriteria: [workspaceCriterion("report", "report.md")],
+      executionContract: executionContract({ allowedTools: ["filesystem"] }),
+      priority: 1
+    });
+    issueId = issue.id;
+    assert.equal(await workerWithTestRunner(pool, runtime, runner).tick(), 1);
+    const builderState = await pool.query<{ status: string }>("SELECT status::text AS status FROM issues WHERE id = $1", [issueId]);
+    assert.equal(builderState.rows[0]?.status, "in_review");
+
+    await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [builderAgentId]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [reviewerAgentId, basename(workspace), JSON.stringify(["filesystem", "git", "test"])]);
+    reviewerLeaseProbe = true;
+    assert.equal(await workerWithTestRunner(pool, undefined, runner).tick(), 1);
+    const [reviewerRun, state] = await Promise.all([
+      pool.query<{ status: string }>("SELECT status FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 1", [issueId]),
+      pool.query<{ status: string; lockId: string | null }>("SELECT status::text AS status, execution_lock_id AS \"lockId\" FROM issues WHERE id = $1", [issueId])
+    ]);
+    assert.equal(reviewerLeaseExtended, true);
+    assert.equal(reviewerRun.rows[0]?.status, "succeeded");
+    assert.deepEqual(state.rows[0], { status: "in_review", lockId: null });
+  } finally {
+    if (issueId) {
+      await pool.query("DELETE FROM issue_verification_runs WHERE issue_id = $1", [issueId]);
+      await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = $1", [issueId]);
+      await pool.query("DELETE FROM issues WHERE id = $1", [issueId]);
+    }
+    await restoreAgents(pool, priorAgents);
+    await rm(workspace, { recursive: true, force: true });
+    await pool.end();
+  }
+});
+
 test("trusted candidate receipt은 Builder·Reviewer의 exact full pin/image evidence로만 DB 상태 전이를 연다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const workspaceRoot = join(process.cwd(), "runtime", "agents");

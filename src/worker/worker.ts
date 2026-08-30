@@ -439,15 +439,18 @@ export class CompanyWorker {
     const controller = new AbortController();
     const watch = this.watchIssueExecution(agentId, claim, controller);
     try {
-      return await runtime.run({ ...input, signal: controller.signal });
+      const result = await runtime.run({ ...input, signal: controller.signal });
+      watch.assertHeld();
+      return result;
     } finally {
       watch.stop();
       await watch.done;
     }
   }
 
-  private watchIssueExecution(agentId: string, claim: IssueExecutionClaim, controller: AbortController): { stop: () => void; done: Promise<void> } {
+  private watchIssueExecution(agentId: string, claim: IssueExecutionClaim | ReviewExecutionClaim, controller?: AbortController): { stop: () => void; done: Promise<void>; assertHeld: () => void } {
     let stopped = false;
+    let leaseLostMessage: string | undefined;
     const stopController = new AbortController();
     const wait = (milliseconds: number): Promise<void> => new Promise((resolve) => {
       const onStop = (): void => {
@@ -461,9 +464,9 @@ export class CompanyWorker {
       stopController.signal.addEventListener("abort", onStop, { once: true });
     });
     const done = (async (): Promise<void> => {
-      while (!stopped && !controller.signal.aborted) {
+      while (!stopped && !controller?.signal.aborted && !leaseLostMessage) {
         await wait(ISSUE_CANCELLATION_POLL_MS);
-        if (stopped || controller.signal.aborted) break;
+        if (stopped || controller?.signal.aborted || leaseLostMessage) break;
         try {
           const observed = await this.pool.query<{ heartbeatStatus: string; issueStatus: IssueStatus; executionLockId: string | null; executionLockExpiresAt: Date | null; agentLockRunId: string | null; agentLockExpiresAt: Date | null }>(
             `SELECT h.status AS "heartbeatStatus", i.status::text AS "issueStatus", i.execution_lock_id AS "executionLockId",
@@ -476,9 +479,11 @@ export class CompanyWorker {
           );
           const state = observed.rows[0];
           if (!state || state.heartbeatStatus !== "started" || state.issueStatus === "paused" || state.issueStatus === "cancelled" || state.executionLockId !== claim.runId || state.agentLockRunId !== claim.runId || !state.executionLockExpiresAt || !state.agentLockExpiresAt || state.executionLockExpiresAt.getTime() <= Date.now() || state.agentLockExpiresAt.getTime() <= Date.now()) {
-            controller.abort(new Error("Issue 실행이 운영자 pause/cancel 또는 lease 대체로 중단되었습니다."));
+            leaseLostMessage = "Issue 실행이 운영자 pause/cancel 또는 lease 대체로 중단되었습니다.";
+            controller?.abort(new Error(leaseLostMessage));
           } else if (this.shouldRenewIssueLease(state.executionLockExpiresAt, state.agentLockExpiresAt, claim.leaseSeconds) && !(await this.renewIssueLease(agentId, claim))) {
-            controller.abort(new Error("Issue 실행 lease를 안전하게 갱신하지 못했습니다."));
+            leaseLostMessage = "Issue 실행 lease를 안전하게 갱신하지 못했습니다.";
+            controller?.abort(new Error(leaseLostMessage));
           }
         } catch (error: unknown) {
           // 관측 인프라의 일시 오류는 실행 취소 근거가 아니다. 결과 저장 직전 lease 재검증이 최종 fail-closed gate다.
@@ -486,11 +491,18 @@ export class CompanyWorker {
         }
       }
     })();
-    return { stop: () => { stopped = true; stopController.abort(); }, done };
+    return {
+      stop: () => { stopped = true; stopController.abort(); },
+      done,
+      assertHeld: () => {
+        if (leaseLostMessage) throw new IssueLeaseLostError(leaseLostMessage);
+      }
+    };
   }
 
   private async verifyIssueForReview(agent: AgentRow, claim: ReviewExecutionClaim): Promise<void> {
     const { issue, criteria, contract, runId } = claim;
+    const watch = this.watchIssueExecution(agent.id, claim);
     try {
       const batch = await evaluateVerificationBatch({
         criteria,
@@ -500,6 +512,7 @@ export class CompanyWorker {
         expectedVerifierImageDigest: claim.reviewSource.verifierImageDigest,
         runnerClient: this.runnerClient
       });
+      watch.assertHeld();
       const evidenceComplete = hasVerificationGeneration(batch)
         && hasResolvedVerificationTarget(batch)
         && sameResolvedVerificationTarget(batch.resolvedVerificationTarget, claim.reviewSource.target)
@@ -542,6 +555,8 @@ export class CompanyWorker {
       if (error instanceof IssueLeaseLostError) await this.supersedeRun(agent.id, runId, error.message);
       else await this.failClaimedIssueRun(agent.id, claim, "reviewer", error);
     } finally {
+      watch.stop();
+      await watch.done;
       await this.pool.query("DELETE FROM agent_execution_locks WHERE agent_id = $1 AND run_id = $2", [agent.id, runId]);
     }
   }
@@ -836,7 +851,7 @@ export class CompanyWorker {
    * Issue·run·agent lock을 한 transaction에서 잠가 pause/cancel 또는 다른 worker claim과
    * 경쟁하면 연장 대신 false를 돌려 실행 결과가 저장되지 않게 한다.
    */
-  private async renewIssueLease(agentId: string, claim: IssueExecutionClaim): Promise<boolean> {
+  private async renewIssueLease(agentId: string, claim: IssueExecutionClaim | ReviewExecutionClaim): Promise<boolean> {
     return withTransaction(this.pool, async (client) => {
       const current = await client.query<{
         heartbeatStatus: string;

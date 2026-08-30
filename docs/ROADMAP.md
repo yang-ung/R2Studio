@@ -55,7 +55,7 @@
 - 새 Issue는 scope, 허용 도구, `candidate_required | evidence_only` delivery mode, risk class, 반복·시간·예약 비용·실패·외부 action 상한, stop condition, rollback, escalation owner를 가진 API-level append-only 실행 계약 revision/SHA-256 snapshot을 필수로 저장한다. v1 `delivery_mode = NULL` snapshot은 기존 SHA-256을 보존하고 API/UI에서 후보 요구 미기록으로 구분한다.
 - Builder checkout은 계약 누락·무결성 실패, `candidate_required` 계약의 trusted receipt provider 부재, Agent 도구 불일치, `high` risk, `web` 도구, `maxExternalActions > 0`, 같은 Issue·계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산을 Runtime 전에 차단한다. provider 부재는 `candidate_receipt_provider_unavailable`으로 비용·heartbeat·Runtime 호출 없이 `blocked`된다.
 - `codex_cli`, `npm.*`, `workspace.file.v1` verifier는 Worker가 직접 process로 실행하지 않고 `RunnerClient`로만 요청한다. 등록 criterion은 단일 `verification_batch`로 요청하며 Worker는 source mount·physical resolution·fingerprint·artifact capture를 수행하지 않는다. Builder는 current-stage branch에서 runner current generation을 one batch에 고정하고 raw source/current pointer freshness를 전후 확인한다. internal `TrustedCandidateReceiptProvider`가 full sealed receipt를 제공한 경우에만 candidate branch를 선택하며 Runtime·checkpoint·일반 API는 candidate pin을 전달할 수 없다. `candidate_required` completion에서 receipt가 없으면 `candidate_receipt_missing`으로 `blocked`되고 current-stage fallback은 없다. `evidence_only`와 v1 legacy snapshot만 receipt 부재에서 current-stage branch를 사용한다. endpoint/token 부재, authenticated runner health 오류, `ready=false`, 필요한 capability 또는 registry digest 부재·불일치는 Builder·Reviewer·Legacy Task를 run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단한다. health는 Issue preflight마다 live probe하며 bundled runner는 persistent stager control probe 실패 시 `ready=false`와 빈 capability를 반환한다. bundled runner는 verification batch만 제공하므로 Codex와 legacy direct verifier는 정상적으로 차단된다.
-- Builder Runtime은 계약 도구 집합으로 축소되고 timeout은 Agent/계약 상한 중 작은 값이 된다. 실행 중 250ms watcher는 같은 heartbeat run·Issue status/version·계약 revision·Agent lease가 모두 유효할 때만 남은 lock 기간이 원래 lease의 1/3 이하인 Builder lease를 transaction으로 연장한다. pause/cancel·만료·대체에는 갱신 대신 abort/supersede를 유지한다. scope include/exclude는 prompt/checkpoint 정책이며 아직 OS containment가 아니다.
+- Builder Runtime과 Reviewer verifier는 계약 도구 집합과 현재 검증 contract로 축소되고 timeout은 Agent/계약 상한 중 작은 값이 된다. 실행 중 250ms watcher는 같은 heartbeat run·Issue status/version·계약 revision·Agent lease가 모두 유효할 때만 남은 lock 기간이 원래 lease의 1/3 이하인 두 lease를 transaction으로 연장한다. pause/cancel·만료·대체에는 갱신 대신 abort/supersede를 유지한다. scope include/exclude는 prompt/checkpoint 정책이며 아직 OS containment가 아니다.
 - Builder와 Reviewer는 `FOR UPDATE SKIP LOCKED` 선택 후 Agent/Issue lease를 claim한다. 저장 시 lease·status/version·계약 revision이 달라지면 결과는 `superseded` run으로 보존된다.
 - 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 외부 action accounting과 Issue Approval이 없으므로 그러한 계약은 자동 실행하지 않는다.
 - Worker scheduler는 process 안의 heartbeat tick을 단일 in-flight로 제한하고, PostgreSQL 유휴 연결 오류를 기록한 뒤 다음 tick을 계속 시도한다. SIGTERM/SIGINT에서는 새 tick을 멈추고 현재 tick을 bounded drain하며 Compose restart 정책을 적용한다.
@@ -66,7 +66,7 @@
 - exponential backoff, jitter, dead-letter/수동 재개
 - stagnation/progress score와 동일 오류 반복 중단
 - 전체 deadline, 변경 파일 수·diff 크기, 외부 action 수의 실제 계수
-- Reviewer verifier lease 갱신, durable Worker instance fencing·crash recovery
+- durable Worker instance fencing·crash recovery
 - scope include/exclude의 OS 수준 filesystem/network containment
 - runner 원격 job·외부 action 취소 protocol, durable Worker instance recovery, error fingerprint 기반 backoff·명시적 재개
 
@@ -93,7 +93,7 @@
 - reviewer membership을 DB claim으로 결속하는 user-to-DB identity, 다중 회사 Worker dispatcher, `FORCE RLS` controlled maintenance path
 - Reviewer verifier의 job별 read-only sandbox와 WORM review artifact
 - Issue별 Approval 레코드, 승인/반려 resume·rollback 경로
-- Reviewer verifier lease 갱신, stale lease 회수, durable in-flight crash recovery
+- stale lease 회수, durable in-flight crash recovery
 
 완료 기준:
 

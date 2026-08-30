@@ -67,7 +67,7 @@ API는 시작 시 `R2STUDIO_AUTH_MODE`를 `bootstrap` 또는 `preprovisioned`로
 1. Worker가 `active`이고 wake interval이 지난 직원을 조회한다.
 2. Builder 또는 Reviewer는 후보 Issue를 transaction 안에서 `FOR UPDATE SKIP LOCKED`로 선택한다. Builder는 `todo`·`in_progress`, Reviewer는 아직 현재 revision evidence가 없는 `in_review` Issue만 고른다.
 3. 현재 실행 계약 revision과 SHA-256 snapshot을 읽고 checkout preflight를 수행한다. Builder는 계약 누락·무결성 실패, `candidate_required`에 필요한 trusted receipt provider 부재, Agent 도구 불일치, 고위험, `web` 도구, 외부 action 예산, Issue 반복·실패·예약 비용 상한, Agent 월 예산 부족, Codex 또는 등록 criterion이 있을 때 runner URL/token·인증된 `/v1/health`의 `ready`/`codex`·`verification_batch` capability를 Runtime 전에 확인한다. candidate provider 부재는 `candidate_receipt_provider_unavailable`으로, 나머지 하나라도 맞지 않으면 heartbeat run·lease·비용 예약 없이 `blocked` checkpoint/activity를 남긴다. Reviewer도 `verification_batch` capability를 verifier 시작 전에 확인한다.
-4. 통과한 경우 heartbeat run을 만들고 Agent lease와 Issue lease를 run ID에 묶어 claim한다. Builder는 비용 예약까지 성공해야 Runtime으로 진행한다. Builder Runtime 실행 중에는 250ms 관측 loop가 동일 run·Issue status/version·계약 revision·Agent lock을 재확인하고, 남은 lease가 원래 기간의 1/3 이하일 때만 두 lease를 한 transaction으로 연장한다.
+4. 통과한 경우 heartbeat run을 만들고 Agent lease와 Issue lease를 run ID에 묶어 claim한다. Builder는 비용 예약까지 성공해야 Runtime으로 진행한다. Builder Runtime과 Reviewer verifier 실행 중에는 250ms 관측 loop가 동일 run·Issue status/version·계약 revision·Agent lock을 재확인하고, 남은 lease가 원래 기간의 1/3 이하일 때만 두 lease를 한 transaction으로 연장한다.
 5. Builder는 Issue가 Project logical workspace에 연결되어 있으면 그것을, 아니면 Issue 담당 Agent의 logical workspace(없으면 `agents/<slug>/workspace`)를 사용한다. Worker는 reference 형식과 raw legacy `workspace_path`를 fail-closed로 검사할 뿐 physical directory를 해석하지 않는다. trusted runner만 선택 generation root의 `realpath` containment·symlink escape·실제 directory를 판정한다. Reviewer는 자신의 현재 workspace 설정을 다시 해석하지 않고 Builder run에 pin된 original logical reference를 사용한다.
 6. Builder Runtime의 유효 도구 집합은 실행 계약 `allowedTools`로 축소하고, timeout은 `min(Agent maxRuntimeSeconds, contract maxRuntimeSeconds)`로 축소한다. 실행 계약의 scope·delivery mode·stop condition·rollback·escalation은 prompt와 checkpoint 지침으로 함께 전달된다.
 7. 승인·범위·만료를 만족하는 Wiki 최대 12개와 승인된 Skill을 선택하고, 역할 정책·업무·수락 조건·실행 계약·컨텍스트·JSON 출력 계약으로 prompt를 구성한다. prompt와 Runtime 결과를 저장·전송하기 전 best-effort redaction을 적용한다.
@@ -135,11 +135,11 @@ command와 workspace file verifier는 같은 client의 단일 `verification_batc
 
 - API mutation의 business write와 audit/activity는 같은 `withTransaction` client에서 commit하거나 rollback한다. Worker의 정상 Issue 결과도 상태·checkpoint·evidence·run·audit을 같은 transaction으로 저장한다.
 - Agent execution lease는 동일 직원의 중복 실행을 막고, Issue execution lease는 하나의 Issue를 Builder 또는 Reviewer 중 하나만 checkout하게 한다.
-- Builder와 Reviewer의 Issue 선택은 `FOR UPDATE SKIP LOCKED`를 사용하고, lease claim은 status version·계약 revision·만료 조건을 다시 확인한다. Builder Runtime은 같은 run·Issue status/version·계약 revision·Agent lock이 모두 살아 있을 때만 lease를 갱신하며, pause/cancel·대체·만료 시에는 갱신하지 않고 결과를 격리한다. Builder의 `in_review` 전이와 review-source pin, reviewer failure/reject/완료의 pin 해제는 해당 상태·evidence transaction에 함께 기록한다.
+- Builder와 Reviewer의 Issue 선택은 `FOR UPDATE SKIP LOCKED`를 사용하고, lease claim은 status version·계약 revision·만료 조건을 다시 확인한다. Builder Runtime과 Reviewer verifier는 같은 run·Issue status/version·계약 revision·Agent lock이 모두 살아 있을 때만 lease를 갱신하며, pause/cancel·대체·만료 시에는 갱신하지 않고 결과를 격리한다. Builder의 `in_review` 전이와 review-source pin, reviewer failure/reject/완료의 pin 해제는 해당 상태·evidence transaction에 함께 기록한다.
 - migration은 하나의 `PoolClient`의 PostgreSQL advisory lock과 파일 단위 transaction으로 직렬화한다.
 - Issue identifier는 PostgreSQL sequence로 생성해 동시 API 요청에서도 고유성을 보장한다.
 - Issue 상태 변경은 `status_version`과 기존 status를 조건으로 하는 CAS이며, Worker도 같은 전이 모듈과 Issue lease를 사용한다. 따라서 stale API 요청과 lease를 잃은 Runtime/Reviewer 결과가 상태를 덮어쓰지 못하며, 후자는 `superseded` run으로 보존한다.
-- Reviewer verifier 실행 중 lease 갱신, durable multi-worker recovery와 instance fencing은 남은 동시성 위험으로 [데이터 모델](DATA_MODEL.md)에 기록한다.
+- durable multi-worker recovery와 instance fencing은 남은 동시성 위험으로 [데이터 모델](DATA_MODEL.md)에 기록한다.
 
 ## 안전 경계
 
@@ -168,7 +168,7 @@ command와 workspace file verifier는 같은 client의 단일 `verification_batc
 - command verifier Docker job은 image-owned harness와 per-criterion network-none/read-only input 경계를 제공하지만, `workspace.file.v1`과 Codex/일반 Runtime은 아직 trusted supervisor 밖으로 격리되지 않는다. P0-4b.2 candidate evidence gate와 `candidate_required` completion gate는 internal receipt consumer·exact target/image equality·no-fallback 차단만 제공한다. future non-root execution job, live provider/writer, candidate diff/review bundle, credential/egress boundary, Codex capability는 P0-4c `needs_approval`로 남아 있고 source apply는 구현되지 않았다.
 - generation directory와 Builder→Reviewer pin은 같은 staged contents를 재현하고 stage snapshot의 entry·byte·deadline은 제한하지만, host tamper-proof/WORM evidence, automatic GC·retention·quota, descriptor-based source traversal은 부재다.
 - raw source의 concurrent symlink/path replacement TOCTOU, VM backend, per-agent volume, credential/egress broker, Docker-socket supervisor와 control-plane build context의 TCB 위험, DNS rebinding 방어 부재
-- 실행 계약 scope의 OS 수준 집행, 외부 action accounting·승인 resume, Reviewer lease 갱신·durable recovery 부재
+- 실행 계약 scope의 OS 수준 집행, 외부 action accounting·승인 resume, durable multi-worker recovery 부재
 - benchmark suite 부재
 
 구현 우선순위와 완료 정의는 [로드맵](ROADMAP.md)에 있다.
