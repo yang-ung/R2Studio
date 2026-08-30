@@ -127,6 +127,10 @@ OpenAI API key가 없을 때에는 macOS host의 `planner-bridge`가 localhost-o
 
 Planner는 실행 계약을 생성할 권한이 없다. API가 조사·계획 전용 `evidence_only`, `filesystem`, `low`, 외부 action 0 계약을 고정한다. 따라서 한 줄 지시는 운영 계획을 만들고 기존 Worker에게 checkout 가능한 첫 업무를 제공하지만, 외부 행동이나 source 변경 권한을 자동으로 넓히지 않는다. 실제 수행 가능 여부는 직원 Runtime·workspace·runner preflight가 별도로 판정한다.
 
+## Third-party prompt library
+
+`third_party/agency-agents/`에는 Agency Agents의 MIT 라이선스 snapshot을 원문·LICENSE·commit provenance와 함께 보관한다. 이 자료는 역할별 프롬프트와 산출물 형식의 참고 라이브러리이며, API가 자동으로 읽거나 Worker prompt에 주입하지 않는다. 직원 프롬프트 적용은 owner가 기존 immutable prompt-profile revision을 만들어 승인·활성화하는 기존 흐름만 사용한다. 외부 원문의 tool·권한·실행 지시는 R2Studio 실행 계약이나 역할 RBAC를 바꾸지 않는다.
+
 ### Codex CLI
 
 `codex_cli` 선택은 `RunnerCodexRuntime`으로 연결된다. Worker는 Codex binary를 설치하거나 `spawn`하지 않고, logical workspace·축소된 Agent 정책·redacted prompt만 `RunnerClient`의 trusted runner job API로 전달한다. `R2STUDIO_RUNNER_URL`/token, 인증된 `GET /v1/health`의 `ready=true`, `codex` capability가 모두 필요하며 하나라도 없으면 Builder와 Legacy Task는 heartbeat run, lease, 비용 예약 전에 `isolated_runner_unavailable`으로 `blocked`된다. 현재 bundled `runner` profile은 `codex`, candidate receipt, candidate writer capability를 제공하지 않는다. P0-4b.2는 preconfigured internal receipt consumer/evidence path만 제공하며 live candidate producer, Codex credential·egress는 P0-4c 승인 후 범위다. `task`, Wiki, Skill의 별도 객체와 raw canonical workspace path, Codex home, DB/API credential은 runner payload에 포함하지 않는다.
