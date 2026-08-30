@@ -28,7 +28,7 @@ curl --fail \
 curl --fail http://127.0.0.1:5174
 ```
 
-Compose는 `R2STUDIO_AUTH_MODE`가 없을 때 `bootstrap` mode를 기본으로 쓴다. 이 mode에서 `R2STUDIO_BOOTSTRAP_TOKEN`은 필수이며 API 시작 시 존재하지 않는 local owner principal, membership, token만 만든다. 활성 bootstrap identity에서 값이 바뀌면 같은 bootstrap label의 이전 **활성** token만 revoke된다. `disabled` principal/membership, `revoked` 또는 만료된 현재 bootstrap token을 발견하면 재기동으로 복구하지 않고 API 시작을 중단한다. 이 상태는 권한 있는 DB 운영자가 incident 절차에 따라 명시적으로 처리해야 하며, 단순 재기동이나 환경변수 재적용은 복구 수단이 아니다. Web 대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 요청에 전송한다. owner는 Agent 정책에서 logical workspace를 지정하거나 기본 workspace로 전환할 수 있고, owner/operator는 Project 생성 때 logical workspace를 설정할 수 있다. 브라우저 session storage는 운영 token lifecycle이나 SSO를 대체하지 않는다.
+Compose는 `R2STUDIO_AUTH_MODE`가 없을 때 `bootstrap` mode를 기본으로 쓴다. 이 mode에서 `R2STUDIO_BOOTSTRAP_TOKEN`은 필수이며 API 시작 시 `bootstrap_access_binding`과 정확히 일치하는 principal, membership, token만 만든다. fresh volume은 default company의 `local-owner`/`Local Owner`/`human`/`owner`/`bootstrap` binding을 설치한다. 기존 custom tenant volume은 binding을 자동 추정하지 않으므로 아래 superuser 절차를 먼저 수행해야 한다. 활성 bootstrap identity에서 값이 바뀌면 같은 bootstrap label의 이전 **활성** token만 revoke된다. `disabled` principal/membership, `revoked` 또는 만료된 현재 bootstrap token을 발견하면 재기동으로 복구하지 않고 API 시작을 중단한다. Web 대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 요청에 전송한다. owner는 Agent 정책에서 logical workspace를 지정하거나 기본 workspace로 전환할 수 있고, owner/operator는 Project 생성 때 logical workspace를 설정할 수 있다. 브라우저 session storage는 운영 token lifecycle이나 SSO를 대체하지 않는다.
 
 새 Compose volume의 순서는 `postgres(role/init) → migrate(r2studio_migrator) → bootstrap(r2studio_bootstrap) → api(r2studio_api)`이며, Worker는 migration 완료 뒤 `r2studio_worker`로 시작한다. API/Worker image는 DDL을 실행하지 않는다. `bootstrap`은 one-shot job이고 preprovisioned mode에서는 auth write 없이 종료한다.
 
@@ -74,6 +74,9 @@ Docker build의 `R2STUDIO_BUILD_REVISION`은 API·Worker·Web·trusted runner/ru
 | `R2STUDIO_BOOTSTRAP_COMPANY_ID` | API bootstrap mode | 선택 | bootstrap owner를 연결할 회사 UUID. 비어 있으면 seed 기본 회사 ID를 사용한다. |
 | `R2STUDIO_BOOTSTRAP_SUBJECT` | API bootstrap mode | `local-owner` | bootstrap human principal의 안정적인 subject |
 | `R2STUDIO_BOOTSTRAP_DISPLAY_NAME` | API bootstrap mode | `Local Owner` | bootstrap principal 표시 이름 |
+| `R2STUDIO_BOOTSTRAP_PRINCIPAL_KIND` | `db:configure-bootstrap-binding` | 필수 | binding 변경용 `human | service`. API bootstrap은 현재 `human`만 사용한다. |
+| `R2STUDIO_BOOTSTRAP_ROLE` | `db:configure-bootstrap-binding` | 필수 | binding 변경용 membership role. API bootstrap은 현재 `owner`만 사용한다. |
+| `R2STUDIO_BOOTSTRAP_TOKEN_LABEL` | `db:configure-bootstrap-binding` | 필수 | binding 변경용 token label. API bootstrap은 현재 `bootstrap`만 사용한다. |
 | `R2STUDIO_WORKSPACE_ROOTS_JSON` | API | 개발 기본 `{"agents":"<cwd>/runtime/agents"}` | API가 Project/Agent logical `rootKey`를 입력 단계에서 allowlist로 검사하는 절대 root JSON map. Worker는 source root를 mount하거나 이 값을 읽지 않는다. |
 | `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH` | `runner-stage` Compose | `.` | trusted host source를 network 없는 stager의 `/source/project`로 read-only mount한다. 기본 root `projects`에서는 `relativePath: "default"`를 사용한다. Worker에는 이 mount가 없다. home directory나 여러 프로젝트를 한 번에 mount하지 않는다. |
 | `R2STUDIO_RUNNER_STAGE_AGENT_SOURCE_HOST_PATH` | `runner-stage` Compose | `./runtime/agents` | trusted Agent source를 network 없는 stager의 `/source/agents`로 read-only mount한다. Project source와 별도로 하나의 전용 root만 지정하며 Worker/runner/job에는 mount하지 않는다. |
@@ -219,6 +222,21 @@ API와 Worker image는 migration을 실행하지 않는다. `r2studio_migrator`�
 
 `019_default_privilege_guard.sql`은 `016`의 `IN SCHEMA public` default revoke가 global function `PUBLIC EXECUTE` default를 상쇄하지 못한 문제를 보완한다. schema/auth owner의 global·public default ACL에 owner 외 grant 또는 grant option이 있으면 migration은 marker를 남기지 않고 rollback한다. `019`은 기존 명시 default-ACL drift를 추정해 revoke하지 않는다. 운영자는 API/Worker를 멈추고 backup 복구 가능성을 확인한 뒤 오류에 나온 `ALTER DEFAULT PRIVILEGES` grant를 명시적으로 회수해야 한다. fresh init과 `db:bootstrap-roles`는 신규·암묵 PostgreSQL 기본값에 대해서만 두 owner의 global PUBLIC default를 revoke하며, API·Worker·bootstrap startup assertion은 effective default ACL drift를 다시 차단한다.
 
+`021_bootstrap_access_binding.sql`은 기존 bootstrap Security Definer helper를 private `..._unbound` helper로 바꾸고 모든 runtime role의 EXECUTE를 회수한다. 공개 wrapper는 singleton binding의 company, subject, display name, kind, membership role, token label이 모두 정확히 같을 때만 위임한다. fresh seed의 default binding 외에는 값을 추정하지 않는다. existing custom tenant의 binding 부재는 bootstrap을 중단시키는 정상 fail-closed 상태다. 변경은 API, `r2studio_bootstrap`, migrator credential로 하지 말고 backup과 maintenance window 뒤 PostgreSQL superuser로만 실행한다.
+
+```bash
+export R2STUDIO_DATABASE_ADMIN_URL='postgresql://postgres:<password>@<host>:5432/r2studio'
+export R2STUDIO_BOOTSTRAP_COMPANY_ID='<company-uuid>'
+export R2STUDIO_BOOTSTRAP_SUBJECT='local-owner'
+export R2STUDIO_BOOTSTRAP_DISPLAY_NAME='Local Owner'
+export R2STUDIO_BOOTSTRAP_PRINCIPAL_KIND='human'
+export R2STUDIO_BOOTSTRAP_ROLE='owner'
+export R2STUDIO_BOOTSTRAP_TOKEN_LABEL='bootstrap'
+npm run db:configure-bootstrap-binding
+```
+
+명령은 singleton을 transaction으로 갱신하며 superuser가 아니면 거부된다. 먼저 `R2STUDIO_AUTH_MODE=preprovisioned`로 API/Worker를 안전하게 유지하고, binding·bootstrap token을 변경한 뒤 `/api/ready`와 인증 session을 확인한다. 이 명령은 token을 발급하거나 기존 token을 revoke하지 않으며 one-shot credential 회전·폐기를 대체하지 않는다.
+
 `018`은 unique/FK 검증과 기존 FK 교체 동안 관련 table lock을 취한다. 기존 volume에는 API/Worker를 멈추고 backup 복구를 확인한 maintenance window에서 적용한다. preflight 오류가 나면 오류에 나온 child/parent reference를 운영자가 명시적으로 같은 company로 수리하거나 관계를 제거한 뒤 다시 실행한다. `company_id`는 migration 뒤 일반 update로 이동할 수 없으며, tenant 이동은 승인된 export/import 또는 break-glass 데이터 수리 절차로 별도 설계해야 한다. 실제 PostgreSQL regression은 admin/API DSN을 명시한 아래 명령으로 실행한다.
 
 ```bash
@@ -336,8 +354,8 @@ npm run test:e2e:compose-ready
 npm run test:integration
 ```
 
-통합 테스트 skip은 검증 완료가 아니다. 결과와 알려진 제한을 Issue checkpoint에 남긴다. 2026-08-31 P0-3b DB role hardening slice의 isolated PostgreSQL/API `npm run test:integration`은 30/30 pass, skip 0으로 topology/direct ACL negative case, 새 pre-`016` DB의 `016` marker·service identity table rollback, auth helper ACL fresh/upgrade regression, unknown public `SECURITY DEFINER` rejection, `018` tenant-reference integrity, `019` default-ACL migration rollback·runtime drift 차단을 확인했다. 이 수치는 integration slice 결과이며 전체 quality/runner E2E gate 완료를 뜻하지 않는다.
+통합 테스트 skip은 검증 완료가 아니다. 결과와 알려진 제한을 Issue checkpoint에 남긴다. 2026-08-31 isolated PostgreSQL/API `npm run test:integration`은 31/31 pass, skip 0으로 topology/direct ACL negative case, 새 pre-`016` DB의 marker rollback, auth helper ACL fresh/upgrade regression, unknown public `SECURITY DEFINER` rejection, `018` tenant-reference integrity, `019` default-ACL drift, `020` checksum transition과 `021` foreign bootstrap binding 거부를 확인했다. 이 수치는 integration slice 결과이며 전체 quality/runner E2E gate 완료를 뜻하지 않는다.
 
-GitHub Actions는 개발 DB를 재사용하지 않는다. 빈 PostgreSQL service에서 `db:bootstrap-roles`, `db:initialize`, `db:migrate`, admin/API DSN을 명시한 `test:tenant-reference-integrity`, one-shot `auth:bootstrap`, preprovisioned API health/`/api/ready`, `test:integration`을 순서대로 실행하고 실패 시 API log를 artifact로 보존한다. `test:integration`에는 `019` default-ACL drift/rollback과 `020` checksum transition/rollback 회귀가 포함된다. `db:initialize`는 fresh database 전용이고, 기존 volume에는 실행하지 않는다. CI fresh DB 경로는 legacy volume의 권한 회수를 대행하지 않으므로 기존 volume은 위 maintenance 절차와 승인 기록이 별도로 필요하다.
+GitHub Actions는 개발 DB를 재사용하지 않는다. 빈 PostgreSQL service에서 `db:bootstrap-roles`, `db:initialize`, `db:migrate`, admin/API DSN을 명시한 `test:tenant-reference-integrity`, one-shot `auth:bootstrap`, preprovisioned API health/`/api/ready`, `test:integration`을 순서대로 실행하고 실패 시 API log를 artifact로 보존한다. `test:integration`에는 `019` default-ACL drift/rollback, `020` checksum transition/rollback, `021` binding의 foreign bootstrap 거부 회귀가 포함된다. `db:initialize`는 fresh database 전용이고, 기존 volume에는 실행하지 않는다. CI fresh DB 경로는 legacy volume의 권한 회수를 대행하지 않으므로 기존 volume은 위 maintenance 절차와 승인 기록이 별도로 필요하다.
 
 장기 자율 실행의 정지 조건과 운영 지표는 [루프 엔지니어링](LOOP_ENGINEERING.md)을 따른다.

@@ -54,7 +54,7 @@ Issue는 실행 전에 다음 정보를 가져야 한다.
 
 계약 변경은 실행 중이 아닌 `todo`·`blocked`·`failed` Issue에서 `status_version` CAS를 통과할 때만 새 revision으로 만든다. 기존 snapshot은 덮어쓰지 않는다. scope 경로는 workspace 기준 안전한 상대 경로로 입력 검증하지만, 현재 include/exclude는 prompt와 checkpoint에 전달하는 정책일 뿐 filesystem 또는 네트워크의 OS 수준 경계가 아니다.
 
-기존 PostgreSQL volume의 role/reference 전환은 자율 remediation loop가 아니다. `db:bootstrap-roles`, `016_runtime_roles_rls.sql`, `017_legacy_security_definer_guard.sql`, `018_tenant_reference_integrity.sql`, `019_default_privilege_guard.sql`, API·Worker·bootstrap startup assertion은 불명 membership/direct ACL/default ACL, allowlist 밖 public `SECURITY DEFINER`, cross-tenant reference를 fail-closed로 중단하지만 자동 회수·수정하지 않는다. 새 `016`은 auth owner로 세 auth helper의 `PUBLIC EXECUTE`를 회수하고 `017`은 과거 초기 `016`의 같은 ACL만 수복한다. `016`의 `IN SCHEMA public` default revoke는 global function `PUBLIC EXECUTE` default를 상쇄하지 못하므로, `019`은 schema/auth owner의 global·public default ACL에서 owner 외 grant 또는 grant option을 중단시킨다. 새 init/bootstrap은 신규·암묵 default만 global baseline으로 revoke하며, 기존 명시 default-ACL drift는 migration marker 없이 rollback하므로 운영자가 명시적으로 회수해야 한다. 운영자는 API/Worker를 중지하고 복구 가능한 backup을 확인한 뒤 오류에 나온 권한·함수·default privilege·reference를 명시적으로 수정하고 legacy shared/superuser credential의 폐기·회전·격리를 승인한 후에만 재실행한다. 또한 `r2studio_bootstrap`은 지속 LOGIN role이며 existing company ID에 owner membership/token을 만들 수 있으므로, P1 credential scope 제한·회전·폐기 전에는 live writer나 production multi-tenant 실행 계약을 `blocked`로 유지한다. 이 조치가 아직 승인되지 않았으면 Issue는 `needs_approval` 또는 `blocked`로 이관한다.
+기존 PostgreSQL volume의 role/reference 전환은 자율 remediation loop가 아니다. `db:bootstrap-roles`, `016_runtime_roles_rls.sql`~`020_migration_checksum_manifest.sql`, `021_bootstrap_access_binding.sql`, API·Worker·bootstrap startup assertion은 불명 membership/direct ACL/default ACL, allowlist 밖 public `SECURITY DEFINER`, cross-tenant reference, artifact checksum과 bootstrap binding 부재를 fail-closed로 중단한다. `021`은 지속 LOGIN credential이 singleton binding과 정확히 같은 tenant·identity·role·label에만 token을 만들도록 제한하며, binding 변경은 superuser maintenance action이다. 기존 custom tenant binding은 추정하지 않는다. one-shot credential 회전·폐기 전에는 live writer나 production multi-tenant 실행 계약을 `blocked`로 유지한다. 이 조치가 아직 승인되지 않았으면 Issue는 `needs_approval` 또는 `blocked`로 이관한다.
 
 Builder checkout은 Runtime 전에 계약 누락·무결성 실패, `candidate_required` 계약의 trusted candidate receipt provider 부재, Agent 허용 도구와의 불일치, 고위험 등급, `web` 도구와 0 외부 action 예산의 조합, `maxExternalActions > 0`, 현재 계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산, Codex 또는 등록 verifier가 필요할 때 runner URL/token과 인증된 health의 `ready`/`codex`·`verification_batch` capability를 검사한다. provider 부재는 `candidate_receipt_provider_unavailable`으로 Runtime·heartbeat run·비용 예약 없이 `blocked` checkpoint/activity를 남긴다. 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 실제 승인 record와 외부 action accounting이 없으므로 그러한 계약은 자동 실행할 수 없다.
 
@@ -96,7 +96,7 @@ summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact�
 - Generator는 변경을 제안하거나 수행한다.
 - Deterministic evaluator는 typecheck, test, build, schema, SQL constraint, 정적 분석처럼 기계적 판정을 담당한다.
 - Reviewer는 요구사항 적합성, 누락, 보안, 유지보수성을 독립적으로 검토한다.
-- 최종 승인자는 외부 행동과 `done` 전환을 결정한다. 현재 `done` review action은 인증된 `owner` 또는 `reviewer` membership을 요구하며 Worker는 DB service identity/RLS로 기본 회사에 제한된다. 외부 행동 승인 record, user-to-DB identity, 다중 회사 Worker, persistent bootstrap LOGIN credential의 tenant scope 제한은 아직 없다.
+- 최종 승인자는 외부 행동과 `done` 전환을 결정한다. 현재 `done` review action은 인증된 `owner` 또는 `reviewer` membership을 요구하며 Worker는 DB service identity/RLS로 기본 회사에 제한된다. 외부 행동 승인 record, user-to-DB identity, 다중 회사 Worker, persistent bootstrap LOGIN credential의 one-shot 회전·폐기는 아직 없다.
 
 같은 모델의 “잘 되었다”는 완료 증거가 아니다. 가능하면 생성에 사용하지 않은 verifier, 별도 fixture, 별도 Reviewer를 사용한다. 평가 기준은 생성 결과를 보기 전에 Issue에 고정한다.
 
@@ -232,7 +232,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 - loop pause/resume/cancel과 operator override
 - benchmark Issue suite와 회귀 dashboard
 - 승인 action의 idempotency와 resume token
-- user-to-DB identity, 다중 회사 Worker, `FORCE RLS` controlled maintenance path, persistent bootstrap LOGIN credential의 tenant scope 제한/회전/폐기, OIDC/token lifecycle
+- user-to-DB identity, 다중 회사 Worker, `FORCE RLS` controlled maintenance path, persistent bootstrap LOGIN credential의 one-shot 회전/폐기, OIDC/token lifecycle
 
 구체적인 우선순위와 완료 정의는 [구현 로드맵](ROADMAP.md)에 있다.
 

@@ -116,6 +116,8 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 
 `020_migration_checksum_manifest.sql`부터 `schema_migrations`는 `name`, 적용 시각, SHA-256 `checksum`을 함께 저장하며 format check와 `NOT NULL`을 강제한다. `020`은 검토한 001–019의 **정적** checksum manifest만으로 기존 name-only row를 한 번 backfill한다. 이는 현재 파일 hash를 사후 신뢰하는 방식이 아니므로, 전환 transaction 안에서 runner가 모든 저장 digest와 artifact를 다시 대조해 하나라도 다르면 rollback한다. 이후 `src/server/migrate.ts`는 정렬한 파일의 SHA-256을 계산하고 새 migration SQL·이름·checksum을 같은 transaction에 기록하며, 이미 적용된 row의 checksum이 현재 artifact와 다르면 SQL을 건너뛰지 않고 fail-closed한다. API와 Worker는 migration을 실행하지 않는다. fresh DB는 historical baseline seed 의존성 때문에 먼저 `db:initialize`를 실행한다.
 
+`021_bootstrap_access_binding.sql`은 singleton `bootstrap_access_binding`을 추가한다. 행은 `company_id`, principal subject/display/kind, membership role, token label과 갱신 시각을 가지며, `binding_key = TRUE` 하나만 허용한다. fresh seed 기본 회사에는 `local-owner`/`Local Owner`/`human`/`owner`/`bootstrap`을 넣는다. 기존 custom volume에서 기본 회사를 읽어 추정하지 않아 binding 행이 없을 수 있으며, 그 상태의 bootstrap 함수 호출은 fail-closed한다. 원래 auth helper는 `..._unbound`로 이름을 바꾸어 모든 runtime role의 EXECUTE를 회수하고, 공개 wrapper만 binding과 완전히 같은 요청을 전달한다.
+
 새 마이그레이션 규칙:
 
 1. `NNN_description.sql`로 추가하고 이미 배포된 파일은 수정하지 않는다.

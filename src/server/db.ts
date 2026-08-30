@@ -59,6 +59,11 @@ interface IntendedSecurityDefinerFunction {
   allowedExecuteRoles: readonly string[];
   identity: string;
   ownerRole: "r2studio_auth_owner" | "r2studio_schema_owner";
+  /**
+   * 021 이전 데이터베이스는 내부 helper를 아직 갖지 않는다. table 존재 여부를
+   * migration 완료 신호로 사용해 과거 volume 검증을 약화하지 않고 계약을 확장한다.
+   */
+  requiresBootstrapAccessBinding?: boolean;
 }
 
 const intendedSecurityDefinerFunctions: readonly IntendedSecurityDefinerFunction[] = [
@@ -111,6 +116,12 @@ const intendedSecurityDefinerFunctions: readonly IntendedSecurityDefinerFunction
     identity: "public.r2studio_ensure_bootstrap_access_token(text,uuid,text,text,text,text,text)",
     ownerRole: "r2studio_auth_owner",
     allowedExecuteRoles: ["r2studio_bootstrap"]
+  },
+  {
+    identity: "public.r2studio_ensure_bootstrap_access_token_unbound(text,uuid,text,text,text,text,text)",
+    ownerRole: "r2studio_auth_owner",
+    allowedExecuteRoles: [],
+    requiresBootstrapAccessBinding: true
   },
   {
     identity: "public.r2studio_enforce_tenant_reference()",
@@ -401,6 +412,13 @@ export async function assertNoUnexpectedSecurityDefinerFunctions(
   options: SecurityDefinerGuardOptions = {}
 ): Promise<void> {
   const requireExpectedFunctions = options.requireExpectedFunctions ?? true;
+  const bootstrapBindingResult = await pool.query<{ exists: boolean }>(
+    "SELECT to_regclass('public.bootstrap_access_binding') IS NOT NULL AS exists"
+  );
+  const bootstrapBindingExists = bootstrapBindingResult.rows[0]?.exists === true;
+  const expectedFunctions = intendedSecurityDefinerFunctions.filter((routine) => (
+    !routine.requiresBootstrapAccessBinding || bootstrapBindingExists
+  ));
   const result = await pool.query<SecurityDefinerGuardRow>(
     `WITH expected AS (
        SELECT item.identity,
@@ -499,7 +517,7 @@ export async function assertNoUnexpectedSecurityDefinerFunctions(
          WHERE resolved.routine_oid = routine.oid
        )
      ORDER BY kind, detail`,
-    [JSON.stringify(intendedSecurityDefinerFunctions), requireExpectedFunctions]
+    [JSON.stringify(expectedFunctions), requireExpectedFunctions]
   );
   if (result.rows.length > 0) {
     const details = result.rows.map((row) => `${row.kind}:${row.detail}`).join(', ');

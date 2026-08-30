@@ -10,7 +10,7 @@
 - 날짜: ISO 8601 UTC 문자열
 - ID: UUID. Issue 표시 식별자는 `R2-{number}` 형식이다.
 
-token 원문은 DB에 저장하지 않고 SHA-256 hash만 저장한다. API 시작에는 `R2STUDIO_AUTH_MODE=bootstrap | preprovisioned`를 명시해야 한다. `bootstrap`은 유효한 `R2STUDIO_BOOTSTRAP_TOKEN`을 반드시 요구하고, 없는 local owner principal, membership, token만 만든다. 기존 principal/membership이 `disabled`이거나 현재 bootstrap token이 `revoked` 또는 만료되었으면 API는 이를 재활성화하지 않고 시작을 중단한다. 활성 bootstrap identity에서 token 값을 바꾸면 같은 label의 이전 **활성** token만 revoke한다. `preprovisioned`는 bootstrap token을 허용하지 않으며, 이미 provision된 active token·principal·membership을 사용한다. public token 발급·만료 관리 API와 OIDC는 아직 없다.
+token 원문은 DB에 저장하지 않고 SHA-256 hash만 저장한다. API 시작에는 `R2STUDIO_AUTH_MODE=bootstrap | preprovisioned`를 명시해야 한다. `bootstrap`은 유효한 `R2STUDIO_BOOTSTRAP_TOKEN`을 반드시 요구하고, `021`의 관리자 bootstrap binding과 일치하는 principal, membership, token만 만든다. binding 없는 기존 custom tenant와 다른 company·subject·display name·kind·role·label 요청은 거부된다. 기존 principal/membership이 `disabled`이거나 현재 bootstrap token이 `revoked` 또는 만료되었으면 API는 이를 재활성화하지 않고 시작을 중단한다. 활성 bootstrap identity에서 token 값을 바꾸면 같은 label의 이전 **활성** token만 revoke한다. `preprovisioned`는 bootstrap token을 허용하지 않으며, 이미 provision된 active token·principal·membership을 사용한다. public token 발급·binding 변경·만료 관리 API와 OIDC는 아직 없다.
 
 `owner`는 모든 endpoint를 수행할 수 있다. `operator`는 Goal/Project/Issue/Task 변경, agent wake, Skill 제안을 수행할 수 있고, `reviewer`는 Issue review, `approver`는 Wiki·memory·Skill·Legacy Approval 결정을 수행한다. `viewer`는 역할 제한이 없는 조회만 수행한다. 모든 resource query는 선택된 company ID로 application-level filter를 적용하고, request transaction의 DB context와 `r2studio_api` tenant RLS가 같은 company row만 허용한다. API runtime role은 auth table을 직접 읽거나 쓰지 않는다. DB credential 탈취 시 임의 context 설정을 막는 user-to-DB identity는 아직 없다.
 

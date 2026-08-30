@@ -409,7 +409,8 @@ async function transferPublicSchemaObjects(pool: pg.Pool, targetRole: string): P
          AND routine.proname NOT IN (
            'r2studio_authenticate_access_token',
            'r2studio_authentication_ready',
-           'r2studio_ensure_bootstrap_access_token'
+           'r2studio_ensure_bootstrap_access_token',
+           'r2studio_ensure_bootstrap_access_token_unbound'
          )
          AND NOT EXISTS (
            SELECT 1

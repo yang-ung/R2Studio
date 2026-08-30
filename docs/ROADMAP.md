@@ -22,7 +22,7 @@
 
 - user-to-DB identity 또는 claim 검증 proxy로 compromised API credential의 arbitrary context 설정 방지
 - 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path
-- persistent `r2studio_bootstrap` LOGIN credential의 tenant scope 제한·one-shot 회전/폐기. 현재 credential은 arbitrary existing company ID에 owner membership/token을 만들 수 있어 P1이지만 live writer와 production multi-tenant 운영의 blocker
+- persistent `r2studio_bootstrap` LOGIN credential의 one-shot 회전/폐기. `021` singleton binding은 arbitrary existing company ID/identity bootstrap을 막았지만 credential lifecycle은 P1이며 live writer와 production multi-tenant 운영의 blocker
 - OIDC/MFA, token 발급·만료·회전 API, CORS allowlist, rate limit, CSRF/abuse 정책
 
 완료 기준:
@@ -197,7 +197,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 - Wiki revision history와 rollback
 - 월 비용 period와 실제 사용량 reconciliation
 - lease renewal, stale lease recovery, 다중 Worker crash recovery
-- persistent bootstrap LOGIN credential의 company 범위 제한·one-shot 회전/폐기
+- persistent bootstrap LOGIN credential의 one-shot 회전/폐기
 
 완료 기준:
 
@@ -284,7 +284,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 ## 권장 구현 순서
 
 1. P0-4b.0/4b.1 candidate seal·strict target, P0-4b.2 consumer/evidence binding, `candidate_required` no-fallback gate와 v1 SHA 호환성의 unit·PostgreSQL/API integration·Compose E2E 검증을 유지
-2. 코드 변경 Issue의 live producer를 열기 전에 persistent bootstrap LOGIN credential의 tenant scope 제한·회전·폐기를 해결하고, P0-4c 운영 승인을 받아 non-root writer, credential/egress broker, revocation·cleanup E2E, 읽기 전용 candidate diff/review bundle의 수락 기준을 확정
+2. 코드 변경 Issue의 live producer를 열기 전에 persistent bootstrap LOGIN credential의 one-shot 회전·폐기를 해결하고, P0-4c 운영 승인을 받아 non-root writer, credential/egress broker, revocation·cleanup E2E, 읽기 전용 candidate diff/review bundle의 수락 기준을 확정
 3. 인증·권한과 secret/sandbox 통제
 4. Issue Approval·외부 action accounting·scope의 OS 수준 집행
 5. P0-4c 승인 후 실제 Codex candidate writer/provider 경계; source apply는 별도 승인형 단계로 유지

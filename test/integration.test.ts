@@ -48,6 +48,7 @@ const baselineSeedSource = join(process.cwd(), "db", "seed.sql");
 const securityDefinerGuardMigrationSource = join(process.cwd(), "db", "migrations", "017_legacy_security_definer_guard.sql");
 const defaultPrivilegeGuardMigrationSource = join(process.cwd(), "db", "migrations", "019_default_privilege_guard.sql");
 const migrationChecksumManifestSource = join(process.cwd(), "db", "migrations", "020_migration_checksum_manifest.sql");
+const bootstrapAccessBindingMigrationSource = join(process.cwd(), "db", "migrations", "021_bootstrap_access_binding.sql");
 const builderAgentId = "00000000-0000-4000-8000-000000000012";
 const reviewerAgentId = "00000000-0000-4000-8000-000000000013";
 const sharedWorkerWorkspaceRelativePath = `r2studio-integration-${randomUUID()}`;
@@ -796,6 +797,7 @@ test("016 auth helper ACL과 legacy PUBLIC·NULL ACL SECURITY DEFINER는 isolate
   let migratorPool: pg.Pool | undefined;
   let workerPool: pg.Pool | undefined;
   let migrationDirectory: string | undefined;
+  let officialMigrationDirectory: string | undefined;
   let isolatedDatabaseCreated = false;
   let authPublicExecuteGranted = false;
   let defaultFunctionCreated = false;
@@ -879,9 +881,12 @@ test("016 auth helper ACL과 legacy PUBLIC·NULL ACL SECURITY DEFINER는 isolate
     await adminPool.query(`DROP FUNCTION public.${quotePostgresIdentifier(explicitPublicAclFunctionName)}()`);
     explicitFunctionCreated = false;
 
-    // 018 뒤에는 trigger helper까지 runtime allowlist에 들어가므로 startup/bootstrapping도
-    // 새 unknown definer를 같은 catalog 계약으로 거부해야 한다.
-    await applyMigrations(migratorPool, migrationSourceDirectory, () => undefined);
+    // 이 테스트의 999 migration은 기존 volume의 legacy definer를 재현하는 fixture다.
+    // 020 이후에는 manifest 밖 marker를 의도적으로 거부하므로, 공식 018·019만 별도
+    // source directory에서 적용해 runtime guard의 후속 allowlist를 검증한다.
+    officialMigrationDirectory = await mkdtemp(join(tmpdir(), "r2studio-security-definer-official-"));
+    await copyMigrationsThrough019(officialMigrationDirectory);
+    await applyMigrations(migratorPool, officialMigrationDirectory, () => undefined);
     await Promise.all([
       assert.doesNotReject(() => assertRuntimeDatabaseRole(apiPool!, "r2studio_api")),
       assert.doesNotReject(() => assertRuntimeDatabaseRole(workerPool!, "r2studio_worker")),
@@ -925,6 +930,7 @@ test("016 auth helper ACL과 legacy PUBLIC·NULL ACL SECURITY DEFINER는 isolate
     if (explicitFunctionCreated && adminPool) {
       await adminPool.query(`DROP FUNCTION IF EXISTS public.${quotePostgresIdentifier(explicitPublicAclFunctionName)}()`).catch(() => undefined);
     }
+    if (officialMigrationDirectory) await rm(officialMigrationDirectory, { recursive: true, force: true });
     if (migrationDirectory) await rm(migrationDirectory, { recursive: true, force: true });
     if (workerPool) await workerPool.end();
     if (migratorPool) await migratorPool.end();
@@ -938,7 +944,7 @@ test("016 auth helper ACL과 legacy PUBLIC·NULL ACL SECURITY DEFINER는 isolate
   }
 });
 
-test("020 migration checksum manifest는 과거 SQL 변조를 전환 중에도 fail-closed하고 정상 upgrade는 digest를 기록한다", { skip: securityDefinerIntegrationSkip }, async () => {
+test("020 migration checksum manifest와 021 bootstrap binding은 과거 SQL 변조와 foreign bootstrap을 fail-closed한다", { skip: securityDefinerIntegrationSkip }, async () => {
   if (!databaseUrl || !apiDatabaseUrl || !bootstrapDatabaseUrl || !migratorDatabaseUrl || !workerDatabaseUrl) {
     throw new Error("migration checksum 검증 DSN이 준비되지 않았습니다.");
   }
@@ -951,6 +957,7 @@ test("020 migration checksum manifest는 과거 SQL 변조를 전환 중에도 f
   const isolatedWorkerDatabaseUrl = databaseUrlForDatabase(workerDatabaseUrl, isolatedDatabaseName);
   const maintenancePool = new pg.Pool({ connectionString: databaseUrlForDatabase(databaseUrl, "postgres"), max: 1 });
   let adminPool: pg.Pool | undefined;
+  let bootstrapPool: pg.Pool | undefined;
   let migratorPool: pg.Pool | undefined;
   let migrationDirectory: string | undefined;
   let isolatedDatabaseCreated = false;
@@ -966,6 +973,7 @@ test("020 migration checksum manifest는 과거 SQL 변조를 전환 중에도 f
       workerDatabaseUrl: isolatedWorkerDatabaseUrl
     });
     adminPool = new pg.Pool({ connectionString: isolatedAdminDatabaseUrl, max: 1 });
+    bootstrapPool = new pg.Pool({ connectionString: isolatedBootstrapDatabaseUrl, max: 1 });
     migratorPool = new pg.Pool({ connectionString: isolatedMigratorDatabaseUrl, max: 1 });
     await initializeSecurityDefinerDatabase(migratorPool);
 
@@ -997,9 +1005,34 @@ test("020 migration checksum manifest는 과거 SQL 변조를 전환 중에도 f
     const expected = await listMigrationManifest(migrationDirectory);
     const stored = await adminPool.query<{ name: string; checksum: string }>("SELECT name, checksum FROM schema_migrations ORDER BY name");
     assert.deepEqual(stored.rows, expected.map(({ name, checksum }) => ({ name, checksum })));
+
+    await copyFile(bootstrapAccessBindingMigrationSource, join(migrationDirectory, "021_bootstrap_access_binding.sql"));
+    assert.deepEqual(await applyMigrations(migratorPool, migrationDirectory, () => undefined), ["021_bootstrap_access_binding.sql"]);
+    const foreignCompanyId = randomUUID();
+    await adminPool.query("INSERT INTO companies (id, name, mission) VALUES ($1, $2, $3)", [foreignCompanyId, `Foreign bootstrap ${foreignCompanyId}`, "bootstrap binding이 foreign tenant token 생성을 막아야 한다."]);
+
+    const allowed = await bootstrapPool.query<{ companyId: string }>(
+      `SELECT company_id AS "companyId"
+         FROM r2studio_ensure_bootstrap_access_token($1, $2, $3, $4, $5, $6, $7)`,
+      [sha256(`bootstrap-${suffix}`), COMPANY_ID, "local-owner", "Local Owner", "human", "owner", "bootstrap"]
+    );
+    assert.deepEqual(allowed.rows, [{ companyId: COMPANY_ID }]);
+    await assert.rejects(
+      bootstrapPool.query(
+        `SELECT *
+           FROM r2studio_ensure_bootstrap_access_token($1, $2, $3, $4, $5, $6, $7)`,
+        [sha256(`foreign-bootstrap-${suffix}`), foreignCompanyId, "foreign-owner", "Foreign Owner", "human", "owner", "bootstrap"]
+      ),
+      /관리자 bootstrap binding과 일치하지 않습니다/u
+    );
+    const foreignPrincipal = await adminPool.query<{ count: string }>(
+      "SELECT count(*)::TEXT AS count FROM auth_principals WHERE subject = 'foreign-owner'"
+    );
+    assert.equal(foreignPrincipal.rows[0]?.count, "0");
   } finally {
     if (migrationDirectory) await rm(migrationDirectory, { recursive: true, force: true });
     if (migratorPool) await migratorPool.end();
+    if (bootstrapPool) await bootstrapPool.end();
     if (adminPool) await adminPool.end();
     if (isolatedDatabaseCreated) {
       await maintenancePool.query(`DROP DATABASE IF EXISTS ${quotePostgresIdentifier(isolatedDatabaseName)}`).catch(() => undefined);
