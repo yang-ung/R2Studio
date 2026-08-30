@@ -42,6 +42,7 @@ COPY src/runner/control-plane-verifier-profile.ts ./src/runner/control-plane-ver
 COPY src/runner/control-plane-verifier-suite.ts ./src/runner/control-plane-verifier-suite.ts
 COPY src/runner/control-plane-vite-config.mjs ./src/runner/control-plane-vite-config.mjs
 COPY src/runner/verifier-harness.ts ./src/runner/verifier-harness.ts
+COPY src/runner/verifier-scratch.ts ./src/runner/verifier-scratch.ts
 COPY src/runner/verifier-watchdog.sh ./src/runner/verifier-watchdog.sh
 COPY src/shared/verifier-registry.ts ./src/shared/verifier-registry.ts
 COPY src/worker/verifiers.ts ./src/worker/verifiers.ts

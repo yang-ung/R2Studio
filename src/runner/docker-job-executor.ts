@@ -17,8 +17,10 @@ import {
   assertDependencyLockDigest,
   fixedDefinitionFor,
   imageOwnedVerifierMode,
+  resolveTrustedVerifierWorkspace,
   type CommandVerifierExecutionOptions,
-  type CommandVerifierExecutor
+  type CommandVerifierExecutor,
+  type ResolvedVerifierWorkspace
 } from "./verifier-executor.js";
 import { resolveWorkspaceReference } from "../worker/workspace-policy.js";
 
@@ -43,7 +45,7 @@ const JOB_TMPFS_OPTIONS = "rw,noexec,nosuid,nodev,size=256m,mode=1777";
 const JOB_EXECUTABLE_TMPFS_OPTIONS = "rw,exec,nosuid,nodev,size=64m,mode=1777";
 const SANDBOX_SCOPE_LABEL = "com.r2studio.supervisor-scope";
 const SANDBOX_SCOPE_VERSION_LABEL = "com.r2studio.supervisor-scope-version";
-const SANDBOX_SCOPE_VERSION = "v2";
+const SANDBOX_SCOPE_VERSION = "v3";
 const JOB_ENVIRONMENT = Object.freeze([
   "HOME=/tmp/home",
   "TMPDIR=/tmp/exec",
@@ -66,6 +68,7 @@ export interface DockerJobExecutorOptions {
   workspaceRoots: WorkspaceRoots;
   dockerSocketPath: string;
   stageVolumeName: string;
+  candidateVolumeName: string;
   supervisorId: string;
   jobImage: string;
   maxConcurrentJobs: number;
@@ -77,7 +80,7 @@ export interface DockerJobExecutorOptions {
 export interface DockerJobSpec {
   imageReference: string;
   command: readonly string[];
-  stageVolumeName: string;
+  inputVolumeName: string;
   sandboxScope: string;
   workspaceSubpath: string;
   timeoutMs: number;
@@ -95,7 +98,7 @@ export interface DockerJobSandboxResult {
 }
 
 export interface DockerJobSandbox {
-  assertAvailable(imageReference: string, stageVolumeName: string): Promise<void>;
+  assertAvailable(imageReference: string, inputVolumeNames: readonly string[]): Promise<void>;
   execute(spec: DockerJobSpec): Promise<DockerJobSandboxResult>;
   recoverOrphans?(): Promise<void>;
   shutdown?(): Promise<void>;
@@ -106,6 +109,7 @@ export interface DockerJobSandbox {
  * command·env·mount·network를 지정할 수 없도록 이 함수 외에는 job config를 만들지 않는다.
  */
 export function dockerContainerCreatePayload(spec: DockerJobSpec, imageId: string): Record<string, unknown> {
+  assertDockerInputMountSpec(spec.inputVolumeName, spec.workspaceSubpath);
   return {
     Image: imageId,
     // Image config의 ENTRYPOINT는 verifier 명령보다 먼저 실행된다. 명시적으로 비워
@@ -147,7 +151,7 @@ export function dockerContainerCreatePayload(spec: DockerJobSpec, imageId: strin
       },
       Mounts: [{
         Type: "volume",
-        Source: spec.stageVolumeName,
+        Source: spec.inputVolumeName,
         Target: JOB_INPUT_PATH,
         ReadOnly: true,
         VolumeOptions: {
@@ -174,16 +178,17 @@ export class DockerCommandVerifierExecutor implements CommandVerifierExecutor {
   public constructor(private readonly options: DockerJobExecutorOptions) {
     if (!isAbsolute(options.dockerSocketPath)) throw new Error("Docker supervisor socket path는 절대 경로여야 합니다.");
     if (!isDockerVolumeName(options.stageVolumeName)) throw new Error("Docker supervisor stage volume name이 올바르지 않습니다.");
+    if (!isDockerVolumeName(options.candidateVolumeName)) throw new Error("Docker supervisor candidate volume name이 올바르지 않습니다.");
     if (!isDockerImageReference(options.jobImage)) throw new Error("Docker supervisor job image reference가 올바르지 않습니다.");
     if (!Number.isInteger(options.maxConcurrentJobs) || options.maxConcurrentJobs < 1) throw new Error("Docker supervisor maxConcurrentJobs는 1 이상의 정수여야 합니다.");
     if (!Number.isInteger(options.maxTimeoutMs) || options.maxTimeoutMs < MAX_COMMAND_VERIFIER_TIMEOUT_MS) throw new Error(`Docker supervisor maxTimeoutMs는 지원 registry timeout(${MAX_COMMAND_VERIFIER_TIMEOUT_MS}ms) 이상이어야 합니다.`);
     if (options.dependencyLockDigest && !/^[a-f0-9]{64}$/u.test(options.dependencyLockDigest)) throw new Error("Docker supervisor dependency lock digest는 SHA-256 hex여야 합니다.");
-    this.sandboxScope = dockerSandboxScope(options.stageVolumeName, options.supervisorId);
+    this.sandboxScope = dockerSandboxScope(options.stageVolumeName, options.candidateVolumeName, options.supervisorId);
     this.sandbox = options.sandbox ?? new DockerEngineJobSandbox({ socketPath: options.dockerSocketPath, sandboxScope: this.sandboxScope });
   }
 
   public async assertAvailable(): Promise<void> {
-    await this.sandbox.assertAvailable(this.options.jobImage, this.options.stageVolumeName);
+    await this.sandbox.assertAvailable(this.options.jobImage, [this.options.stageVolumeName, this.options.candidateVolumeName]);
   }
 
   /**
@@ -226,12 +231,14 @@ export class DockerCommandVerifierExecutor implements CommandVerifierExecutor {
     if (this.activeJobs >= this.options.maxConcurrentJobs) throw new RunnerRequestError(429, "Docker supervisor가 허용된 동시 job 수에 도달했습니다.");
     this.activeJobs += 1;
     try {
+      const resolvedTarget = executionOptions.resolvedWorkspace;
       const stageRoot = executionOptions.stageRoot;
       const generation = executionOptions.stageGeneration;
-      if (!stageRoot || !generation) throw new RunnerRequestError(422, "Docker verifier job에는 resolved runner generation이 필요합니다.");
-      const workspace = await resolveWorkspaceReference(input.workspace, executionOptions.workspaceRoots ?? this.options.workspaceRoots).catch(() => {
-        throw new RunnerRequestError(422, "Docker verifier workspace reference가 허용 root의 실제 디렉터리를 가리키지 않습니다.");
-      });
+      const workspace = resolvedTarget
+        ? await resolveTrustedVerifierWorkspace(resolvedTarget)
+        : await resolveWorkspaceReference(input.workspace, executionOptions.workspaceRoots ?? this.options.workspaceRoots).catch(() => {
+          throw new RunnerRequestError(422, "Docker verifier workspace reference가 허용 root의 실제 디렉터리를 가리키지 않습니다.");
+        });
       const workspaceFingerprint = await fingerprintVerifierWorkspace(workspace.path).catch(() => {
         throw new RunnerRequestError(422, "Docker verifier workspace fingerprint를 계산할 수 없습니다.");
       });
@@ -239,15 +246,17 @@ export class DockerCommandVerifierExecutor implements CommandVerifierExecutor {
         throw new RunnerRequestError(422, "Docker verifier staging workspace가 Worker가 확인한 source revision과 일치하지 않습니다.");
       }
       await assertDependencyLockDigest(workspace.path, this.options.dependencyLockDigest);
-      const workspaceSubpath = await stageWorkspaceSubpath(stageRoot, workspace.path, generation.generationId);
+      const inputMount = resolvedTarget
+        ? resolvedDockerInputMount(resolvedTarget, this.options.stageVolumeName, this.options.candidateVolumeName)
+        : await resolvedStageInputMount(stageRoot, generation, workspace.path, this.options.stageVolumeName);
       const mode = imageOwnedVerifierMode(definition);
       if (this.closing) throw new RunnerRequestError(503, "Docker verifier supervisor가 종료 중입니다.");
       const result = await this.sandbox.execute({
         imageReference: this.options.jobImage,
         command: imageOwnedDockerVerifierCommand(mode, definition.timeoutMs),
-        stageVolumeName: this.options.stageVolumeName,
+        inputVolumeName: inputMount.inputVolumeName,
         sandboxScope: this.sandboxScope,
-        workspaceSubpath,
+        workspaceSubpath: inputMount.workspaceSubpath,
         timeoutMs: definition.timeoutMs,
         jobId: randomUUID(),
         verifierKey: definition.key
@@ -286,17 +295,20 @@ export class DockerEngineJobSandbox implements DockerJobSandbox {
     this.sandboxScope = options.sandboxScope;
   }
 
-  public async assertAvailable(imageReference: string, stageVolumeName: string): Promise<void> {
-    const [version, info, image, volume] = await Promise.all([
+  public async assertAvailable(imageReference: string, inputVolumeNames: readonly string[]): Promise<void> {
+    if (inputVolumeNames.length === 0 || new Set(inputVolumeNames).size !== inputVolumeNames.length || inputVolumeNames.some((name) => !isDockerVolumeName(name))) {
+      throw new Error("Docker verifier input volume 목록이 올바르지 않습니다.");
+    }
+    const [version, info, image, ...volumes] = await Promise.all([
       this.api.getJson("GET", "/version"),
       this.api.getJson("GET", "/info"),
       this.api.getJson("GET", `/images/${encodeURIComponent(imageReference)}/json`),
-      this.api.getJson("GET", `/volumes/${encodeURIComponent(stageVolumeName)}`)
+      ...inputVolumeNames.map((volumeName) => this.api.getJson("GET", `/volumes/${encodeURIComponent(volumeName)}`))
     ]);
     assertDockerApiVersion(version);
     assertSeccompAvailable(info);
     assertDockerImage(image);
-    assertDockerVolume(volume, stageVolumeName);
+    volumes.forEach((volume, index) => assertDockerVolume(volume, inputVolumeNames[index]!));
   }
 
   public async recoverOrphans(): Promise<void> {
@@ -362,8 +374,8 @@ export class DockerEngineJobSandbox implements DockerJobSandbox {
     if (cleanupTarget) {
       let cleanupSucceeded = false;
       try {
-        // stage는 named volume이며 job이 anonymous volume을 만들지 않는다. container만
-        // 삭제하고 volume 보존 동작을 API path에도 명시한다.
+        // stage/candidate는 named volume이며 job이 anonymous volume을 만들지 않는다.
+        // container만 삭제하고 volume 보존 동작을 API path에도 명시한다.
         await this.removeContainerIfPresent(cleanupTarget);
         cleanupSucceeded = true;
       } catch (cleanupError: unknown) {
@@ -639,6 +651,41 @@ async function stageWorkspaceSubpath(stageRoot: string, workspacePath: string, g
   return subpath;
 }
 
+interface DockerInputMount {
+  inputVolumeName: string;
+  workspaceSubpath: string;
+}
+
+async function resolvedStageInputMount(
+  stageRoot: string | undefined,
+  generation: CommandVerifierExecutionOptions["stageGeneration"],
+  workspacePath: string,
+  stageVolumeName: string
+): Promise<DockerInputMount> {
+  if (!stageRoot || !generation) throw new RunnerRequestError(422, "Docker verifier job에는 resolved runner generation이 필요합니다.");
+  return {
+    inputVolumeName: stageVolumeName,
+    workspaceSubpath: await stageWorkspaceSubpath(stageRoot, workspacePath, generation.generationId)
+  };
+}
+
+/** batch resolver가 만든 대상만 허용해 candidate 전체 volume이나 임의 host path의 mount를 막는다. */
+function resolvedDockerInputMount(
+  value: ResolvedVerifierWorkspace,
+  stageVolumeName: string,
+  candidateVolumeName: string
+): DockerInputMount {
+  if (value.inputVolumeName !== stageVolumeName && value.inputVolumeName !== candidateVolumeName) {
+    throw new RunnerRequestError(422, "Docker verifier target input volume이 runner 허용 volume과 일치하지 않습니다.");
+  }
+  try {
+    assertDockerInputMountSpec(value.inputVolumeName, value.inputVolumeSubpath);
+  } catch {
+    throw new RunnerRequestError(422, "Docker verifier target volume subpath가 올바르지 않습니다.");
+  }
+  return { inputVolumeName: value.inputVolumeName, workspaceSubpath: value.inputVolumeSubpath };
+}
+
 /**
  * runner가 살아 있으면 supervisor timer가 먼저 timeout을 판정한다. supervisor가 갑자기
  * 사라진 경우에는 image-owned watchdog이 같은 UID의 남은 job process를 TERM/KILL해
@@ -718,13 +765,21 @@ function assertDockerImage(value: unknown): string {
 }
 
 /**
- * orphan sweep은 같은 stage volume과 stable deployment supervisor ID를 가진 job만 회수한다.
- * 전역 sandbox label 또는 stage volume만 쓰면 별도 Compose deployment의 실행 중 job까지 삭제할 수 있다.
+ * orphan sweep은 같은 stage/candidate volume과 stable deployment supervisor ID를 가진 job만 회수한다.
+ * 전역 sandbox label 또는 한 volume만 쓰면 별도 Compose deployment의 실행 중 job까지 삭제할 수 있다.
  */
-export function dockerSandboxScope(stageVolumeName: string, supervisorId: string): string {
+export function dockerSandboxScope(stageVolumeName: string, candidateVolumeName: string, supervisorId: string): string {
   if (!isDockerVolumeName(stageVolumeName)) throw new Error("Docker verifier stage volume name이 sandbox scope에 적합하지 않습니다.");
+  if (!isDockerVolumeName(candidateVolumeName)) throw new Error("Docker verifier candidate volume name이 sandbox scope에 적합하지 않습니다.");
   if (!isDockerSupervisorId(supervisorId)) throw new Error("Docker verifier supervisor ID가 scope에 적합하지 않습니다.");
-  return createHash("sha256").update("r2studio-verifier-scope.v2\0").update(supervisorId).update("\0").update(stageVolumeName).digest("hex");
+  return createHash("sha256")
+    .update("r2studio-verifier-scope.v3\0")
+    .update(supervisorId)
+    .update("\0")
+    .update(stageVolumeName)
+    .update("\0")
+    .update(candidateVolumeName)
+    .digest("hex");
 }
 
 function isDockerSupervisorId(value: string): boolean {
@@ -732,7 +787,7 @@ function isDockerSupervisorId(value: string): boolean {
 }
 
 function assertDockerVolume(value: unknown, expectedName: string): void {
-  if (record(value).Name !== expectedName) throw new Error("Docker verifier stage volume을 확인할 수 없습니다.");
+  if (record(value).Name !== expectedName) throw new Error("Docker verifier input volume을 확인할 수 없습니다.");
 }
 
 function assertContainerId(value: unknown): string {
@@ -827,7 +882,7 @@ export function assertDockerSandboxInspect(value: unknown, spec: DockerJobSpec, 
   const mounts = Array.isArray(inspected.Mounts) ? inspected.Mounts : [];
   if (mounts.length !== 1) throw new Error("Docker verifier inspect가 예상 밖 mount를 포함합니다.");
   const mount = record(mounts[0]);
-  if (mount.Type !== "volume" || mount.Name !== spec.stageVolumeName || mount.Destination !== JOB_INPUT_PATH || mount.RW !== false) {
+  if (mount.Type !== "volume" || mount.Name !== spec.inputVolumeName || mount.Destination !== JOB_INPUT_PATH || mount.RW !== false) {
     throw new Error("Docker verifier inspect가 selected workspace read-only volume mount를 보장하지 않습니다.");
   }
   const labels = record(config.Labels);
@@ -904,13 +959,23 @@ function sameStringRecord(value: unknown, expected: Readonly<Record<string, stri
 function assertDeclaredVolumeSubpath(value: unknown, spec: DockerJobSpec): void {
   if (!Array.isArray(value) || value.length !== 1) throw new Error("Docker verifier inspect가 volume subpath mount 계약을 만족하지 않습니다.");
   const mount = record(value[0]);
-  if (mount.Type !== "volume" || mount.Source !== spec.stageVolumeName || mount.Target !== JOB_INPUT_PATH || mount.ReadOnly !== true) {
-    throw new Error("Docker verifier inspect가 selected generation volume mount를 만족하지 않습니다.");
+  if (mount.Type !== "volume" || mount.Source !== spec.inputVolumeName || mount.Target !== JOB_INPUT_PATH || mount.ReadOnly !== true) {
+    throw new Error("Docker verifier inspect가 selected target volume mount를 만족하지 않습니다.");
   }
   const volumeOptions = record(mount.VolumeOptions);
   if (volumeOptions.NoCopy !== true || volumeOptions.Subpath !== spec.workspaceSubpath) {
-    throw new Error("Docker verifier inspect가 selected generation volume subpath를 만족하지 않습니다.");
+    throw new Error("Docker verifier inspect가 selected target volume subpath를 만족하지 않습니다.");
   }
+}
+
+function assertDockerInputMountSpec(inputVolumeName: string, workspaceSubpath: string): void {
+  if (!isDockerVolumeName(inputVolumeName)) throw new Error("Docker verifier input volume name이 올바르지 않습니다.");
+  if (!isDockerVolumeSubpath(workspaceSubpath)) throw new Error("Docker verifier input volume subpath가 올바르지 않습니다.");
+}
+
+function isDockerVolumeSubpath(value: string): boolean {
+  if (!value || value.startsWith("/") || value.includes("\\") || value.includes("\0")) return false;
+  return value.split("/").every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
 }
 
 function sandboxOrphanContainerIds(value: unknown, expectedScope: string): string[] {

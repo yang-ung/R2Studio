@@ -61,6 +61,13 @@ export interface CandidateWorkspaceResult {
   manifest: CandidateGenerationManifest;
 }
 
+/** 후보 verifier가 사용할 수 있는 runner-internal physical workspace다. HTTP 입력에서 만들지 않는다. */
+export interface ResolvedCandidateWorkspace {
+  manifest: CandidateGenerationManifest;
+  workspacePath: string;
+  volumeSubpath: string;
+}
+
 interface CandidateFileState {
   sha256: string;
   byteSize: number;
@@ -170,11 +177,15 @@ export class CandidateWorkspaceManager {
       await writeJsonAtomically(join(publishingPath, CANDIDATE_MANIFEST_FILE), manifest);
       await rename(publishingPath, publishedPath);
       await sealCandidateTree(publishedPath);
+      // Docker는 workspace subpath를 직접 mount하므로 parent publish directory를 job에
+      // 노출하지 않는다. runner만 cleanup/retention을 수행할 수 있게 이 경계는 private로
+      // 되돌리고, job이 읽는 workspace tree의 0555/0444 seal은 그대로 보존한다.
+      await chmod(publishedPath, 0o700);
       return { manifest };
     } catch (error: unknown) {
       const cleanup = await Promise.allSettled([
-        rm(publishingPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }),
-        rm(publishedPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+        removeCandidateTree(publishingPath),
+        removeCandidateTree(publishedPath)
       ]);
       const cleanupFailures = cleanup.filter((result): result is PromiseRejectedResult => result.status === "rejected");
       if (cleanupFailures.length > 0) {
@@ -186,6 +197,33 @@ export class CandidateWorkspaceManager {
   }
 
   public async resolve(executionId: string): Promise<CandidateGenerationManifest> {
+    return (await this.resolveWorkspace(executionId)).manifest;
+  }
+
+  /**
+   * candidate target은 ID만으로 선택하지 않는다. sealed pin, manifest, workspace bytes를
+   * 모두 다시 대조한 뒤에만 verifier 내부로 canonical workspace 경로를 넘긴다.
+   */
+  public async resolvePinnedWorkspace(expectedValue: CandidateGenerationPin): Promise<ResolvedCandidateWorkspace> {
+    const parsedExpected = candidateGenerationPinSchema.safeParse(expectedValue);
+    if (!parsedExpected.success) {
+      throw new CandidateWorkspaceError("candidate generation pin 형식이 올바르지 않습니다.");
+    }
+    const expected = parsedExpected.data;
+    const resolved = await this.resolveWorkspace(expected.executionId);
+    const actual = candidateGenerationPinFromManifest(resolved.manifest);
+    if (!sameCandidateGenerationPin(actual, expected)) {
+      throw new CandidateWorkspaceError("candidate generation pin이 sealed manifest와 일치하지 않습니다.");
+    }
+    return resolved;
+  }
+
+  /** 기존 caller는 manifest만 필요하므로 physical workspace를 노출하지 않는 호환 API를 유지한다. */
+  public async resolvePinned(expectedValue: CandidateGenerationPin): Promise<CandidateGenerationManifest> {
+    return (await this.resolvePinnedWorkspace(expectedValue)).manifest;
+  }
+
+  private async resolveWorkspace(executionId: string): Promise<ResolvedCandidateWorkspace> {
     const parsedExecutionId = candidateWorkspaceExecutionRequestSchema.shape.executionId.parse(executionId);
     const root = await this.prepareCandidateRoot();
     const candidatePath = await canonicalChildDirectory(await ensurePrivateDirectory(root, CANDIDATE_GENERATIONS_DIRECTORY), parsedExecutionId);
@@ -223,25 +261,11 @@ export class CandidateWorkspaceManager {
     if (expectedContentSha256 !== manifest.generation.contentSha256) {
       throw new CandidateWorkspaceError("candidate generation content digest가 manifest와 일치하지 않습니다.");
     }
-    return manifest;
-  }
-
-  /**
-   * 다음 verifier 단계는 ID만으로 candidate를 선택하지 않는다. sealed manifest를 다시
-   * 검증하고 요청 pin 전체와 일치할 때만 candidate workspace를 사용할 수 있다.
-   */
-  public async resolvePinned(expectedValue: CandidateGenerationPin): Promise<CandidateGenerationManifest> {
-    const parsedExpected = candidateGenerationPinSchema.safeParse(expectedValue);
-    if (!parsedExpected.success) {
-      throw new CandidateWorkspaceError("candidate generation pin 형식이 올바르지 않습니다.");
-    }
-    const expected = parsedExpected.data;
-    const manifest = await this.resolve(expected.executionId);
-    const actual = candidateGenerationPinFromManifest(manifest);
-    if (!sameCandidateGenerationPin(actual, expected)) {
-      throw new CandidateWorkspaceError("candidate generation pin이 sealed manifest와 일치하지 않습니다.");
-    }
-    return manifest;
+    return {
+      manifest,
+      workspacePath: workspace,
+      volumeSubpath: `${CANDIDATE_GENERATIONS_DIRECTORY}/${parsedExecutionId}/workspace`
+    };
   }
 
   private async prepareCandidateRoot(): Promise<string> {
@@ -325,11 +349,9 @@ async function collectCandidateTree(root: string, limits: VerifierWorkspaceLimit
   const files = new Map<string, CandidateFileState>();
   const directories: string[] = [];
   await collectCandidatePath(root, [], files, directories, budget);
-  const normalizedFiles = [...files.entries()].sort(([left], [right]) => left.localeCompare(right));
-  const fingerprint = sha256(stableJson({
-    directories: [...directories].sort(),
-    files: normalizedFiles.map(([path, state]) => ({ path, ...state }))
-  }));
+  // candidate pin은 verifier가 실제 읽는 workspace digest와 같아야 한다. 별도 tree 표현을
+  // hash하면 sealed manifest와 command/file verifier의 evidence binding이 어긋난다.
+  const fingerprint = await fingerprintVerifierWorkspace(root, { limits });
   return { files, directories, fingerprint };
 }
 
@@ -382,14 +404,40 @@ async function sealCandidateTree(root: string): Promise<void> {
     } finally {
       await directory.close().catch(() => undefined);
     }
-    // candidate root은 runner만 mount하는 volume 아래에 있고, future collector/GC가
-    // 정해진 execution subtree를 회수해야 한다. 파일은 immutable-like mode로 seal하되
-    // directory 자체는 trusted runner가 recovery할 수 있게 private writable로 둔다.
-    await chmod(root, 0o700);
+    // verifier job은 volume subpath 하나만 read-only로 mount하고 UID 10002로 실행한다.
+    // 따라서 sealed workspace 내부는 traversal/read만 허용하고 runner root만 parent tree를
+    // 변경할 수 있게 한다. 이는 host WORM protection을 의미하지 않는다.
+    await chmod(root, 0o555);
     return;
   }
   if (!details.isFile()) throw new CandidateWorkspaceError("candidate publish tree에 지원되지 않는 filesystem entry가 있습니다.");
-  await chmod(root, details.mode & 0o111 ? 0o500 : 0o400);
+  await chmod(root, details.mode & 0o111 ? 0o555 : 0o444);
+}
+
+/** sealing 도중 실패해도 runner-owned tree를 cleanup할 수 있게 symlink를 따라가지 않고 mode만 복구한다. */
+async function removeCandidateTree(path: string): Promise<void> {
+  await makeCandidateTreeOwnerWritable(path);
+  await rm(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+}
+
+async function makeCandidateTreeOwnerWritable(path: string): Promise<void> {
+  const details = await lstat(path).catch(() => undefined);
+  if (!details || details.isSymbolicLink()) return;
+  if (details.isFile()) {
+    await chmod(path, 0o600).catch(() => undefined);
+    return;
+  }
+  if (!details.isDirectory()) return;
+  await chmod(path, 0o700).catch(() => undefined);
+  const directory = await opendir(path, { encoding: "utf8" }).catch(() => undefined);
+  if (!directory) return;
+  try {
+    const entries: string[] = [];
+    for await (const entry of directory) entries.push(entry.name);
+    for (const entry of entries) await makeCandidateTreeOwnerWritable(join(path, entry));
+  } finally {
+    await directory.close().catch(() => undefined);
+  }
 }
 
 async function ensurePrivateDirectory(root: string, name: string): Promise<string> {
@@ -491,18 +539,4 @@ function assertWithin(root: string, candidate: string): void {
 
 async function exists(path: string): Promise<boolean> {
   return lstat(path).then(() => true).catch(() => false);
-}
-
-function stableJson(value: unknown): string {
-  if (value === null || typeof value === "boolean" || typeof value === "number" || typeof value === "string") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(",")}]`;
-  if (typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right));
-    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(",")}}`;
-  }
-  throw new CandidateWorkspaceError("candidate workspace evidence에는 JSON 호환 값만 사용할 수 있습니다.");
-}
-
-function sha256(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
 }

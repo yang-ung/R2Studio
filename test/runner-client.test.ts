@@ -24,7 +24,8 @@ import { RunnerCodexRuntime, type RuntimeAgent } from "../src/worker/runtime.js"
 import { criteriaFromInput, evaluateVerificationBatch } from "../src/worker/verifiers.js";
 import { ensureWorkspaceReference } from "../src/worker/workspace-policy.js";
 import { VERIFIER_REGISTRY_DIGEST, verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
-import { runnerVerificationBatchResultSchema } from "../src/shared/runner-contract.js";
+import { runnerVerificationBatchResultSchema, type RunnerResolvedVerificationTarget } from "../src/shared/runner-contract.js";
+import type { CandidateGenerationPin } from "../src/shared/candidate-generation.js";
 import type { RunnerGenerationPin } from "../src/shared/runner-generation.js";
 
 const emptyHash = createHash("sha256").update("").digest("hex");
@@ -103,22 +104,13 @@ class RecordingRunnerClient implements RunnerClient {
       : { criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, outcome: "pass", exitCode: 0, durationMs: 12, stdoutSha256: emptyHash, stderrSha256: emptyHash, outputExcerpt: "remote verifier pass", artifact: null }
     );
     const artifactManifest = results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
-    const workspaceFingerprint = input.pinnedGeneration?.workspaceFingerprint ?? sha256(`recording-stage:${input.workspace.rootKey}:${input.workspace.relativePath}`);
-    const generation = input.pinnedGeneration
-      ? {
-        generationId: input.pinnedGeneration.generationId,
-        contentSha256: input.pinnedGeneration.contentSha256,
-        stageFormatVersion: input.pinnedGeneration.stageFormatVersion
-      }
-      : {
-        generationId: "00000000-0000-4000-8000-000000000201",
-        contentSha256: sha256(`recording-generation:${input.workspace.rootKey}:${input.workspace.relativePath}`),
-        stageFormatVersion: 1
-      };
+    const target = verificationTargetFixture(input, "recording", "00000000-0000-4000-8000-000000000201");
+    const { workspaceFingerprint, generation, resolvedVerificationTarget } = target;
     return runnerVerificationBatchResultSchema.parse({
       requestId: input.requestId,
       registryDigest: VERIFIER_REGISTRY_DIGEST,
       criteriaContractDigest: input.criteriaContractDigest,
+      resolvedVerificationTarget,
       workspaceFingerprint,
       generation,
       controlProfile: testControlProfile,
@@ -313,7 +305,7 @@ test("command verifier는 local npm을 실행하지 않고 runner의 logical wor
     const batch = await evaluateVerificationBatch({ criteria, workspace, runnerClient: runner });
     assert.equal(batch.outcome, "passed");
     assert.equal(runner.verificationBatchRequests.length, 1);
-    assert.deepEqual(runner.verificationBatchRequests[0]?.workspace, { rootKey: "test", relativePath: "workspace" });
+    assert.deepEqual(runner.verificationBatchRequests[0]?.verificationTarget, { kind: "current_stage", workspace: { rootKey: "test", relativePath: "workspace" } });
     assert.match(runner.verificationBatchRequests[0]?.criteria[0]?.verifierDefinitionDigest ?? "", /^[a-f0-9]{64}$/);
     await assert.rejects(access(join(workspace.path, "local-sentinel")));
   } finally {
@@ -408,9 +400,7 @@ test("Reviewer는 Builder generation과 logical workspace를 runner 요청에 pi
   });
   const mismatchedReceiptRunner = runnerWithBatch(async (input) => {
     const criterion = input.criteria[0]!;
-    const generation = input.pinnedGeneration
-      ? { generationId: input.pinnedGeneration.generationId, contentSha256: input.pinnedGeneration.contentSha256, stageFormatVersion: input.pinnedGeneration.stageFormatVersion }
-      : { generationId: "00000000-0000-4000-8000-000000000303", contentSha256: sha256("unexpected-generation"), stageFormatVersion: 1 };
+    const generation = verificationTargetFixture(input, "test-runner", "00000000-0000-4000-8000-000000000202").generation;
     return batchResult(input, [{
       criterionId: criterion.criterionId,
       verifierKey: criterion.verifierKey,
@@ -430,8 +420,7 @@ test("Reviewer는 Builder generation과 logical workspace를 runner 요청에 pi
     const criteria = criteriaFromInput([{ id: "npm-test", description: "Reviewer는 Builder가 검증한 generation만 재검증한다.", verifierKey: "npm.test.v1", verifierConfig: {} }]);
     const matchingBatch = await evaluateVerificationBatch({ criteria, workspace, pinnedGeneration: pin, runnerClient: matchingRunner });
     assert.equal(matchingBatch.outcome, "passed");
-    assert.deepEqual(pinnedRequest?.workspace, pin.workspace);
-    assert.deepEqual(pinnedRequest?.pinnedGeneration, pin);
+    assert.deepEqual(pinnedRequest?.verificationTarget, { kind: "stage_pin", pin });
     assert.equal(matchingBatch.workspaceFingerprint, pin.workspaceFingerprint);
     assert.deepEqual(matchingBatch.generation, {
       generationId: pin.generationId,
@@ -463,6 +452,135 @@ test("Reviewer는 Builder generation과 logical workspace를 runner 요청에 pi
     });
     assert.equal(mismatchedReceiptBatch.outcome, "error");
     assert.equal(mismatchedReceiptBatch.controlProfileReceipt, null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Worker는 resolved verification target의 downgrade·pin 불일치·current-stage workspace 대체를 fail-closed 한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-resolved-target-"));
+  const workspace = await ensureWorkspaceReference({ rootKey: "test", relativePath: "workspace" }, { test: root });
+  const pin: RunnerGenerationPin = {
+    generationId: "00000000-0000-4000-8000-000000000304",
+    contentSha256: sha256("resolved-target-builder-content"),
+    stageFormatVersion: 1,
+    workspace: { rootKey: "test", relativePath: "workspace" },
+    workspaceFingerprint: sha256("resolved-target-builder-workspace")
+  };
+  const pinnedMismatchRunner = runnerWithBatch(async (input) => {
+    if (input.verificationTarget.kind !== "stage_pin") throw new Error("stage pin target이 필요합니다.");
+    const criterion = input.criteria[0]!;
+    const substitutedPin: RunnerGenerationPin = {
+      ...input.verificationTarget.pin,
+      generationId: "00000000-0000-4000-8000-000000000305",
+      contentSha256: sha256("substituted-stage-content")
+    };
+    const substitutedGeneration = runnerGenerationFromPin(substitutedPin);
+    return batchResult(input, [{
+      criterionId: criterion.criterionId,
+      verifierKey: criterion.verifierKey,
+      verifierDefinitionDigest: criterion.verifierDefinitionDigest,
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 1,
+      stdoutSha256: emptyHash,
+      stderrSha256: emptyHash,
+      outputExcerpt: "substituted stage pin",
+      artifact: null
+    }], {
+      workspaceFingerprint: substitutedPin.workspaceFingerprint,
+      generation: substitutedGeneration,
+      resolvedVerificationTarget: { kind: "stage_pin", pin: substitutedPin },
+      controlProfileReceipt: controlProfileReceipt(substitutedPin.workspaceFingerprint, substitutedGeneration)
+    });
+  });
+  const currentWorkspaceSubstitutionRunner = runnerWithBatch(async (input) => {
+    if (input.verificationTarget.kind !== "current_stage") throw new Error("current stage target이 필요합니다.");
+    const criterion = input.criteria[0]!;
+    const substitutedPin: RunnerGenerationPin = {
+      generationId: "00000000-0000-4000-8000-000000000306",
+      contentSha256: sha256("substituted-current-stage-content"),
+      stageFormatVersion: 1,
+      workspace: { rootKey: "test", relativePath: "different-workspace" },
+      workspaceFingerprint: sha256("substituted-current-stage-workspace")
+    };
+    const substitutedGeneration = runnerGenerationFromPin(substitutedPin);
+    return batchResult(input, [{
+      criterionId: criterion.criterionId,
+      verifierKey: criterion.verifierKey,
+      verifierDefinitionDigest: criterion.verifierDefinitionDigest,
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 1,
+      stdoutSha256: emptyHash,
+      stderrSha256: emptyHash,
+      outputExcerpt: "substituted current stage workspace",
+      artifact: null
+    }], {
+      workspaceFingerprint: substitutedPin.workspaceFingerprint,
+      generation: substitutedGeneration,
+      resolvedVerificationTarget: { kind: "stage_pin", pin: substitutedPin },
+      controlProfileReceipt: controlProfileReceipt(substitutedPin.workspaceFingerprint, substitutedGeneration)
+    });
+  });
+  const candidateDowngradeRunner = runnerWithBatch(async (input) => {
+    if (input.verificationTarget.kind !== "stage_pin") throw new Error("stage pin target이 필요합니다.");
+    const criterion = input.criteria[0]!;
+    const candidateGenerationId = "00000000-0000-4000-8000-000000000307";
+    const candidatePin: CandidateGenerationPin = {
+      executionId: candidateGenerationId,
+      binding: {
+        issueId: "00000000-0000-4000-8000-000000000308",
+        heartbeatRunId: "00000000-0000-4000-8000-000000000309",
+        executionContractRevision: 1,
+        executionContractDigest: sha256("candidate-downgrade-contract")
+      },
+      inputGeneration: input.verificationTarget.pin,
+      workspace: input.verificationTarget.pin.workspace,
+      scopeSha256: sha256("candidate-downgrade-scope"),
+      generation: {
+        generationId: candidateGenerationId,
+        contentSha256: sha256("candidate-downgrade-content"),
+        stageFormatVersion: 1
+      },
+      workspaceFingerprint: sha256("candidate-downgrade-workspace"),
+      changeManifestSha256: sha256("candidate-downgrade-changes"),
+      manifestSha256: sha256("candidate-downgrade-manifest")
+    };
+    return batchResult(input, [{
+      criterionId: criterion.criterionId,
+      verifierKey: criterion.verifierKey,
+      verifierDefinitionDigest: criterion.verifierDefinitionDigest,
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 1,
+      stdoutSha256: emptyHash,
+      stderrSha256: emptyHash,
+      outputExcerpt: "candidate target substituted for stage pin",
+      artifact: null
+    }], {
+      workspaceFingerprint: candidatePin.workspaceFingerprint,
+      generation: candidatePin.generation,
+      resolvedVerificationTarget: { kind: "candidate", pin: candidatePin },
+      controlProfileReceipt: controlProfileReceipt(candidatePin.workspaceFingerprint, candidatePin.generation)
+    });
+  });
+  try {
+    const criteria = criteriaFromInput([{ id: "npm-test", description: "resolved target은 요청한 source evidence에 정확히 결속된다.", verifierKey: "npm.test.v1", verifierConfig: {} }]);
+    const pinnedBatch = await evaluateVerificationBatch({ criteria, workspace, pinnedGeneration: pin, runnerClient: pinnedMismatchRunner });
+    assert.equal(pinnedBatch.outcome, "error");
+    assert.equal(pinnedBatch.generation, null);
+    assert.match(pinnedBatch.results[0]?.outputExcerpt ?? "", /resolved target이 Reviewer가 pin한 Builder stage generation/);
+
+    const currentBatch = await evaluateVerificationBatch({ criteria, workspace, runnerClient: currentWorkspaceSubstitutionRunner });
+    assert.equal(currentBatch.outcome, "error");
+    assert.equal(currentBatch.generation, null);
+    assert.match(currentBatch.results[0]?.outputExcerpt ?? "", /current stage target이 같은 logical workspace/);
+
+    const downgradedBatch = await evaluateVerificationBatch({ criteria, workspace, pinnedGeneration: pin, runnerClient: candidateDowngradeRunner });
+    assert.equal(downgradedBatch.outcome, "error");
+    assert.equal(downgradedBatch.generation, null);
+    assert.match(downgradedBatch.results[0]?.outputExcerpt ?? "", /resolved target이 Reviewer가 pin한 Builder stage generation/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -507,7 +625,7 @@ test("workspace.file verifier는 Worker가 artifact manifest를 만들지 않고
     const batch = await evaluateVerificationBatch({ criteria, workspace, runnerClient: runner });
     assert.equal(batch.outcome, "passed");
     assert.equal(runner.verificationBatchRequests.length, 1);
-    assert.deepEqual(runner.verificationBatchRequests[0]?.workspace, { rootKey: "test", relativePath: "workspace" });
+    assert.deepEqual(runner.verificationBatchRequests[0]?.verificationTarget, { kind: "current_stage", workspace: { rootKey: "test", relativePath: "workspace" } });
     const requestCriterion = runner.verificationBatchRequests[0]?.criteria[0];
     assert.equal(requestCriterion?.verifierKey, "workspace.file.v1");
     if (!requestCriterion || requestCriterion.verifierKey !== "workspace.file.v1") assert.fail("workspace.file criterion이 필요합니다.");
@@ -625,22 +743,13 @@ function batchResult(input: RunnerVerificationBatchRequest, results: readonly Re
     return artifact !== null && typeof artifact === "object" ? [artifact] : [];
   }).sort((left, right) => String((left as { relativePath?: unknown }).relativePath ?? "").localeCompare(String((right as { relativePath?: unknown }).relativePath ?? "")));
   const startedAt = new Date().toISOString();
-  const workspaceFingerprint = input.pinnedGeneration?.workspaceFingerprint ?? sha256(`test-runner-stage:${input.workspace.rootKey}:${input.workspace.relativePath}`);
-  const generation = input.pinnedGeneration
-    ? {
-      generationId: input.pinnedGeneration.generationId,
-      contentSha256: input.pinnedGeneration.contentSha256,
-      stageFormatVersion: input.pinnedGeneration.stageFormatVersion
-    }
-    : {
-      generationId: "00000000-0000-4000-8000-000000000202",
-      contentSha256: sha256(`test-runner-generation:${input.workspace.rootKey}:${input.workspace.relativePath}`),
-      stageFormatVersion: 1
-    };
+  const target = verificationTargetFixture(input, "test-runner", "00000000-0000-4000-8000-000000000202");
+  const { workspaceFingerprint, generation, resolvedVerificationTarget } = target;
   return runnerVerificationBatchResultSchema.parse({
     requestId: input.requestId,
     registryDigest: VERIFIER_REGISTRY_DIGEST,
     criteriaContractDigest: input.criteriaContractDigest,
+    resolvedVerificationTarget,
     workspaceFingerprint,
     generation,
     controlProfile: testControlProfile,
@@ -653,6 +762,53 @@ function batchResult(input: RunnerVerificationBatchRequest, results: readonly Re
     results,
     ...overrides
   });
+}
+
+function verificationTargetFixture(
+  input: RunnerVerificationBatchRequest,
+  source: string,
+  currentGenerationId: string
+): {
+  workspaceFingerprint: string;
+  generation: { generationId: string; contentSha256: string; stageFormatVersion: 1 };
+  resolvedVerificationTarget: RunnerResolvedVerificationTarget;
+} {
+  const target = input.verificationTarget;
+  if (target.kind === "stage_pin") {
+    const generation = runnerGenerationFromPin(target.pin);
+    return {
+      workspaceFingerprint: target.pin.workspaceFingerprint,
+      generation,
+      resolvedVerificationTarget: { kind: "stage_pin", pin: target.pin }
+    };
+  }
+  if (target.kind === "candidate") {
+    return {
+      workspaceFingerprint: target.pin.workspaceFingerprint,
+      generation: target.pin.generation,
+      resolvedVerificationTarget: { kind: "candidate", pin: target.pin }
+    };
+  }
+  const workspaceFingerprint = sha256(`${source}-stage:${target.workspace.rootKey}:${target.workspace.relativePath}`);
+  const generation = {
+    generationId: currentGenerationId,
+    contentSha256: sha256(`${source}-generation:${target.workspace.rootKey}:${target.workspace.relativePath}`),
+    stageFormatVersion: 1 as const
+  };
+  const pin: RunnerGenerationPin = { ...generation, workspace: target.workspace, workspaceFingerprint };
+  return {
+    workspaceFingerprint,
+    generation,
+    resolvedVerificationTarget: { kind: "stage_pin", pin }
+  };
+}
+
+function runnerGenerationFromPin(pin: RunnerGenerationPin): { generationId: string; contentSha256: string; stageFormatVersion: 1 } {
+  return {
+    generationId: pin.generationId,
+    contentSha256: pin.contentSha256,
+    stageFormatVersion: pin.stageFormatVersion
+  };
 }
 
 test("사용 불가능한 runner는 command verifier를 error로 기록하고 local script를 실행하지 않는다", async () => {

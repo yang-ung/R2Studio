@@ -285,5 +285,22 @@ async function createFixture(): Promise<CandidateFixture> {
 }
 
 async function cleanupFixture(fixture: CandidateFixture): Promise<void> {
+  // sealed candidate는 job mount에서 읽기만 허용하므로 test process가 만든 tree도 먼저
+  // owner-writable로 복구해야 macOS/Linux 모두에서 fixture cleanup을 재현할 수 있다.
+  await makeTreeOwnerWritable(fixture.candidateRoot);
   await rm(fixture.root, { recursive: true, force: true });
+}
+
+async function makeTreeOwnerWritable(path: string): Promise<void> {
+  const details = await lstat(path).catch(() => undefined);
+  if (!details) return;
+  // chmod는 symlink 대상 권한을 바꾸므로 fixture 밖 링크를 절대 따라가지 않는다.
+  if (details.isSymbolicLink()) return;
+  if (!details.isDirectory()) {
+    await chmod(path, 0o600).catch(() => undefined);
+    return;
+  }
+  await chmod(path, 0o700).catch(() => undefined);
+  const entries = await readdir(path).catch(() => [] as string[]);
+  await Promise.all(entries.map((entry) => makeTreeOwnerWritable(join(path, entry))));
 }

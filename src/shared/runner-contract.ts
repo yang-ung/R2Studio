@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { artifactManifestEntrySchema, relativeArtifactPathSchema } from "./verifier-artifact.js";
 import { runnerGenerationPinSchema, runnerGenerationSchema, runnerWorkspaceReferenceSchema, type RunnerWorkspaceReference } from "./runner-generation.js";
+import { candidateGenerationPinSchema } from "./candidate-generation.js";
 
 export const isolatedRunnerOperations = ["codex", "command_verifier", "workspace_file_verifier", "verification_batch"] as const;
 export type IsolatedRunnerOperation = (typeof isolatedRunnerOperations)[number];
@@ -40,7 +41,6 @@ export interface RunnerWorkspaceFileVerifierRequest {
 const commandVerifierKeys = ["npm.typecheck.v1", "npm.test.v1", "npm.build.v1"] as const;
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 const criterionIdSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
-const workspaceReferenceSchema = runnerWorkspaceReferenceSchema;
 const verificationBatchRequestIdSchema = z.string().uuid();
 const commandVerificationBatchCriterionSchema = z.object({
   criterionId: criterionIdSchema,
@@ -73,11 +73,42 @@ export const runnerControlProfileSchema = z.object({
 
 export type RunnerControlProfile = z.infer<typeof runnerControlProfileSchema>;
 
+/** source current, historical source, sealed candidate를 같은 generation 값으로 평탄화하지 않는다. */
+export const runnerVerificationTargetSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("current_stage"),
+    workspace: runnerWorkspaceReferenceSchema
+  }).strict(),
+  z.object({
+    kind: z.literal("stage_pin"),
+    pin: runnerGenerationPinSchema
+  }).strict(),
+  z.object({
+    kind: z.literal("candidate"),
+    pin: candidateGenerationPinSchema
+  }).strict()
+]);
+
+export type RunnerVerificationTarget = z.infer<typeof runnerVerificationTargetSchema>;
+
+/** current pointer는 batch 시작 시 historical stage pin으로 해석해 response에 고정한다. */
+export const runnerResolvedVerificationTargetSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("stage_pin"),
+    pin: runnerGenerationPinSchema
+  }).strict(),
+  z.object({
+    kind: z.literal("candidate"),
+    pin: candidateGenerationPinSchema
+  }).strict()
+]);
+
+export type RunnerResolvedVerificationTarget = z.infer<typeof runnerResolvedVerificationTargetSchema>;
+
 export const runnerVerificationBatchRequestSchema = z.object({
   requestId: verificationBatchRequestIdSchema,
   criteriaContractDigest: sha256Schema,
-  workspace: workspaceReferenceSchema,
-  pinnedGeneration: runnerGenerationPinSchema.optional(),
+  verificationTarget: runnerVerificationTargetSchema,
   criteria: z.array(runnerVerificationBatchCriterionSchema).min(1).max(30)
 }).strict().superRefine((value, context) => {
   const ids = value.criteria.map((criterion) => criterion.criterionId);
@@ -173,6 +204,7 @@ export const runnerVerificationBatchResultSchema = z.object({
   requestId: verificationBatchRequestIdSchema,
   registryDigest: sha256Schema,
   criteriaContractDigest: sha256Schema,
+  resolvedVerificationTarget: runnerResolvedVerificationTargetSchema,
   workspaceFingerprint: sha256Schema,
   generation: runnerGenerationSchema,
   controlProfile: runnerControlProfileSchema,

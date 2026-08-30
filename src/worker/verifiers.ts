@@ -3,8 +3,8 @@ import { z } from "zod";
 import { createRunnerClientFromEnvironment, parseRunnerVerificationBatchResult, type RunnerClient } from "./runner-client.js";
 import { redactText } from "../shared/redaction.js";
 import { relativeArtifactPathSchema, type ArtifactManifestEntry as SharedArtifactManifestEntry } from "../shared/verifier-artifact.js";
-import { sameRunnerGeneration, type RunnerGeneration, type RunnerGenerationPin } from "../shared/runner-generation.js";
-import type { RunnerControlProfile, RunnerControlProfileReceipt, RunnerVerificationBatchCriterion, RunnerVerificationBatchCriterionResult, RunnerWorkspaceReference } from "../shared/runner-contract.js";
+import { sameRunnerGeneration, sameRunnerWorkspaceReference, type RunnerGeneration, type RunnerGenerationPin } from "../shared/runner-generation.js";
+import type { RunnerControlProfile, RunnerControlProfileReceipt, RunnerResolvedVerificationTarget, RunnerVerificationBatchCriterion, RunnerVerificationBatchCriterionResult, RunnerVerificationTarget, RunnerWorkspaceReference } from "../shared/runner-contract.js";
 import {
   VERIFIER_REGISTRY_DIGEST,
   getVerifierDefinition,
@@ -70,6 +70,12 @@ export type ArtifactManifestEntry = SharedArtifactManifestEntry;
 export type VerificationOutcome = "pass" | "fail" | "timeout" | "error" | "configuration_error";
 export type VerificationBatchOutcome = "passed" | "failed" | "timed_out" | "error" | "configuration_error";
 
+/**
+ * Worker의 기존 API는 source stage만 평가한다. candidate target은 P0-4b.2에서
+ * DB producer binding을 검증한 뒤에만 이 경로로 연결할 수 있으므로 여기서는 만들지 않는다.
+ */
+type WorkerVerificationTarget = Extract<RunnerVerificationTarget, { kind: "current_stage" | "stage_pin" }>;
+
 export interface VerificationResult {
   criterionId: string;
   verifierKey: string;
@@ -123,6 +129,9 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
   // test/runtime callers가 확장된 workspace 객체를 넘겨도 root/path 같은 raw metadata가
   // runner transport에 섞이지 않게 계약 필드만 새 DTO로 축소한다.
   const workspace = input.workspace ? { rootKey: input.workspace.rootKey, relativePath: input.workspace.relativePath } : null;
+  const verificationTarget = workspace && isPinnedGenerationWorkspaceCompatible(workspace, input.pinnedGeneration)
+    ? workerVerificationTarget(workspace, input.pinnedGeneration)
+    : null;
   const resultsByCriterionId = new Map<string, VerificationResult>();
   const prepared: Extract<PreparedRunnerCriterion, { kind: "runner" }>[] = [];
   for (const criterion of input.criteria) {
@@ -147,18 +156,17 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
   let artifactManifestSha256 = sha256(stableJson(artifactManifest));
   let startedAt = localStartedAt;
   let finishedAt = new Date();
-  if (prepared.length > 0 && workspace) {
+  if (prepared.length > 0 && workspace && verificationTarget) {
     const requestId = randomUUID();
     try {
       await runnerClient.preflight("verification_batch");
       const response = parseRunnerVerificationBatchResult(await runnerClient.runVerificationBatch({
         requestId,
         criteriaContractDigest: contractDigest,
-        workspace,
-        ...(input.pinnedGeneration ? { pinnedGeneration: input.pinnedGeneration } : {}),
+        verificationTarget,
         criteria: prepared.map((item) => item.request)
       }));
-      validateRunnerBatchResponse(response, requestId, contractDigest, prepared, input.pinnedGeneration, input.pinnedControlProfile);
+      validateRunnerBatchResponse(response, requestId, contractDigest, prepared, verificationTarget, input.pinnedControlProfile);
       workspaceFingerprint = response.workspaceFingerprint;
       generation = response.generation;
       controlProfile = response.controlProfile;
@@ -180,6 +188,12 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
       }
       finishedAt = new Date();
     }
+  } else if (prepared.length > 0 && workspace && !verificationTarget) {
+    const message = "Reviewer가 pin한 generation의 logical workspace가 현재 평가 요청과 일치하지 않습니다.";
+    for (const criterion of prepared) {
+      resultsByCriterionId.set(criterion.criterion.id, resultFromMessage(criterion.criterion.id, criterion.definition.key, criterion.definitionDigest, "error", null, startedAtMs, message));
+    }
+    finishedAt = new Date();
   }
   const results = input.criteria.map((criterion) => resultsByCriterionId.get(criterion.id) ?? resultFromMessage(criterion.id, criterion.verifierKey ?? "unconfigured.v1", verifierDefinitionDigest(criterion.verifierKey ?? "") ?? sha256(criterion.verifierKey ?? "unconfigured.v1"), "error", null, startedAtMs, "verification batch 결과를 만들지 못했습니다."));
   if (artifactManifest.length === 0) {
@@ -285,7 +299,7 @@ function validateRunnerBatchResponse(
   requestId: string,
   contractDigest: string,
   prepared: readonly Extract<PreparedRunnerCriterion, { kind: "runner" }>[],
-  pinnedGeneration: RunnerGenerationPin | undefined,
+  verificationTarget: WorkerVerificationTarget,
   pinnedControlProfile: RunnerControlProfile | undefined
 ): void {
   if (response.requestId !== requestId) throw new Error("runner verification batch requestId가 요청과 일치하지 않습니다.");
@@ -293,9 +307,7 @@ function validateRunnerBatchResponse(
     throw new Error("runner verification batch registry digest가 Worker registry와 일치하지 않습니다.");
   }
   if (response.criteriaContractDigest !== contractDigest) throw new Error("runner verification batch criteria contract digest가 요청과 일치하지 않습니다.");
-  if (pinnedGeneration && (!sameRunnerGeneration(response.generation, pinnedGeneration) || response.workspaceFingerprint !== pinnedGeneration.workspaceFingerprint)) {
-    throw new Error("runner verification batch generation이 Reviewer가 pin한 Builder evidence와 일치하지 않습니다.");
-  }
+  validateResolvedVerificationTarget(response.resolvedVerificationTarget, response.generation, response.workspaceFingerprint, verificationTarget);
   if (pinnedControlProfile && !sameControlProfile(response.controlProfile, pinnedControlProfile)) {
     throw new Error("runner verification batch control-plane profile이 Builder evidence와 일치하지 않습니다.");
   }
@@ -331,6 +343,59 @@ function validateRunnerBatchResponse(
   const expectedManifest = response.results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
   if (!artifactManifestMatches(response.artifactManifest, expectedManifest)) throw new Error("runner verification batch artifact manifest가 result evidence와 일치하지 않습니다.");
   if (response.artifactManifestSha256 !== sha256(stableJson(response.artifactManifest))) throw new Error("runner verification batch artifact manifest digest가 일치하지 않습니다.");
+}
+
+function workerVerificationTarget(workspace: RunnerWorkspaceReference, pinnedGeneration: RunnerGenerationPin | undefined): WorkerVerificationTarget {
+  if (pinnedGeneration) return { kind: "stage_pin", pin: pinnedGeneration };
+  return { kind: "current_stage", workspace };
+}
+
+function isPinnedGenerationWorkspaceCompatible(workspace: RunnerWorkspaceReference, pinnedGeneration: RunnerGenerationPin | undefined): boolean {
+  return !pinnedGeneration || sameRunnerWorkspaceReference(workspace, pinnedGeneration.workspace);
+}
+
+/**
+ * runner가 실제로 읽은 target은 response의 generation/fingerprint와도 일치해야 한다.
+ * 그렇지 않으면 target 태그만 맞춰 다른 bytes를 evidence로 바꾸는 응답을 막을 수 없다.
+ */
+function validateResolvedVerificationTarget(
+  resolvedTarget: RunnerResolvedVerificationTarget,
+  generation: RunnerGeneration,
+  workspaceFingerprint: string,
+  requestedTarget: WorkerVerificationTarget
+): void {
+  const resolvedGeneration = resolvedTarget.kind === "candidate"
+    ? resolvedTarget.pin.generation
+    : resolvedTarget.pin;
+  if (
+    !sameRunnerGeneration(generation, resolvedGeneration)
+    || workspaceFingerprint !== resolvedTarget.pin.workspaceFingerprint
+  ) {
+    throw new Error("runner verification batch resolved target이 반환 generation 또는 workspace fingerprint와 일치하지 않습니다.");
+  }
+
+  if (requestedTarget.kind === "current_stage") {
+    if (
+      resolvedTarget.kind !== "stage_pin"
+      || !sameRunnerWorkspaceReference(resolvedTarget.pin.workspace, requestedTarget.workspace)
+    ) {
+      throw new Error("runner verification batch current stage target이 같은 logical workspace의 historical stage pin으로 해석되지 않았습니다.");
+    }
+    return;
+  }
+
+  if (
+    resolvedTarget.kind !== "stage_pin"
+    || !sameRunnerGenerationPin(resolvedTarget.pin, requestedTarget.pin)
+  ) {
+    throw new Error("runner verification batch resolved target이 Reviewer가 pin한 Builder stage generation과 일치하지 않습니다.");
+  }
+}
+
+function sameRunnerGenerationPin(left: RunnerGenerationPin, right: RunnerGenerationPin): boolean {
+  return sameRunnerGeneration(left, right)
+    && sameRunnerWorkspaceReference(left.workspace, right.workspace)
+    && left.workspaceFingerprint === right.workspaceFingerprint;
 }
 
 function sameControlProfile(left: RunnerControlProfile, right: RunnerControlProfile): boolean {

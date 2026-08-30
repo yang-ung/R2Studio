@@ -13,6 +13,7 @@ import { verifierDefinitionDigest } from "../shared/verifier-registry.js";
 import { fingerprintVerifierWorkspace } from "../shared/verifier-workspace.js";
 import { resolveWorkspaceReference, type WorkspaceRoots } from "../worker/workspace-policy.js";
 import { RunnerRequestError } from "./contracts.js";
+import { resolveTrustedVerifierWorkspace, type ResolvedVerifierWorkspace } from "./verifier-executor.js";
 
 export interface WorkspaceFileVerifierExecutor {
   execute(input: RunnerWorkspaceFileVerifierRequest, executionOptions?: WorkspaceFileVerifierExecutionOptions): Promise<RunnerWorkspaceFileVerifierResult>;
@@ -20,6 +21,8 @@ export interface WorkspaceFileVerifierExecutor {
 
 export interface WorkspaceFileVerifierExecutionOptions {
   workspaceRoots?: WorkspaceRoots;
+  /** verification_batch target resolver가 정한 canonical stage/candidate workspace다. */
+  resolvedWorkspace?: ResolvedVerifierWorkspace;
 }
 
 export interface FixedWorkspaceFileVerifierExecutorOptions {
@@ -42,9 +45,11 @@ export class FixedWorkspaceFileVerifierExecutor implements WorkspaceFileVerifier
     if (!relativeArtifactPathSchema.safeParse(input.artifactPath).success) {
       throw new RunnerRequestError(422, "runner artifactPath가 안전한 상대 경로가 아닙니다.");
     }
-    const workspace = await resolveWorkspaceReference(input.workspace, executionOptions.workspaceRoots ?? this.options.workspaceRoots).catch(() => {
-      throw new RunnerRequestError(422, "runner workspace reference가 허용 root의 실제 디렉터리를 가리키지 않습니다.");
-    });
+    const workspace = executionOptions.resolvedWorkspace
+      ? await resolveTrustedVerifierWorkspace(executionOptions.resolvedWorkspace)
+      : await resolveWorkspaceReference(input.workspace, executionOptions.workspaceRoots ?? this.options.workspaceRoots).catch(() => {
+        throw new RunnerRequestError(422, "runner workspace reference가 허용 root의 실제 디렉터리를 가리키지 않습니다.");
+      });
     const stagedWorkspaceFingerprint = await fingerprintVerifierWorkspace(workspace.path).catch(() => {
       throw new RunnerRequestError(422, "runner workspace fingerprint를 계산할 수 없습니다.");
     });

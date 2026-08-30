@@ -21,6 +21,7 @@ const RUNNER_STAGE_FRESHNESS_SOCKET_ENV = "R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKE
 const RUNNER_STAGE_ROOT_ENV = "R2STUDIO_RUNNER_STAGE_ROOT";
 const RUNNER_DOCKER_SOCKET_ENV = "R2STUDIO_DOCKER_SOCKET_PATH";
 const RUNNER_STAGE_VOLUME_ENV = "R2STUDIO_RUNNER_STAGE_VOLUME";
+const RUNNER_CANDIDATE_VOLUME_ENV = "R2STUDIO_RUNNER_CANDIDATE_VOLUME";
 const RUNNER_SUPERVISOR_ID_ENV = "R2STUDIO_RUNNER_SUPERVISOR_ID";
 const RUNNER_JOB_IMAGE_ENV = "R2STUDIO_RUNNER_JOB_IMAGE";
 const RUNNER_CANDIDATE_ROOT_ENV = "R2STUDIO_RUNNER_CANDIDATE_ROOT";
@@ -46,6 +47,8 @@ async function main(): Promise<void> {
   if (!dockerSocketPath || !isAbsolute(dockerSocketPath)) throw new Error(`${RUNNER_DOCKER_SOCKET_ENV}은 절대 경로여야 합니다.`);
   const stageVolumeName = process.env[RUNNER_STAGE_VOLUME_ENV]?.trim();
   if (!stageVolumeName) throw new Error(`${RUNNER_STAGE_VOLUME_ENV}이 필요합니다.`);
+  const candidateVolumeName = process.env[RUNNER_CANDIDATE_VOLUME_ENV]?.trim();
+  if (!candidateVolumeName) throw new Error(`${RUNNER_CANDIDATE_VOLUME_ENV}이 필요합니다.`);
   const supervisorId = process.env[RUNNER_SUPERVISOR_ID_ENV]?.trim();
   if (!supervisorId) throw new Error(`${RUNNER_SUPERVISOR_ID_ENV}이 필요합니다.`);
   const jobImage = process.env[RUNNER_JOB_IMAGE_ENV]?.trim();
@@ -54,6 +57,7 @@ async function main(): Promise<void> {
     workspaceRoots,
     dockerSocketPath,
     stageVolumeName,
+    candidateVolumeName,
     supervisorId,
     jobImage,
     maxConcurrentJobs,
@@ -65,11 +69,17 @@ async function main(): Promise<void> {
   await executor.recoverOrphans();
   const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots });
   const stageFreshnessValidator = new UnixSocketStageFreshnessValidator({ socketPath: stageFreshnessSocket });
-  const verificationBatchExecutor = new FixedVerificationBatchExecutor({ stageRoot, commandVerifierExecutor: executor, workspaceFileVerifierExecutor, stageFreshnessValidator });
-  // candidate root은 아직 Codex capability를 여는 trigger가 아니다. P0-4a/4b.0에서는
-  // runner가 sealed producer binding을 포함한 candidate primitive를 준비·검사할 volume만 확보한다.
   const candidateWorkspaceManager = new CandidateWorkspaceManager({ stageRoot, candidateRoot });
   await candidateWorkspaceManager.assertAvailable();
+  const verificationBatchExecutor = new FixedVerificationBatchExecutor({
+    stageRoot,
+    stageVolumeName,
+    candidateVolumeName,
+    candidateWorkspaceManager,
+    commandVerifierExecutor: executor,
+    workspaceFileVerifierExecutor,
+    stageFreshnessValidator
+  });
   const app = createRunnerApp({
     token,
     executor,

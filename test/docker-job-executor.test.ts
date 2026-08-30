@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -20,12 +20,15 @@ import { verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
 import type { RunnerCommandVerifierRequest } from "../src/shared/runner-contract.js";
 
 const generationId = "00000000-0000-4000-8000-000000000701";
+const candidateExecutionId = "00000000-0000-4000-8000-000000000703";
 const contentSha256 = "a".repeat(64);
 const emptyHash = createHash("sha256").update("").digest("hex");
 const supervisorId = "test-deployment";
+const stageVolumeName = "r2studio_runner_workspace_stage";
+const candidateVolumeName = "r2studio_runner_candidate_workspace";
 
 class RecordingSandbox implements DockerJobSandbox {
-  public readonly availability: Array<{ imageReference: string; stageVolumeName: string }> = [];
+  public readonly availability: Array<{ imageReference: string; inputVolumeNames: string[] }> = [];
   public readonly jobs: DockerJobSpec[] = [];
   public result: DockerJobSandboxResult = {
     exitCode: 0,
@@ -38,8 +41,8 @@ class RecordingSandbox implements DockerJobSandbox {
   public failure: Error | undefined;
   public shutdownCalls = 0;
 
-  public async assertAvailable(imageReference: string, stageVolumeName: string): Promise<void> {
-    this.availability.push({ imageReference, stageVolumeName });
+  public async assertAvailable(imageReference: string, inputVolumeNames: readonly string[]): Promise<void> {
+    this.availability.push({ imageReference, inputVolumeNames: [...inputVolumeNames] });
   }
 
   public async execute(spec: DockerJobSpec): Promise<DockerJobSandboxResult> {
@@ -59,7 +62,8 @@ test("Docker supervisor는 selected generation workspace만 read-only job spec�
   const executor = new DockerCommandVerifierExecutor({
     workspaceRoots: fixture.workspaceRoots,
     dockerSocketPath: "/var/run/docker.sock",
-    stageVolumeName: "r2studio_runner_workspace_stage",
+    stageVolumeName,
+    candidateVolumeName,
     supervisorId,
     jobImage: "r2studio-runner-job:latest",
     maxConcurrentJobs: 1,
@@ -79,23 +83,69 @@ test("Docker supervisor는 selected generation workspace만 read-only job spec�
     });
     assert.equal(result.outcome, "pass");
     assert.equal(result.exitCode, 0);
-    assert.deepEqual(sandbox.availability, [{ imageReference: "r2studio-runner-job:latest", stageVolumeName: "r2studio_runner_workspace_stage" }]);
+    assert.deepEqual(sandbox.availability, [{ imageReference: "r2studio-runner-job:latest", inputVolumeNames: [stageVolumeName, candidateVolumeName] }]);
     assert.equal(sandbox.jobs.length, 1);
     const job = sandbox.jobs[0];
     assert.equal(job?.workspaceSubpath, `generations/${generationId}/projects/default`);
     assert.deepEqual(job?.command, ["/app/src/runner/verifier-watchdog.sh", "125", "5", "/usr/local/bin/node", "--import", "/app/node_modules/tsx/dist/loader.mjs", "/app/src/runner/verifier-harness.ts", "typecheck"]);
-    assert.equal(job?.stageVolumeName, "r2studio_runner_workspace_stage");
-    assert.equal(job?.sandboxScope, dockerSandboxScope("r2studio_runner_workspace_stage", supervisorId));
+    assert.equal(job?.inputVolumeName, stageVolumeName);
+    assert.equal(job?.sandboxScope, dockerSandboxScope(stageVolumeName, candidateVolumeName, supervisorId));
   } finally {
     await fixture.cleanup();
   }
 });
 
-test("Docker sandbox scope는 같은 stage volume에서도 deployment supervisor를 분리한다", () => {
-  const sharedVolume = "r2studio_runner_workspace_stage";
-  assert.equal(dockerSandboxScope(sharedVolume, "deployment-a"), dockerSandboxScope(sharedVolume, "deployment-a"));
-  assert.notEqual(dockerSandboxScope(sharedVolume, "deployment-a"), dockerSandboxScope(sharedVolume, "deployment-b"));
-  assert.notEqual(dockerSandboxScope(sharedVolume, "deployment-a"), dockerSandboxScope("other_runner_workspace_stage", "deployment-a"));
+test("Docker supervisor는 sealed candidate workspace만 candidate volume subpath로 read-only 전달한다", async () => {
+  const fixture = await createStageFixture();
+  const sandbox = new RecordingSandbox();
+  const executor = new DockerCommandVerifierExecutor({
+    workspaceRoots: fixture.workspaceRoots,
+    dockerSocketPath: "/var/run/docker.sock",
+    stageVolumeName,
+    candidateVolumeName,
+    supervisorId,
+    jobImage: "r2studio-runner-job:latest",
+    maxConcurrentJobs: 1,
+    maxTimeoutMs: 300_000,
+    sandbox
+  });
+  try {
+    const result = await executor.execute(commandRequest(fixture.candidateWorkspaceFingerprint), {
+      resolvedWorkspace: {
+        path: fixture.candidateWorkspace,
+        inputVolumeName: candidateVolumeName,
+        inputVolumeSubpath: `candidates/${candidateExecutionId}/workspace`
+      }
+    });
+    assert.equal(result.outcome, "pass");
+    assert.equal(result.exitCode, 0);
+    assert.equal(sandbox.jobs.length, 1);
+    const job = sandbox.jobs[0];
+    assert.equal(job?.inputVolumeName, candidateVolumeName);
+    assert.equal(job?.workspaceSubpath, `candidates/${candidateExecutionId}/workspace`);
+    assert.equal(job?.sandboxScope, dockerSandboxScope(stageVolumeName, candidateVolumeName, supervisorId));
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("Docker sandbox scope는 stage·candidate volume 및 deployment supervisor를 함께 분리한다", () => {
+  assert.equal(
+    dockerSandboxScope(stageVolumeName, candidateVolumeName, "deployment-a"),
+    dockerSandboxScope(stageVolumeName, candidateVolumeName, "deployment-a")
+  );
+  assert.notEqual(
+    dockerSandboxScope(stageVolumeName, candidateVolumeName, "deployment-a"),
+    dockerSandboxScope(stageVolumeName, candidateVolumeName, "deployment-b")
+  );
+  assert.notEqual(
+    dockerSandboxScope(stageVolumeName, candidateVolumeName, "deployment-a"),
+    dockerSandboxScope("other_runner_workspace_stage", candidateVolumeName, "deployment-a")
+  );
+  assert.notEqual(
+    dockerSandboxScope(stageVolumeName, candidateVolumeName, "deployment-a"),
+    dockerSandboxScope(stageVolumeName, "other_runner_candidate_workspace", "deployment-a")
+  );
 });
 
 test("Docker supervisor failure는 PASS로 승격되지 않고 invalid generation은 create 전에 거부된다", async () => {
@@ -105,7 +155,8 @@ test("Docker supervisor failure는 PASS로 승격되지 않고 invalid generatio
   const executor = new DockerCommandVerifierExecutor({
     workspaceRoots: fixture.workspaceRoots,
     dockerSocketPath: "/var/run/docker.sock",
-    stageVolumeName: "r2studio_runner_workspace_stage",
+    stageVolumeName,
+    candidateVolumeName,
     supervisorId,
     jobImage: "r2studio-runner-job:latest",
     maxConcurrentJobs: 1,
@@ -137,7 +188,8 @@ test("Docker supervisor 종료는 sandbox cleanup을 위임한다", async () => 
   const executor = new DockerCommandVerifierExecutor({
     workspaceRoots: {},
     dockerSocketPath: "/var/run/docker.sock",
-    stageVolumeName: "r2studio_runner_workspace_stage",
+    stageVolumeName,
+    candidateVolumeName,
     supervisorId,
     jobImage: "registry.example:5000/r2studio/runner-job@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     maxConcurrentJobs: 1,
@@ -154,7 +206,8 @@ test("Docker supervisor는 종료 중 새 job을 거부하고 이미 시작한 e
   const executor = new DockerCommandVerifierExecutor({
     workspaceRoots: fixture.workspaceRoots,
     dockerSocketPath: "/var/run/docker.sock",
-    stageVolumeName: "r2studio_runner_workspace_stage",
+    stageVolumeName,
+    candidateVolumeName,
     supervisorId,
     jobImage: "r2studio-runner-job:latest",
     maxConcurrentJobs: 1,
@@ -193,8 +246,8 @@ test("Docker create payload와 inspect verifier는 network, privilege, mount dri
   const spec: DockerJobSpec = {
     imageReference: "r2studio-runner-job:latest",
     command: ["/usr/local/bin/node", "--import", "/app/node_modules/tsx/dist/loader.mjs", "/app/src/runner/verifier-harness.ts", "typecheck"],
-    stageVolumeName: "r2studio_runner_workspace_stage",
-    sandboxScope: dockerSandboxScope("r2studio_runner_workspace_stage", supervisorId),
+    inputVolumeName: stageVolumeName,
+    sandboxScope: dockerSandboxScope(stageVolumeName, candidateVolumeName, supervisorId),
     workspaceSubpath: `generations/${generationId}/projects/default`,
     timeoutMs: 120_000,
     jobId: "00000000-0000-4000-8000-000000000702",
@@ -215,7 +268,7 @@ test("Docker create payload와 inspect verifier는 network, privilege, mount dri
   assert.deepEqual(payload.HostConfig.SecurityOpt, ["no-new-privileges:true"]);
   assert.deepEqual(payload.HostConfig.Mounts, [{
     Type: "volume",
-    Source: "r2studio_runner_workspace_stage",
+    Source: stageVolumeName,
     Target: "/input",
     ReadOnly: true,
     VolumeOptions: { NoCopy: true, Subpath: `generations/${generationId}/projects/default` }
@@ -263,18 +316,32 @@ async function createStageFixture(): Promise<{
   stageRoot: string;
   workspaceRoots: { projects: string };
   workspaceFingerprint: string;
+  candidateWorkspace: string;
+  candidateWorkspaceFingerprint: string;
   cleanup: () => Promise<void>;
 }> {
   const root = await mkdtemp(join(tmpdir(), "r2studio-docker-supervisor-"));
   const stageRoot = join(root, "stage");
   const projectsRoot = join(stageRoot, "generations", generationId, "projects");
   const workspace = join(projectsRoot, "default");
-  await mkdir(workspace, { recursive: true });
-  await writeFile(join(workspace, "package.json"), "{\"private\":true}", "utf8");
+  const candidateWorkspacePath = join(root, "candidate", "candidates", candidateExecutionId, "workspace");
+  await Promise.all([
+    mkdir(workspace, { recursive: true }),
+    mkdir(candidateWorkspacePath, { recursive: true })
+  ]);
+  await Promise.all([
+    writeFile(join(workspace, "package.json"), "{\"private\":true}", "utf8"),
+    writeFile(join(candidateWorkspacePath, "package.json"), "{\"private\":true}", "utf8")
+  ]);
+  // trusted resolver는 symlink aliases를 허용하지 않는다. macOS의 /var alias가 fixture를
+  // 우회시키지 않도록 resolver에 전달할 path도 canonical form으로 고정한다.
+  const candidateWorkspace = await realpath(candidateWorkspacePath);
   return {
     stageRoot,
     workspaceRoots: { projects: projectsRoot },
     workspaceFingerprint: await fingerprintVerifierWorkspace(workspace),
+    candidateWorkspace,
+    candidateWorkspaceFingerprint: await fingerprintVerifierWorkspace(candidateWorkspace),
     cleanup: () => rm(root, { recursive: true, force: true })
   };
 }
@@ -310,7 +377,7 @@ function safeInspect(spec: DockerJobSpec, imageId: string): Record<string, unkno
       Labels: {
         "com.r2studio.sandbox": "verifier-v1",
         "com.r2studio.supervisor-scope": spec.sandboxScope,
-        "com.r2studio.supervisor-scope-version": "v2",
+        "com.r2studio.supervisor-scope-version": "v3",
         "com.r2studio.job-id": spec.jobId,
         "com.r2studio.verifier-key": spec.verifierKey
       }
@@ -355,7 +422,7 @@ function safeInspect(spec: DockerJobSpec, imageId: string): Record<string, unkno
       LogConfig: { Type: "json-file", Config: { "max-size": "1m", "max-file": "1" } },
       Mounts: [{
         Type: "volume",
-        Source: spec.stageVolumeName,
+        Source: spec.inputVolumeName,
         Target: "/input",
         ReadOnly: true,
         VolumeOptions: { NoCopy: true, Subpath: spec.workspaceSubpath }
@@ -363,7 +430,7 @@ function safeInspect(spec: DockerJobSpec, imageId: string): Record<string, unkno
     },
     Mounts: [{
       Type: "volume",
-      Name: spec.stageVolumeName,
+      Name: spec.inputVolumeName,
       Destination: "/input",
       RW: false
     }]

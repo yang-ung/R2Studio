@@ -11,6 +11,7 @@ import {
   runnerVerificationBatchResultSchema,
   type RunnerVerificationBatchRequest
 } from "../src/shared/runner-contract.js";
+import { candidateGenerationPinSchema, type CandidateGenerationPin } from "../src/shared/candidate-generation.js";
 import { dockerSandboxScope } from "../src/runner/docker-job-executor.js";
 import { verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
 
@@ -105,7 +106,7 @@ async function main(): Promise<void> {
   await assertDockerAvailable();
   await runPositiveStack();
   await runNegativeStack();
-  console.info("P0-3b.1e actual Docker runner Compose E2E: PASS");
+  console.info("P0-4b.1 actual Docker runner Compose E2E: PASS");
 }
 
 /** Docker daemon 부재를 skip으로 바꾸면 특권 경계 회귀를 숨기므로 명시적으로 실패한다. */
@@ -137,21 +138,25 @@ async function runPositiveStack(): Promise<void> {
     await assertForeignScopeSentinelSurvived(stack);
     await assertLegacyScopeSentinelSurvived(stack);
     const expectedJobImageId = await assertJobImageWiring(stack);
-    await assertCandidateWorkspacePrimitive(stack);
+    const candidatePin = await assertCandidateWorkspacePrimitive(stack);
 
-    const request = verificationBatchRequest({
+    const currentStageRequest = verificationBatchRequest({
       criterionId: "candidate-tests",
       verifierKey: "npm.test.v1"
     });
-    const runningRequest = startRunnerRequest(stack, request, "positive npm.test.v1 batch");
-    const sandbox = await waitForSandbox(stack, runningRequest.wait);
-    assertSandboxInvariants(sandbox, stack.stageVolumeName, stack.supervisorId, expectedJobImageId);
-    await writeArtifact(stack, "positive-sandbox-inspect.json", JSON.stringify(sandbox, null, 2));
+    const currentStageRunningRequest = startRunnerRequest(stack, currentStageRequest, "positive current-stage npm.test.v1 batch");
+    const currentStageSandbox = await waitForSandbox(stack, currentStageRunningRequest.wait, stack.stageVolumeName);
+    assertSandboxInvariants(currentStageSandbox, stack, stack.stageVolumeName, undefined, expectedJobImageId);
+    await writeArtifact(stack, "positive-current-stage-sandbox-inspect.json", JSON.stringify(currentStageSandbox, null, 2));
 
-    const response = await parseRunnerResponse(await runningRequest.wait);
-    assert.equal(response.status, 200, "positive runner batch는 HTTP 200이어야 합니다.");
-    const body = asRecord(response.body, "positive runner batch response body");
+    const response = await parseRunnerResponse(await currentStageRunningRequest.wait);
+    assert.equal(response.status, 200, "positive current-stage runner batch는 HTTP 200이어야 합니다.");
+    const body = asRecord(response.body, "positive current-stage runner batch response body");
     const result = runnerVerificationBatchResultSchema.parse(body.result);
+    if (result.resolvedVerificationTarget.kind !== "stage_pin") {
+      throw new Error("current-stage batch는 response에 resolved stage_pin을 고정해야 합니다.");
+    }
+    const stagePin = result.resolvedVerificationTarget.pin;
     assert.equal(result.controlProfileReceipt.verifierKey, "npm.typecheck.v1");
     assert.equal(result.controlProfileReceipt.result.outcome, "pass");
     assert.equal(result.controlProfileReceipt.result.exitCode, 0);
@@ -161,7 +166,77 @@ async function runPositiveStack(): Promise<void> {
     assert.equal(result.results[0]?.verifierKey, "npm.test.v1");
     assert.equal(result.results[0]?.outcome, "pass");
     assert.equal(result.results[0]?.exitCode, 0);
-    await writeArtifact(stack, "positive-batch-response.json", JSON.stringify(response.body, null, 2));
+    await writeArtifact(stack, "positive-current-stage-batch-response.json", JSON.stringify(response.body, null, 2));
+
+    await waitForNoSandbox(stack);
+
+    const stagePinRequest = verificationBatchRequest({
+      criterionId: "historical-stage-tests",
+      verifierKey: "npm.test.v1",
+      verificationTarget: { kind: "stage_pin", pin: stagePin }
+    });
+    const stagePinRunningRequest = startRunnerRequest(stack, stagePinRequest, "positive historical-stage npm.test.v1 batch");
+    const stagePinSandbox = await waitForSandbox(stack, stagePinRunningRequest.wait, stack.stageVolumeName);
+    assertSandboxInvariants(
+      stagePinSandbox,
+      stack,
+      stack.stageVolumeName,
+      `generations/${stagePin.generationId}/projects/default`,
+      expectedJobImageId
+    );
+    await writeArtifact(stack, "positive-stage-pin-sandbox-inspect.json", JSON.stringify(stagePinSandbox, null, 2));
+
+    const stagePinResponse = await parseRunnerResponse(await stagePinRunningRequest.wait);
+    assert.equal(stagePinResponse.status, 200, "positive historical-stage runner batch는 HTTP 200이어야 합니다.");
+    const stagePinBody = asRecord(stagePinResponse.body, "positive historical-stage runner batch response body");
+    const stagePinResult = runnerVerificationBatchResultSchema.parse(stagePinBody.result);
+    assert.deepEqual(stagePinResult.resolvedVerificationTarget, { kind: "stage_pin", pin: stagePin });
+    assert.equal(stagePinResult.workspaceFingerprint, stagePin.workspaceFingerprint);
+    assert.equal(stagePinResult.generation.generationId, stagePin.generationId);
+    assert.equal(stagePinResult.generation.contentSha256, stagePin.contentSha256);
+    assert.equal(stagePinResult.generation.stageFormatVersion, stagePin.stageFormatVersion);
+    assert.equal(stagePinResult.controlProfileReceipt.workspaceFingerprint, stagePin.workspaceFingerprint);
+    assert.deepEqual(stagePinResult.controlProfileReceipt.generation, stagePinResult.generation);
+    assert.equal(stagePinResult.results.length, 1);
+    assert.equal(stagePinResult.results[0]?.verifierKey, "npm.test.v1");
+    assert.equal(stagePinResult.results[0]?.outcome, "pass");
+    assert.equal(stagePinResult.results[0]?.exitCode, 0);
+    await writeArtifact(stack, "positive-stage-pin-batch-response.json", JSON.stringify(stagePinResponse.body, null, 2));
+
+    await waitForNoSandbox(stack);
+
+    const candidateRequest = verificationBatchRequest({
+      criterionId: "sealed-candidate-tests",
+      verifierKey: "npm.test.v1",
+      verificationTarget: { kind: "candidate", pin: candidatePin }
+    });
+    const candidateRunningRequest = startRunnerRequest(stack, candidateRequest, "positive sealed-candidate npm.test.v1 batch");
+    const candidateSandbox = await waitForSandbox(stack, candidateRunningRequest.wait, stack.candidateVolumeName);
+    assertSandboxInvariants(
+      candidateSandbox,
+      stack,
+      stack.candidateVolumeName,
+      `candidates/${candidatePin.executionId}/workspace`,
+      expectedJobImageId
+    );
+    await writeArtifact(stack, "positive-candidate-sandbox-inspect.json", JSON.stringify(candidateSandbox, null, 2));
+
+    const candidateResponse = await parseRunnerResponse(await candidateRunningRequest.wait);
+    // candidate baseline이 fail-closed하면 sandbox는 이미 cleanup되어 Docker log를 다시 읽을
+    // 수 없다. HTTP evidence를 assertion 전에 남겨야 실패 원인을 재현 없이 판정할 수 있다.
+    await writeArtifact(stack, "positive-candidate-batch-response.json", JSON.stringify(candidateResponse.body, null, 2));
+    assert.equal(candidateResponse.status, 200, "positive sealed-candidate runner batch는 HTTP 200이어야 합니다.");
+    const candidateBody = asRecord(candidateResponse.body, "positive sealed-candidate runner batch response body");
+    const candidateResult = runnerVerificationBatchResultSchema.parse(candidateBody.result);
+    assert.deepEqual(candidateResult.resolvedVerificationTarget, { kind: "candidate", pin: candidatePin });
+    assert.equal(candidateResult.workspaceFingerprint, candidatePin.workspaceFingerprint);
+    assert.deepEqual(candidateResult.generation, candidatePin.generation);
+    assert.equal(candidateResult.controlProfileReceipt.workspaceFingerprint, candidatePin.workspaceFingerprint);
+    assert.deepEqual(candidateResult.controlProfileReceipt.generation, candidatePin.generation);
+    assert.equal(candidateResult.results.length, 1);
+    assert.equal(candidateResult.results[0]?.verifierKey, "npm.test.v1");
+    assert.equal(candidateResult.results[0]?.outcome, "pass");
+    assert.equal(candidateResult.results[0]?.exitCode, 0);
 
     await waitForNoSandbox(stack);
   } catch (error: unknown) {
@@ -294,17 +369,17 @@ async function createOrphanSentinels(stack: E2eStack): Promise<void> {
   const foreignSandboxName = `r2studio-verifier-${randomUUID()}`;
   const legacySandboxName = `r2studio-verifier-${randomUUID()}`;
   const foreignSupervisorId = `foreign-${randomUUID()}`;
-  await createOrphanSentinel(stack, ownedSandboxName, dockerSandboxScope(stack.stageVolumeName, stack.supervisorId), "same-scope orphan sentinel create");
-  await createOrphanSentinel(stack, foreignSandboxName, dockerSandboxScope(stack.stageVolumeName, foreignSupervisorId), "foreign-scope orphan sentinel create");
-  // v1은 scope-version label이 없었다. 같은 scope value를 의도적으로 붙여 version filter가
-  // 빠져도 테스트가 통과하지 않게 한다.
-  await createOrphanSentinel(stack, legacySandboxName, dockerSandboxScope(stack.stageVolumeName, stack.supervisorId), "legacy-scope orphan sentinel create", null);
+  await createOrphanSentinel(stack, ownedSandboxName, dockerSandboxScope(stack.stageVolumeName, stack.candidateVolumeName, stack.supervisorId), "same-scope orphan sentinel create");
+  await createOrphanSentinel(stack, foreignSandboxName, dockerSandboxScope(stack.stageVolumeName, stack.candidateVolumeName, foreignSupervisorId), "foreign-scope orphan sentinel create");
+  // legacy job은 scope-version label이 없었다. 같은 scope value를 의도적으로 붙여 version
+  // filter가 빠져도 테스트가 통과하지 않게 한다.
+  await createOrphanSentinel(stack, legacySandboxName, dockerSandboxScope(stack.stageVolumeName, stack.candidateVolumeName, stack.supervisorId), "legacy-scope orphan sentinel create", null);
   stack.ownedSandboxName = ownedSandboxName;
   stack.foreignSandboxName = foreignSandboxName;
   stack.legacySandboxName = legacySandboxName;
 }
 
-async function createOrphanSentinel(stack: E2eStack, name: string, scope: string, label: string, scopeVersion: "v2" | null = "v2"): Promise<void> {
+async function createOrphanSentinel(stack: E2eStack, name: string, scope: string, label: string, scopeVersion: "v3" | null = "v3"): Promise<void> {
   const argumentsForCreate = [
     "create",
     "--name",
@@ -384,6 +459,7 @@ function verificationBatchRequest(input: {
   criterionId: string;
   verifierKey: "npm.test.v1" | "workspace.file.v1";
   artifactPath?: string;
+  verificationTarget?: RunnerVerificationBatchRequest["verificationTarget"];
 }): RunnerVerificationBatchRequest {
   const definitionDigest = verifierDefinitionDigest(input.verifierKey);
   if (!definitionDigest) throw new Error(`E2E verifier registry에 ${input.verifierKey}가 없습니다.`);
@@ -402,7 +478,10 @@ function verificationBatchRequest(input: {
   return {
     requestId: randomUUID(),
     criteriaContractDigest: sha256(`runner-compose-e2e:${input.criterionId}:${randomUUID()}`),
-    workspace: { rootKey: "projects", relativePath: "default" },
+    verificationTarget: input.verificationTarget ?? {
+      kind: "current_stage",
+      workspace: { rootKey: "projects", relativePath: "default" }
+    },
     criteria: [criterion]
   };
 }
@@ -456,7 +535,7 @@ async function parseRunnerResponse(result: CommandResult): Promise<RunnerHttpRes
   }
 }
 
-async function waitForSandbox(stack: E2eStack, completion: Promise<CommandResult>): Promise<DockerInspect> {
+async function waitForSandbox(stack: E2eStack, completion: Promise<CommandResult>, inputVolumeName: string): Promise<DockerInspect> {
   const deadline = Date.now() + sandboxDiscoveryTimeoutMs;
   let completed: CommandResult | undefined;
   let completionFailure: string | undefined;
@@ -465,7 +544,7 @@ async function waitForSandbox(stack: E2eStack, completion: Promise<CommandResult
     (error: unknown) => { completionFailure = error instanceof Error ? error.message : String(error); }
   );
   while (Date.now() < deadline) {
-    const inspect = await findStackSandbox(stack);
+    const inspect = await findStackSandbox(stack, inputVolumeName);
     if (inspect) return inspect;
     if (completionFailure) throw new Error(`positive runner batch가 sandbox 관찰 전 실패했습니다: ${completionFailure}`);
     if (completed) {
@@ -507,13 +586,14 @@ async function assertJobImageWiring(stack: E2eStack): Promise<string> {
   assert.ok(Array.isArray(runnerEnvironment), "runner Config.Env가 배열이어야 합니다.");
   assert.ok(runnerEnvironment.includes(`R2STUDIO_RUNNER_JOB_IMAGE=${stack.jobImage}`), "runner가 E2E job image reference를 받아야 합니다.");
   assert.ok(runnerEnvironment.includes(`R2STUDIO_RUNNER_SUPERVISOR_ID=${stack.supervisorId}`), "runner가 E2E supervisor ID를 받아야 합니다.");
+  assert.ok(runnerEnvironment.includes(`R2STUDIO_RUNNER_CANDIDATE_VOLUME=${stack.candidateVolumeName}`), "runner가 E2E candidate volume reference를 받아야 합니다.");
   assert.ok(runnerEnvironment.includes("R2STUDIO_RUNNER_CANDIDATE_ROOT=/runner-candidates"), "runner가 candidate root를 받아야 합니다.");
   assertRunnerCandidateMount(runner, stack.candidateVolumeName);
   return imageId;
 }
 
-/** P0-4a/4b.0은 image-owned fixture와 sealed producer binding만 runner 안에서 확인한다. 외부 Codex/provider capability는 열지 않는다. */
-async function assertCandidateWorkspacePrimitive(stack: E2eStack): Promise<void> {
+/** P0-4b.1은 image-owned fixture가 만든 sealed pin을 candidate-only verifier target으로 재사용한다. 외부 Codex/provider capability는 열지 않는다. */
+async function assertCandidateWorkspacePrimitive(stack: E2eStack): Promise<CandidateGenerationPin> {
   const program = [
     'import { randomUUID } from "node:crypto";',
     'import { readFile, writeFile } from "node:fs/promises";',
@@ -536,7 +616,7 @@ async function assertCandidateWorkspacePrimitive(stack: E2eStack): Promise<void>
     'await manager.resolvePinned(candidateGenerationPinFromManifest(result.manifest));',
     'const afterFingerprint = await fingerprintVerifierWorkspace(stageWorkspace);',
     'const pointerAfter = await readFile(join(stageRoot, "current.v1.json"), "utf8");',
-    'process.stdout.write(JSON.stringify({ beforeFingerprint, afterFingerprint, pointerBefore, pointerAfter, manifest: result.manifest }));'
+    'process.stdout.write(JSON.stringify({ beforeFingerprint, afterFingerprint, pointerBefore, pointerAfter, manifest: result.manifest, pin: candidateGenerationPinFromManifest(result.manifest) }));'
   ].join("\n");
   const result = await runCompose(stack, [
     "exec",
@@ -566,6 +646,10 @@ async function assertCandidateWorkspacePrimitive(stack: E2eStack): Promise<void>
   assert.equal(change.path, "src/candidate-e2e.ts");
   assert.equal(typeof manifest.workspaceFingerprint, "string");
   assert.equal(typeof manifest.changeManifestSha256, "string");
+  const pin = candidateGenerationPinSchema.parse(value.pin);
+  assert.equal(pin.executionId, manifest.executionId, "candidate verifier target은 sealed candidate execution ID를 유지해야 합니다.");
+  assert.equal(pin.workspaceFingerprint, manifest.workspaceFingerprint, "candidate verifier target은 sealed workspace fingerprint를 유지해야 합니다.");
+  return pin;
 }
 
 function assertRunnerCandidateMount(runner: DockerInspect, candidateVolumeName: string): void {
@@ -594,16 +678,16 @@ async function inspectComposeService(stack: E2eStack, service: "runner" | "runne
   return asRecord(parseLastJsonLine(inspected.stdout, `${service} Docker inspect`), `${service} Docker inspect record`) as DockerInspect;
 }
 
-async function findStackSandbox(stack: E2eStack): Promise<DockerInspect | undefined> {
+async function findStackSandbox(stack: E2eStack, inputVolumeName?: string): Promise<DockerInspect | undefined> {
   const listed = await runRequired("docker", [
     "ps",
     "-aq",
     "--filter",
     "label=com.r2studio.sandbox=verifier-v1",
     "--filter",
-    "label=com.r2studio.supervisor-scope-version=v2",
+    "label=com.r2studio.supervisor-scope-version=v3",
     "--filter",
-    `label=com.r2studio.supervisor-scope=${dockerSandboxScope(stack.stageVolumeName, stack.supervisorId)}`
+    `label=com.r2studio.supervisor-scope=${dockerSandboxScope(stack.stageVolumeName, stack.candidateVolumeName, stack.supervisorId)}`
   ], {
     cwd: projectRoot,
     env: stack.environment,
@@ -620,20 +704,30 @@ async function findStackSandbox(stack: E2eStack): Promise<DockerInspect | undefi
     });
     const value = parseLastJsonLine(inspected.stdout, "sandbox Docker inspect");
     const record = asRecord(value, "sandbox Docker inspect record") as DockerInspect;
-    if (isStackSandbox(record, stack.stageVolumeName)) return record;
+    if (isStackSandbox(record, stack, inputVolumeName)) return record;
   }
   return undefined;
 }
 
-function isStackSandbox(inspect: DockerInspect, stageVolumeName: string): boolean {
+function isStackSandbox(inspect: DockerInspect, stack: E2eStack, inputVolumeName: string | undefined): boolean {
   if (!Array.isArray(inspect.Mounts)) return false;
   return inspect.Mounts.some((value) => {
     const mount = asOptionalRecord(value) as DockerMount | undefined;
-    return mount?.Type === "volume" && mount.Name === stageVolumeName && mount.Destination === "/input";
+    return mount?.Type === "volume"
+      && mount.Destination === "/input"
+      && (inputVolumeName
+        ? mount.Name === inputVolumeName
+        : mount.Name === stack.stageVolumeName || mount.Name === stack.candidateVolumeName);
   });
 }
 
-function assertSandboxInvariants(inspect: DockerInspect, stageVolumeName: string, supervisorId: string, expectedJobImageId: string): void {
+function assertSandboxInvariants(
+  inspect: DockerInspect,
+  stack: E2eStack,
+  inputVolumeName: string,
+  expectedWorkspaceSubpath: string | undefined,
+  expectedJobImageId: string
+): void {
   const config = asRecord(inspect.Config, "sandbox Config");
   const hostConfig = asRecord(inspect.HostConfig, "sandbox HostConfig");
   assert.equal(config.User, "10002:10002");
@@ -647,30 +741,34 @@ function assertSandboxInvariants(inspect: DockerInspect, stageVolumeName: string
   assert.equal(hostConfig.NanoCpus, 500_000_000);
   const labels = asRecord(config.Labels, "sandbox labels");
   assert.equal(labels["com.r2studio.sandbox"], "verifier-v1");
-  assert.equal(labels["com.r2studio.supervisor-scope-version"], "v2");
-  assert.equal(labels["com.r2studio.supervisor-scope"], dockerSandboxScope(stageVolumeName, supervisorId));
+  assert.equal(labels["com.r2studio.supervisor-scope-version"], "v3");
+  assert.equal(labels["com.r2studio.supervisor-scope"], dockerSandboxScope(stack.stageVolumeName, stack.candidateVolumeName, stack.supervisorId));
   assert.equal(inspect.Image, expectedJobImageId, "sandbox가 E2E job image ID를 사용해야 합니다.");
   assert.equal(config.Image, expectedJobImageId, "sandbox Config.Image가 E2E job image ID를 보존해야 합니다.");
 
   const configuredMounts = hostConfig.Mounts;
   assert.ok(Array.isArray(configuredMounts), "sandbox HostConfig.Mounts가 배열이어야 합니다.");
-  assert.equal(configuredMounts.length, 1, "sandbox에는 selected stage volume mount 하나만 있어야 합니다.");
+  assert.equal(configuredMounts.length, 1, "sandbox에는 선택된 verifier input volume mount 하나만 있어야 합니다.");
   const configuredMount = asRecord(configuredMounts[0], "sandbox HostConfig mount");
   assert.equal(configuredMount.Type, "volume");
-  assert.equal(configuredMount.Source, stageVolumeName);
+  assert.equal(configuredMount.Source, inputVolumeName);
   assert.equal(configuredMount.Target, "/input");
   assert.equal(configuredMount.ReadOnly, true);
   const volumeOptions = asRecord(configuredMount.VolumeOptions, "sandbox VolumeOptions");
   assert.equal(volumeOptions.NoCopy, true);
   assert.equal(typeof volumeOptions.Subpath, "string");
-  assert.ok((volumeOptions.Subpath as string).startsWith("generations/"));
+  if (expectedWorkspaceSubpath) {
+    assert.equal(volumeOptions.Subpath, expectedWorkspaceSubpath, "sandbox는 candidate workspace의 exact volume subpath만 mount해야 합니다.");
+  } else {
+    assert.ok((volumeOptions.Subpath as string).startsWith("generations/"), "current-stage verifier는 stage generation subpath만 mount해야 합니다.");
+  }
 
   const mounts = inspect.Mounts;
   assert.ok(Array.isArray(mounts), "sandbox Mounts가 배열이어야 합니다.");
   const inputMount = mounts.map((value) => asOptionalRecord(value) as DockerMount | undefined).find((mount) => mount?.Destination === "/input");
   assert.ok(inputMount, "sandbox의 /input mount가 없습니다.");
   assert.equal(inputMount.Type, "volume");
-  assert.equal(inputMount.Name, stageVolumeName);
+  assert.equal(inputMount.Name, inputVolumeName);
   assert.equal(inputMount.RW, false);
   assert.equal(mounts.some((value) => {
     const mount = asOptionalRecord(value) as DockerMount | undefined;
@@ -727,7 +825,7 @@ async function removeOrphanSentinels(stack: E2eStack): Promise<void> {
 }
 
 async function assertStackResourcesRemoved(stack: E2eStack): Promise<void> {
-  const scope = dockerSandboxScope(stack.stageVolumeName, stack.supervisorId);
+  const scope = dockerSandboxScope(stack.stageVolumeName, stack.candidateVolumeName, stack.supervisorId);
   const containers = await runRequired("docker", ["ps", "-aq", "--filter", `label=com.r2studio.supervisor-scope=${scope}`], {
     cwd: projectRoot,
     env: stack.environment,

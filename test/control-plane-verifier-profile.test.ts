@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { CONTROL_PLANE_VERIFIER_PROFILE_ENVIRONMENT } from "../src/runner/control-plane-verifier-profile.js";
+import { makeVerifierScratchWorkspaceWritable } from "../src/runner/verifier-scratch.js";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const harnessPath = join(repositoryRoot, "src", "runner", "verifier-harness.ts");
@@ -105,6 +106,24 @@ test("Docker job profile receipt가 baked control-plane asset과 다르면 harne
   }
 });
 
+test("sealed candidate input은 read-only bytes를 유지한 채 writable scratch로 정규화한다", nestedCandidateTestOptions, async () => {
+  const fixture = await createCandidateFixture();
+  const scratch = join(dirname(fixture.workspace), "scratch");
+  try {
+    // actual candidate workspace에는 node_modules가 stage exclusion으로 존재하지 않는다.
+    // image-owned harness가 scratch에서 immutable toolchain link를 다시 만드는 경로를 검증한다.
+    await rm(join(fixture.workspace, "node_modules"), { recursive: true, force: true });
+    await sealTreeForJob(fixture.workspace);
+    await cp(fixture.workspace, scratch, { recursive: true, dereference: false, errorOnExist: true });
+    await makeVerifierScratchWorkspaceWritable(scratch);
+    await mkdir(join(scratch, "node_modules"), { recursive: false });
+    assert.notEqual((await lstat(join(scratch, "src", "worker", "verifiers.ts"))).mode & 0o222, 0, "scratch copy는 verifier toolchain을 연결할 수 있게 writable이어야 합니다.");
+    assert.equal((await lstat(join(fixture.workspace, "src", "worker", "verifiers.ts"))).mode & 0o222, 0, "input candidate bytes는 scratch 실행 뒤에도 writable하면 안 됩니다.");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 async function createCandidateFixture(): Promise<{ workspace: string; cleanup: () => Promise<void> }> {
   const root = await mkdtemp(join(tmpdir(), "r2studio-control-profile-"));
   const workspace = join(root, "candidate");
@@ -118,8 +137,15 @@ async function createCandidateFixture(): Promise<{ workspace: string; cleanup: (
       cp(join(repositoryRoot, "tsconfig.json"), join(workspace, "tsconfig.json")),
       symlink(join(repositoryRoot, "node_modules"), join(workspace, "node_modules"), "dir")
     ]);
-    return { workspace, cleanup: () => rm(root, { recursive: true, force: true }) };
+    return {
+      workspace,
+      cleanup: async () => {
+        await makeTreeOwnerWritable(root);
+        await rm(root, { recursive: true, force: true });
+      }
+    };
   } catch (error: unknown) {
+    await makeTreeOwnerWritable(root);
     await rm(root, { recursive: true, force: true });
     throw error;
   }
@@ -165,4 +191,30 @@ async function runHarness(
       resolveResult({ exitCode: code ?? 1, output: Buffer.concat(chunks).toString("utf8") });
     });
   });
+}
+
+async function sealTreeForJob(path: string): Promise<void> {
+  const details = await lstat(path);
+  if (details.isSymbolicLink() || (!details.isDirectory() && !details.isFile())) throw new Error("sealed candidate fixture에 지원되지 않는 filesystem entry가 있습니다.");
+  if (details.isFile()) {
+    await chmod(path, details.mode & 0o111 ? 0o555 : 0o444);
+    return;
+  }
+  const entries = await readdir(path);
+  await Promise.all(entries.map((entry) => sealTreeForJob(join(path, entry))));
+  await chmod(path, 0o555);
+}
+
+async function makeTreeOwnerWritable(path: string): Promise<void> {
+  const details = await lstat(path).catch(() => undefined);
+  if (!details) return;
+  // chmod는 symlink 대상 권한을 바꾸므로 fixture 밖 링크를 절대 따라가지 않는다.
+  if (details.isSymbolicLink()) return;
+  if (!details.isDirectory()) {
+    await chmod(path, 0o600).catch(() => undefined);
+    return;
+  }
+  await chmod(path, 0o700).catch(() => undefined);
+  const entries = await readdir(path).catch(() => [] as string[]);
+  await Promise.all(entries.map((entry) => makeTreeOwnerWritable(join(path, entry))));
 }

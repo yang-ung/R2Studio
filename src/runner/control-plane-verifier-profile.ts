@@ -78,6 +78,7 @@ const profileSourcePath = fileURLToPath(import.meta.url);
 const suitePath = fileURLToPath(new URL("./control-plane-verifier-suite.ts", import.meta.url));
 const viteConfigPath = fileURLToPath(new URL("./control-plane-vite-config.mjs", import.meta.url));
 const verifierHarnessPath = fileURLToPath(new URL("./verifier-harness.ts", import.meta.url));
+const verifierScratchPath = fileURLToPath(new URL("./verifier-scratch.ts", import.meta.url));
 const workerVerifierReferencePath = fileURLToPath(new URL("../worker/verifiers.ts", import.meta.url));
 const verifierRegistryReferencePath = fileURLToPath(new URL("../shared/verifier-registry.ts", import.meta.url));
 const controlPlaneRootPath = resolve(dirname(profileSourcePath), "..", "..");
@@ -86,6 +87,7 @@ const controlPlaneArtifactDigests = Object.freeze({
   suite: sha256(readFileSync(suitePath)),
   viteConfig: sha256(readFileSync(viteConfigPath)),
   harness: sha256(readFileSync(verifierHarnessPath)),
+  scratch: sha256(readFileSync(verifierScratchPath)),
   workerVerifierReference: sha256(readFileSync(workerVerifierReferencePath)),
   verifierRegistryReference: sha256(readFileSync(verifierRegistryReferencePath)),
   dependencyLock: sha256(readFileSync(join(controlPlaneRootPath, "package-lock.json")))

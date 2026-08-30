@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { access, cp, mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readdir, realpath, rm, symlink } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -25,8 +25,17 @@ export interface CommandVerifierExecutor {
 
 export interface CommandVerifierExecutionOptions {
   workspaceRoots?: WorkspaceRoots;
+  /** runner target resolver가 만든 canonical workspace와 Docker exact volume mount다. */
+  resolvedWorkspace?: ResolvedVerifierWorkspace;
+  // legacy direct executor 호환 경로다. verification_batch는 resolvedWorkspace만 사용한다.
   stageRoot?: string;
   stageGeneration?: RunnerGeneration;
+}
+
+export interface ResolvedVerifierWorkspace {
+  path: string;
+  inputVolumeName: string;
+  inputVolumeSubpath: string;
 }
 
 export interface FixedCommandVerifierExecutorOptions {
@@ -66,9 +75,11 @@ export class FixedCommandVerifierExecutor implements CommandVerifierExecutor {
     this.activeJobs += 1;
     let jobDirectory: string | undefined;
     try {
-      const workspace = await resolveWorkspaceReference(input.workspace, executionOptions.workspaceRoots ?? this.options.workspaceRoots).catch(() => {
-        throw new RunnerRequestError(422, "runner workspace reference가 허용 root의 실제 디렉터리를 가리키지 않습니다.");
-      });
+      const workspace = executionOptions.resolvedWorkspace
+        ? await resolveTrustedVerifierWorkspace(executionOptions.resolvedWorkspace)
+        : await resolveWorkspaceReference(input.workspace, executionOptions.workspaceRoots ?? this.options.workspaceRoots).catch(() => {
+          throw new RunnerRequestError(422, "runner workspace reference가 허용 root의 실제 디렉터리를 가리키지 않습니다.");
+        });
       const stagedWorkspaceFingerprint = await fingerprintVerifierWorkspace(workspace.path).catch(() => {
         throw new RunnerRequestError(422, "runner workspace fingerprint를 계산할 수 없습니다.");
       });
@@ -111,6 +122,16 @@ export class FixedCommandVerifierExecutor implements CommandVerifierExecutor {
       if (jobDirectory) await rm(jobDirectory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
     }
   }
+}
+
+/** batch resolver 밖의 path 주입을 막기 위해 candidate/stage canonical path가 변하지 않았는지 다시 확인한다. */
+export async function resolveTrustedVerifierWorkspace(value: ResolvedVerifierWorkspace): Promise<{ path: string }> {
+  if (!isAbsolute(value.path)) throw new RunnerRequestError(422, "runner resolved verifier workspace는 절대 경로여야 합니다.");
+  const canonical = await realpath(value.path).catch(() => {
+    throw new RunnerRequestError(422, "runner resolved verifier workspace를 확인할 수 없습니다.");
+  });
+  if (canonical !== value.path) throw new RunnerRequestError(422, "runner resolved verifier workspace가 canonical path와 일치하지 않습니다.");
+  return { path: canonical };
 }
 
 export async function assertDependencyLockDigest(workspacePath: string, expectedDigest: string | undefined): Promise<void> {

@@ -9,6 +9,7 @@ import {
   controlPlaneVerifierSuitePath,
   writeControlPlaneTypecheckConfig
 } from "./control-plane-verifier-profile.js";
+import { makeVerifierScratchWorkspaceWritable } from "./verifier-scratch.js";
 
 type VerifierMode = "typecheck" | "test" | "build";
 
@@ -56,6 +57,10 @@ async function prepareWorkspace(): Promise<string> {
   await cp(inputRoot, scratchRoot, { recursive: true, dereference: false, errorOnExist: true }).catch(() => {
     throw new Error("image-owned verifier harness가 read-only input을 private scratch로 복사하지 못했습니다.");
   });
+  // candidate input은 job UID가 읽을 수 있도록 0555/0444로 seal된다. cp는 그 mode를
+  // 보존하므로 scratch까지 read-only로 남기면 이후 node_modules link/build가 실패한다.
+  // 입력 mount가 아니라 tmpfs 사본만 owner-writable로 바꿔 sealed bytes를 수정하지 않는다.
+  await makeVerifierScratchWorkspaceWritable(scratchRoot);
   await linkImmutableToolchain(scratchRoot);
   return scratchRoot;
 }

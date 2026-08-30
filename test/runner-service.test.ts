@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import type express from "express";
 import { createRunnerApp } from "../src/runner/app.js";
-import { FixedCommandVerifierExecutor, type CommandVerifierExecutor } from "../src/runner/verifier-executor.js";
+import { FixedCommandVerifierExecutor, type CommandVerifierExecutionOptions, type CommandVerifierExecutor } from "../src/runner/verifier-executor.js";
 import { FixedVerificationBatchExecutor } from "../src/runner/verification-batch-executor.js";
 import { FixedWorkspaceFileVerifierExecutor } from "../src/runner/workspace-file-executor.js";
+import { CandidateWorkspaceManager } from "../src/runner/candidate-workspace.js";
 import { CONTROL_PLANE_VERIFIER_PROFILE_EVIDENCE } from "../src/runner/control-plane-verifier-profile.js";
 import { RunnerRequestError } from "../src/runner/contracts.js";
 import { stageRunnerWorkspaces } from "../src/runner/workspace-stage.js";
 import type { StageFreshnessExpectation, StageFreshnessValidator } from "../src/runner/stage-freshness.js";
 import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 import { VERIFIER_REGISTRY_DIGEST, verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
+import { candidateGenerationPinFromManifest } from "../src/shared/candidate-generation.js";
 import type { RunnerCommandVerifierRequest, RunnerCommandVerifierResult, RunnerVerificationBatchRequest, RunnerVerificationBatchResult, RunnerWorkspaceFileVerifierRequest, RunnerWorkspaceFileVerifierResult } from "../src/shared/runner-contract.js";
 
 const token = "0123456789abcdef0123456789abcdef";
@@ -23,9 +25,11 @@ const emptyHash = createHash("sha256").update("").digest("hex");
 
 class RecordingExecutor implements CommandVerifierExecutor {
   public readonly requests: RunnerCommandVerifierRequest[] = [];
+  public readonly executionOptions: CommandVerifierExecutionOptions[] = [];
 
-  public async execute(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult> {
+  public async execute(input: RunnerCommandVerifierRequest, executionOptions: CommandVerifierExecutionOptions = {}): Promise<RunnerCommandVerifierResult> {
     this.requests.push(input);
+    this.executionOptions.push(executionOptions);
     return { outcome: "pass", exitCode: 0, durationMs: 1, stdoutSha256: emptyHash, stderrSha256: emptyHash, outputExcerpt: "verified" };
   }
 }
@@ -215,6 +219,8 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
   const stageFreshnessValidator = new RecordingStageFreshnessValidator();
   const verificationBatchExecutor = new FixedVerificationBatchExecutor({
     stageRoot,
+    stageVolumeName: "r2studio-test-stage",
+    candidateVolumeName: "r2studio-test-candidate",
     commandVerifierExecutor: commandExecutor,
     workspaceFileVerifierExecutor,
     stageFreshnessValidator
@@ -244,6 +250,14 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
     assert.match(body.result.workspaceFingerprint, /^[a-f0-9]{64}$/);
     assert.equal(body.result.registryDigest, VERIFIER_REGISTRY_DIGEST);
     assert.deepEqual(body.result.generation, staged.generation);
+    assert.deepEqual(body.result.resolvedVerificationTarget, {
+      kind: "stage_pin",
+      pin: {
+        ...staged.generation,
+        workspace: { rootKey: "projects", relativePath: "default" },
+        workspaceFingerprint: body.result.workspaceFingerprint
+      }
+    });
     assert.equal(body.result.results.length, 2);
     assert.equal(body.result.results[0]?.outcome, "pass");
     assert.equal(body.result.results[1]?.artifact?.relativePath, "report.md");
@@ -326,6 +340,8 @@ test("Reviewer batch는 G2 current pointer와 무관하게 pin된 G1만 실행�
   const stageFreshnessValidator = new RecordingStageFreshnessValidator();
   const verificationBatchExecutor = new FixedVerificationBatchExecutor({
     stageRoot,
+    stageVolumeName: "r2studio-test-stage",
+    candidateVolumeName: "r2studio-test-candidate",
     commandVerifierExecutor: commandExecutor,
     workspaceFileVerifierExecutor,
     stageFreshnessValidator
@@ -336,11 +352,12 @@ test("Reviewer batch는 G2 current pointer와 무관하게 pin된 G1만 실행�
     const reviewerResponse = await fetch(`${runner.baseUrl}/v1/jobs`, {
       method: "POST",
       headers: authorizationHeaders(),
-      body: JSON.stringify(verificationBatchRequest({ pinnedGeneration: reviewerPin }))
+      body: JSON.stringify(verificationBatchRequest({ verificationTarget: { kind: "stage_pin", pin: reviewerPin } }))
     });
     const reviewerBody = await reviewerResponse.json() as { result: RunnerVerificationBatchResult };
     assert.equal(reviewerResponse.status, 200);
     assert.deepEqual(reviewerBody.result.generation, generationOne.generation);
+    assert.deepEqual(reviewerBody.result.resolvedVerificationTarget, { kind: "stage_pin", pin: reviewerPin });
     assert.equal(reviewerBody.result.workspaceFingerprint, generationOneWorkspaceFingerprint);
     assert.equal(reviewerBody.result.artifactManifest[0]?.sha256, createHash("sha256").update("generation one artifact").digest("hex"));
     assert.equal(stageFreshnessValidator.requests.length, 0);
@@ -351,7 +368,7 @@ test("Reviewer batch는 G2 current pointer와 무관하게 pin된 G1만 실행�
       method: "POST",
       headers: authorizationHeaders(),
       body: JSON.stringify(verificationBatchRequest({
-        pinnedGeneration: { ...reviewerPin, generationId: "00000000-0000-4000-8000-000000000997" }
+        verificationTarget: { kind: "stage_pin", pin: { ...reviewerPin, generationId: "00000000-0000-4000-8000-000000000997" } }
       }))
     });
     assert.equal(unknownGeneration.status, 422);
@@ -360,7 +377,7 @@ test("Reviewer batch는 G2 current pointer와 무관하게 pin된 G1만 실행�
       method: "POST",
       headers: authorizationHeaders(),
       body: JSON.stringify(verificationBatchRequest({
-        pinnedGeneration: { ...reviewerPin, contentSha256: "0".repeat(64) }
+        verificationTarget: { kind: "stage_pin", pin: { ...reviewerPin, contentSha256: "0".repeat(64) } }
       }))
     });
     assert.equal(mismatchedGenerationMetadata.status, 422);
@@ -369,7 +386,7 @@ test("Reviewer batch는 G2 current pointer와 무관하게 pin된 G1만 실행�
       method: "POST",
       headers: authorizationHeaders(),
       body: JSON.stringify(verificationBatchRequest({
-        pinnedGeneration: { ...reviewerPin, workspaceFingerprint: "0".repeat(64) }
+        verificationTarget: { kind: "stage_pin", pin: { ...reviewerPin, workspaceFingerprint: "0".repeat(64) } }
       }))
     });
     assert.equal(mismatchedWorkspaceFingerprint.status, 422);
@@ -378,8 +395,7 @@ test("Reviewer batch는 G2 current pointer와 무관하게 pin된 G1만 실행�
       method: "POST",
       headers: authorizationHeaders(),
       body: JSON.stringify(verificationBatchRequest({
-        workspace: { rootKey: "agents", relativePath: "default" },
-        pinnedGeneration: reviewerPin
+        verificationTarget: { kind: "stage_pin", pin: { ...reviewerPin, workspace: { rootKey: "agents", relativePath: "default" } } }
       }))
     });
     assert.equal(mismatchedLogicalWorkspace.status, 422);
@@ -387,6 +403,117 @@ test("Reviewer batch는 G2 current pointer와 무관하게 pin된 G1만 실행�
     assert.equal(stageFreshnessValidator.requests.length, 0);
   } finally {
     await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("sealed candidate batch는 G2 current pointer와 무관하게 candidate volume target만 실행하고 pin 변조를 create 전에 거부한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-candidate-target-"));
+  const agentSource = join(root, "agents");
+  const projectSource = join(root, "project");
+  const stageRoot = join(root, "stage");
+  const candidateRoot = join(root, "candidate");
+  await Promise.all([
+    mkdir(agentSource, { recursive: true }),
+    mkdir(join(projectSource, "src"), { recursive: true })
+  ]);
+  await Promise.all([
+    writeFile(join(projectSource, "report.md"), "generation one artifact", "utf8"),
+    writeFile(join(projectSource, "src", "index.ts"), "export const source = true;\n", "utf8")
+  ]);
+  const generationOne = await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot: stageRoot });
+  const generationOneWorkspace = join(stageRoot, "generations", generationOne.generation.generationId, "projects", "default");
+  const generationOnePin = {
+    ...generationOne.generation,
+    workspace: { rootKey: "projects" as const, relativePath: "default" as const },
+    workspaceFingerprint: await fingerprintVerifierWorkspace(generationOneWorkspace)
+  };
+  const candidateWorkspaceManager = new CandidateWorkspaceManager({ stageRoot, candidateRoot });
+  const candidate = await candidateWorkspaceManager.create({
+    executionId: "00000000-0000-4000-8000-000000000711",
+    binding: {
+      issueId: "00000000-0000-4000-8000-000000000712",
+      heartbeatRunId: "00000000-0000-4000-8000-000000000713",
+      executionContractRevision: 1,
+      executionContractDigest: "a".repeat(64)
+    },
+    inputGeneration: generationOnePin,
+    workspace: generationOnePin.workspace,
+    scope: { includePaths: ["src"], excludePaths: [] }
+  }, {
+    async write(workspacePath) {
+      await writeFile(join(workspacePath, "src", "candidate-only.ts"), "export const candidateOnly = true;\n", "utf8");
+    }
+  });
+  const candidatePin = candidateGenerationPinFromManifest(candidate.manifest);
+  await writeFile(join(projectSource, "report.md"), "generation two artifact", "utf8");
+  const generationTwo = await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot: stageRoot });
+
+  const commandExecutor = new RecordingExecutor();
+  const stageFreshnessValidator = new RecordingStageFreshnessValidator();
+  const verificationBatchExecutor = new FixedVerificationBatchExecutor({
+    stageRoot,
+    stageVolumeName: "r2studio-test-stage",
+    candidateVolumeName: "r2studio-test-candidate",
+    candidateWorkspaceManager,
+    commandVerifierExecutor: commandExecutor,
+    workspaceFileVerifierExecutor: new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: {} }),
+    stageFreshnessValidator
+  });
+  const runner = await startRunner(createRunnerApp({
+    token,
+    executor: commandExecutor,
+    verificationBatchExecutor,
+    enableLegacyVerifierOperations: false,
+    maxConcurrentJobs: 1,
+    maxTimeoutMs: 120_000
+  }));
+  try {
+    assert.notEqual(generationOne.generation.generationId, generationTwo.generation.generationId);
+    const response = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest({
+        verificationTarget: { kind: "candidate", pin: candidatePin },
+        criteria: [{
+          criterionId: "candidate-file",
+          verifierKey: "workspace.file.v1",
+          verifierDefinitionDigest: verifierDefinitionDigest("workspace.file.v1")!,
+          artifactPath: "src/candidate-only.ts"
+        }]
+      }))
+    });
+    const body = await response.json() as { result: RunnerVerificationBatchResult };
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.result.resolvedVerificationTarget, { kind: "candidate", pin: candidatePin });
+    assert.equal(body.result.workspaceFingerprint, candidatePin.workspaceFingerprint);
+    assert.deepEqual(body.result.generation, candidatePin.generation);
+    assert.equal(body.result.artifactManifest[0]?.relativePath, "src/candidate-only.ts");
+    assert.equal(stageFreshnessValidator.requests.length, 0, "candidate pin은 source/current freshness를 요청하지 않아야 합니다.");
+    assert.equal(commandExecutor.requests.length, 1, "candidate batch도 control-plane baseline을 실행해야 합니다.");
+    assert.equal(commandExecutor.executionOptions[0]?.resolvedWorkspace?.inputVolumeName, "r2studio-test-candidate");
+    assert.equal(commandExecutor.executionOptions[0]?.resolvedWorkspace?.inputVolumeSubpath, `candidates/${candidatePin.executionId}/workspace`);
+
+    const requestsBeforeTamperedPin = commandExecutor.requests.length;
+    const tamperedPinResponse = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest({
+        requestId: "00000000-0000-4000-8000-000000000714",
+        verificationTarget: { kind: "candidate", pin: { ...candidatePin, workspaceFingerprint: "0".repeat(64) } },
+        criteria: [{
+          criterionId: "candidate-file",
+          verifierKey: "workspace.file.v1",
+          verifierDefinitionDigest: verifierDefinitionDigest("workspace.file.v1")!,
+          artifactPath: "src/candidate-only.ts"
+        }]
+      }))
+    });
+    assert.equal(tamperedPinResponse.status, 422);
+    assert.equal(commandExecutor.requests.length, requestsBeforeTamperedPin, "candidate pin mismatch는 verifier job create 전에 거부해야 합니다.");
+  } finally {
+    await runner.close();
+    await makeOwnerWritable(candidateRoot);
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -402,6 +529,8 @@ test("control-plane profile baseline 실패는 workspace.file-only batch도 PASS
   const commandExecutor = new FailingControlProfileExecutor();
   const verificationBatchExecutor = new FixedVerificationBatchExecutor({
     stageRoot,
+    stageVolumeName: "r2studio-test-stage",
+    candidateVolumeName: "r2studio-test-candidate",
     commandVerifierExecutor: commandExecutor,
     workspaceFileVerifierExecutor: new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: {} }),
     stageFreshnessValidator: new RecordingStageFreshnessValidator()
@@ -448,6 +577,8 @@ test("runner verification batch는 trusted stager freshness가 없거나 batch �
   const stageFreshnessValidator = new RecordingStageFreshnessValidator();
   const verificationBatchExecutor = new FixedVerificationBatchExecutor({
     stageRoot,
+    stageVolumeName: "r2studio-test-stage",
+    candidateVolumeName: "r2studio-test-candidate",
     commandVerifierExecutor: commandExecutor,
     workspaceFileVerifierExecutor,
     stageFreshnessValidator
@@ -676,7 +807,7 @@ function verificationBatchRequest(overrides: Partial<RunnerVerificationBatchRequ
     payload: {
       requestId: "00000000-0000-4000-8000-000000000001",
       criteriaContractDigest: "a".repeat(64),
-      workspace: { rootKey: "projects", relativePath: "default" },
+      verificationTarget: { kind: "current_stage", workspace: { rootKey: "projects", relativePath: "default" } },
       criteria: [
         { criterionId: "typecheck", verifierKey: "npm.typecheck.v1", verifierDefinitionDigest: verifierDefinitionDigest("npm.typecheck.v1")! },
         { criterionId: "report", verifierKey: "workspace.file.v1", verifierDefinitionDigest: verifierDefinitionDigest("workspace.file.v1")!, artifactPath: "report.md" }
@@ -708,4 +839,18 @@ async function closeServer(server: Server): Promise<void> {
   await new Promise<void>((resolveClose, rejectClose) => {
     server.close((error) => error ? rejectClose(error) : resolveClose());
   });
+}
+
+async function makeOwnerWritable(path: string): Promise<void> {
+  const details = await lstat(path).catch(() => undefined);
+  if (!details) return;
+  // chmod는 symlink 대상 권한을 바꾸므로 fixture 밖 링크를 절대 따라가지 않는다.
+  if (details.isSymbolicLink()) return;
+  if (!details.isDirectory()) {
+    await chmod(path, 0o600).catch(() => undefined);
+    return;
+  }
+  await chmod(path, 0o700).catch(() => undefined);
+  const entries = await readdir(path).catch(() => [] as string[]);
+  await Promise.all(entries.map((entry) => makeOwnerWritable(join(path, entry))));
 }

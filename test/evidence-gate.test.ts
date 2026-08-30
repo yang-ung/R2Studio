@@ -215,11 +215,16 @@ function workspaceFileRunner(workspacePath: string): RunnerClient {
         generationId: "00000000-0000-4000-8000-000000000101",
         contentSha256: sha256("evidence-gate-generation"),
         stageFormatVersion: 1
-      };
+      } as const;
+      if (input.verificationTarget.kind !== "current_stage") throw new Error("evidence gate fixture는 current stage target만 허용합니다.");
       return runnerVerificationBatchResultSchema.parse({
         requestId: input.requestId,
         registryDigest: VERIFIER_REGISTRY_DIGEST,
         criteriaContractDigest: input.criteriaContractDigest,
+        resolvedVerificationTarget: {
+          kind: "stage_pin",
+          pin: { ...generation, workspace: input.verificationTarget.workspace, workspaceFingerprint }
+        },
         workspaceFingerprint,
         generation,
         controlProfile: testControlProfile,

@@ -24,7 +24,7 @@ import {
 import { DeterministicRuntime, type LlmRuntime, type RuntimeInvocation, type RuntimeResult } from "../src/worker/runtime.js";
 import { CompanyWorker } from "../src/worker/worker.js";
 import { captureVerifierArtifact, VerifierArtifactError } from "../src/shared/verifier-artifact.js";
-import { runnerVerificationBatchResultSchema } from "../src/shared/runner-contract.js";
+import { runnerVerificationBatchResultSchema, type RunnerResolvedVerificationTarget } from "../src/shared/runner-contract.js";
 import { VERIFIER_REGISTRY_DIGEST, verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
 import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 import { resolveWorkspaceReference } from "../src/worker/workspace-policy.js";
@@ -193,28 +193,32 @@ function integrationRunner(): RunnerClient {
       let workspacePath: string;
       let workspaceFingerprint: string;
       let generation: { generationId: string; contentSha256: string; stageFormatVersion: 1 };
-      if (input.pinnedGeneration) {
-        const snapshot = snapshots.get(input.pinnedGeneration.generationId);
+      let resolvedVerificationTarget: RunnerResolvedVerificationTarget;
+      if (input.verificationTarget.kind === "stage_pin") {
+        const pin = input.verificationTarget.pin;
+        const snapshot = snapshots.get(pin.generationId);
         if (
           !snapshot
-          || snapshot.contentSha256 !== input.pinnedGeneration.contentSha256
-          || snapshot.workspaceFingerprint !== input.pinnedGeneration.workspaceFingerprint
-          || snapshot.workspace.rootKey !== input.pinnedGeneration.workspace.rootKey
-          || snapshot.workspace.relativePath !== input.pinnedGeneration.workspace.relativePath
-          || input.workspace.rootKey !== input.pinnedGeneration.workspace.rootKey
-          || input.workspace.relativePath !== input.pinnedGeneration.workspace.relativePath
+          || snapshot.contentSha256 !== pin.contentSha256
+          || snapshot.workspaceFingerprint !== pin.workspaceFingerprint
+          || snapshot.workspace.rootKey !== pin.workspace.rootKey
+          || snapshot.workspace.relativePath !== pin.workspace.relativePath
         ) {
           throw new Error("integration runner가 요청된 Builder generation snapshot을 찾을 수 없습니다.");
         }
         workspacePath = snapshot.workspacePath;
         workspaceFingerprint = snapshot.workspaceFingerprint;
         generation = {
-          generationId: input.pinnedGeneration.generationId,
-          contentSha256: input.pinnedGeneration.contentSha256,
-          stageFormatVersion: input.pinnedGeneration.stageFormatVersion
+          generationId: pin.generationId,
+          contentSha256: pin.contentSha256,
+          stageFormatVersion: pin.stageFormatVersion
         };
+        resolvedVerificationTarget = { kind: "stage_pin", pin };
+      } else if (input.verificationTarget.kind === "candidate") {
+        throw new Error("integration runner fixture는 candidate verification target을 DB workflow에 연결하지 않습니다.");
       } else {
-        const workspace = await resolveWorkspaceReference(input.workspace);
+        const targetWorkspace = input.verificationTarget.workspace;
+        const workspace = await resolveWorkspaceReference(targetWorkspace);
         workspacePath = workspace.path;
         workspaceFingerprint = await fingerprintVerifierWorkspace(workspace.path);
         generation = {
@@ -224,10 +228,14 @@ function integrationRunner(): RunnerClient {
         };
         snapshots.set(generation.generationId, {
           workspacePath,
-          workspace: input.workspace,
+          workspace: targetWorkspace,
           workspaceFingerprint,
           contentSha256: generation.contentSha256
         });
+        resolvedVerificationTarget = {
+          kind: "stage_pin",
+          pin: { ...generation, workspace: targetWorkspace, workspaceFingerprint }
+        };
       }
       const results = await Promise.all(input.criteria.map(async (criterion) => {
         if (criterion.verifierKey !== "workspace.file.v1") {
@@ -247,6 +255,7 @@ function integrationRunner(): RunnerClient {
         requestId: input.requestId,
         registryDigest: VERIFIER_REGISTRY_DIGEST,
         criteriaContractDigest: input.criteriaContractDigest,
+        resolvedVerificationTarget,
         workspaceFingerprint,
         generation,
         controlProfile: integrationControlProfile,
