@@ -2,7 +2,7 @@
 
 R2Studio는 목표를 Issue로 분해하고 AI 직원이 제한된 실행 루프 안에서 작업한 뒤, 산출물과 검증 근거를 사람에게 인계하는 회사 운영 시스템이다. 대화 전문을 장기기억으로 취급하지 않고, 승인된 지식만 Wiki로 재사용한다.
 
-> 현재 단계: `0.1.0` 프로토타입. 단일 회사, 단일 Worker 프로세스, 로컬 또는 신뢰된 내부망 운영을 전제로 한다. 인증·권한 분리·프로덕션 관측성은 아직 구현되지 않았다.
+> 현재 단계: `0.1.0` 내부 운영 프로토타입. Bearer 인증, 회사 membership 역할 검사, logical workspace/HTTP runtime egress 정책, 기본 redaction은 구현되어 있다. 그러나 Worker service identity, PostgreSQL service role/RLS, OIDC, 적대적 Runtime의 물리적 격리, 프로덕션 관측성은 아직 구현되지 않았다.
 
 ## 핵심 실행 모델
 
@@ -20,13 +20,14 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 - 새 Issue는 scope, 허용 도구, 위험도, 반복·시간·비용 한도, 중단 조건, rollback, escalation owner를 담은 revision 실행 계약을 함께 생성한다. API 경로는 새 snapshot만 추가하고, Worker는 Runtime을 호출하거나 비용을 예약하기 전에 이 계약과 직원 정책을 검사한다.
 - Runtime은 역할·업무·승인된 Wiki·승인된 Skill을 받아 구조화된 결과를 반환한다.
 - Worker는 Issue criterion마다 source-controlled verifier를 실행하고, Runtime의 자기보고와 분리된 batch 결과를 저장한다.
-- Worker batch가 PASS한 완료 요청은 자동 `done`이 아니라 `in_review`로 전환되고, Reviewer Worker가 현재 review cycle용 별도 batch를 재실행한 뒤 **신뢰된 내부 운영자의** review action으로만 `done`이 된다. API caller 인증 전에는 이 workflow를 권한 경계로 간주하지 않는다.
+- Worker batch가 PASS한 완료 요청은 자동 `done`이 아니라 `in_review`로 전환되고, Reviewer Worker가 현재 review cycle용 별도 batch를 재실행한 뒤 인증된 `owner` 또는 `reviewer`의 review action으로만 `done`이 된다.
 - 근거가 없거나 blocker가 있으면 `blocked`로 전환되고 다음 행동을 checkpoint에 남긴다.
 - 기억 후보는 근거와 신뢰도 검사를 통과해도 사람이 승인하기 전에는 Wiki 컨텍스트에 포함되지 않는다.
 
 ## 제공 기능
 
 - PostgreSQL 기반 회사, 직원, Goal, Project, Issue, Task, Wiki, Skill, 승인, 실행 기록 영속화
+- SHA-256 저장 Bearer token, 활성 principal/membership 선택, 회사·역할 기반 API 검사와 human actor audit 연결
 - 직원별 heartbeat 주기, 런타임 제한, 월 예산 예약, 실행 잠금
 - revision·SHA-256으로 식별하는 Issue 실행 계약 snapshot, checkout lease, 위험·도구·예산 사전 차단
 - OpenAI Responses, Codex CLI, HTTP JSON, 결정론적 런타임
@@ -35,6 +36,8 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 - Issue 의존성 차단, checkpoint, work product, activity 기록
 - 기억 후보 승인·반려 및 회사 Wiki 승격
 - React 운영 대시보드와 Express REST API
+- workspace root allowlist·`realpath` containment·symlink escape 거부와 HTTP Runtime exact-origin egress allowlist
+- API/Worker/verifier 출력·오류·저장 payload의 best-effort secret redaction
 - 순차 개선을 위한 루프 엔지니어링 운영 규약
 
 ## 빠른 시작
@@ -43,11 +46,21 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 
 ```bash
 cp .env.example .env
+export R2STUDIO_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
 docker compose up --build
 ```
 
 - 대시보드: `http://localhost:5173`
+- API 요청: `Authorization: Bearer $R2STUDIO_BOOTSTRAP_TOKEN`
 - API 상태: `http://localhost:3001/api/health`
+
+```bash
+curl --fail \
+  -H "Authorization: Bearer $R2STUDIO_BOOTSTRAP_TOKEN" \
+  http://localhost:3001/api/goals
+```
+
+대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 API 요청에 전송한다. non-null logical Project workspace를 설정하는 UI는 아직 없으므로, workspace를 지정해야 하면 인증된 API client를 사용한다. `sessionStorage` 보관은 운영 secret manager나 SSO를 대체하지 않는다.
 
 로컬 개발:
 
@@ -55,6 +68,7 @@ docker compose up --build
 cp .env.example .env
 docker compose up -d postgres
 npm ci
+export R2STUDIO_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
 npm run db:migrate
 npm run dev
 ```
@@ -110,13 +124,14 @@ web/                 React/Vite 운영 대시보드
 
 현재 구현은 내부 프로토타입용이다. 다음 기능은 제공하지 않는다.
 
-- 사용자 인증, tenant별 권한, 네트워크 경계
+- OIDC/외부 identity provider, Worker service identity, PostgreSQL service role/RLS
+- 적대적 Runtime을 위한 per-agent volume·non-root·읽기 전용 verifier·네트워크 격리
 - 외부 발송·배포·결제·삭제 도구
 - 공급자 실제 청구액 정산
 - 분산 scheduler, queue, 고가용성
 - 자동 rollback, backup scheduler, telemetry backend
 - OpenAPI 자동 생성과 SDK
 
-실행 계약의 `scope`는 현재 Runtime prompt와 checkpoint에 적용하는 정책 정보이며, OS 수준 filesystem sandbox나 workspace root allowlist는 아니다. `web` 도구는 네트워크 접근을 열 수 있으므로 `maxExternalActions: 0`에서도, 외부 action 예산이 0보다 큰 계약도 승인 모델·action accounting이 구현될 때까지 checkout 단계에서 fail-closed로 `blocked` 처리한다. snapshot의 DB-level write 권한 분리와 immutable evidence는 아직 없다.
+Project/Agent workspace는 raw 절대 경로 대신 `{ rootKey, relativePath }`로 저장하며, Worker는 `R2STUDIO_WORKSPACE_ROOTS_JSON` allowlist 안에서 `realpath` containment와 디렉터리 검사를 통과한 경로만 사용한다. HTTP Runtime도 `R2STUDIO_HTTP_RUNTIME_ORIGINS`의 exact HTTPS origin만 호출하고 redirect를 따르지 않는다. 이 정책들은 모든 Runtime의 물리적 sandbox, DNS 수준 egress 검증, DB 쓰기 권한 분리, immutable evidence를 대체하지 않는다. 실행 계약 `scope` 역시 Runtime prompt/checkpoint 정책으로 남아 있다.
 
 구현 순서는 [로드맵](docs/ROADMAP.md)을 기준으로 하며, 자율 반복 작업은 [루프 엔지니어링 규약](docs/LOOP_ENGINEERING.md)을 반드시 적용한다.

@@ -1,4 +1,5 @@
 import { createPool } from "../server/db.js";
+import { redactValue } from "../shared/redaction.js";
 import { CompanyWorker } from "./worker.js";
 
 const pool = createPool();
@@ -7,7 +8,7 @@ const intervalMs = Number(process.env.WORKER_TICK_MS ?? 30_000);
 
 async function tick(): Promise<void> {
   try { const count = await worker.tick(); if (count > 0) console.log(`worker: ${count} heartbeat 실행`); }
-  catch (error) { console.error("worker tick failed", error); }
+  catch (error) { console.error("worker tick failed", redactValue(error)); }
 }
 await tick();
 const timer = setInterval(() => void tick(), intervalMs);

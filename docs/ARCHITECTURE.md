@@ -10,29 +10,30 @@ R2Studio는 여러 LLM 직원을 지속적으로 실행하면서도 업무 상�
 - 장기기억은 승인된 Wiki이며 대화 전문이나 임의 embedding 저장소가 아니다.
 - 외부·비가역 행동은 명시적 승인 경계 밖에서 실행하지 않는다.
 - Issue 실행은 revision된 실행 계약의 checkout preflight를 통과한 뒤에만 시작한다. 현재 미구현된 제어는 로드맵에 표시한다.
+- API request는 Bearer principal의 company membership/role로 범위를 정한다. 이는 application-level 경계이며 DB RLS/service role을 뜻하지 않는다.
 
 ## 컴포넌트
 
 | 컴포넌트 | 책임 | 구현 |
 |---|---|---|
-| Web | 운영 대시보드 | React/Vite, `web/` |
-| API | 입력 검증, 상태 전이, 조회, 승인 | Express/Zod, `src/server/` |
+| Web | 운영 대시보드 | React/Vite. Bearer token·선택 회사 ID를 sessionStorage에서 읽어 API 요청에 넣는다. non-null Project logical workspace 입력은 아직 없다. |
+| API | Bearer principal 인증, company/role 검사, 입력 검증, 상태 전이, 조회, 승인 | Express/Zod, `src/server/` |
 | Worker | scheduler, checkout, prompt 구성, Runtime 호출, 결과 저장 | `src/worker/` |
 | Runtime | OpenAI Responses, Codex CLI, HTTP, deterministic adapter | `src/worker/runtime.ts` |
 | PostgreSQL | 상태, lock, migration, audit | `db/` |
-| Workspace | Project workspace가 있으면 우선하고, 없으면 Issue 담당 Agent의 workspace(없으면 `runtime/agents/<slug>/workspace`)를 쓰는 유효 실행 경계. Reviewer도 같은 Issue workspace를 재사용 | `projects.workspace_path ?? issue assignee workspace ?? default` |
+| Workspace | Project logical workspace가 있으면 우선하고, 없으면 Issue 담당 Agent의 logical workspace(없으면 `agents/<slug>/workspace`)를 canonical directory로 해석한다. Reviewer도 같은 reference를 재사용 | `{ rootKey, relativePath }` + `R2STUDIO_WORKSPACE_ROOTS_JSON` |
 
 ## 배포 구조
 
 ```text
-Browser :5173
-    ↓ /api proxy
+Authenticated API client / Browser :5173
+    ↓ Bearer token + optional X-R2-Company-Id
 Express API :3001 ─────┐
                        ├─ PostgreSQL :5432
 Worker scheduler ──────┘
     ├─ OpenAI Responses API
     ├─ Codex CLI + 유효 실행 workspace
-    ├─ HTTP JSON Runtime
+    ├─ exact-origin allowlisted HTTP JSON Runtime
     └─ Deterministic Runtime
 ```
 
@@ -44,15 +45,15 @@ Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migra
 2. Builder 또는 Reviewer는 후보 Issue를 transaction 안에서 `FOR UPDATE SKIP LOCKED`로 선택한다. Builder는 `todo`·`in_progress`, Reviewer는 아직 현재 revision evidence가 없는 `in_review` Issue만 고른다.
 3. 현재 실행 계약 revision과 SHA-256 snapshot을 읽고 checkout preflight를 수행한다. Builder는 계약 누락·무결성 실패, Agent 도구 불일치, 고위험, `web` 도구, 외부 action 예산, Issue 반복·실패·예약 비용 상한, Agent 월 예산 부족을 Runtime 전에 `blocked` checkpoint/activity로 남긴다. Reviewer는 계약 누락·무결성 실패·고위험·`web`/외부 action 계약을 verifier 시작 전에 차단한다.
 4. 통과한 경우 heartbeat run을 만들고 Agent lease와 Issue lease를 run ID에 묶어 claim한다. Builder는 비용 예약까지 성공해야 Runtime으로 진행한다.
-5. Issue가 Project workspace에 연결되어 있으면 그것을, 아니면 Issue 담당 Agent의 workspace(없으면 직원 slug 기반 기본 workspace)를 유효 실행 workspace로 사용한다. Reviewer도 동일 Issue workspace를 재사용한다.
+5. Issue가 Project logical workspace에 연결되어 있으면 그것을, 아니면 Issue 담당 Agent의 logical workspace(없으면 `agents/<slug>/workspace`)를 사용한다. Worker는 configured root의 `realpath` 안에 있는 directory만 해석하며, raw legacy `workspace_path`, symlink escape, 미등록 root는 checkout을 `blocked`로 만든다. Agent 기본 workspace만 containment 검사 뒤 생성할 수 있고 Reviewer는 같은 canonical workspace를 재사용한다.
 6. Builder Runtime의 유효 도구 집합은 실행 계약 `allowedTools`로 축소하고, timeout은 `min(Agent maxRuntimeSeconds, contract maxRuntimeSeconds)`로 축소한다. 실행 계약의 scope·stop condition·rollback·escalation은 prompt와 checkpoint 지침으로 함께 전달된다.
-7. 승인·범위·만료를 만족하는 Wiki 최대 12개와 승인된 Skill을 선택하고, 역할 정책·업무·수락 조건·실행 계약·컨텍스트·JSON 출력 계약으로 prompt를 구성한다.
+7. 승인·범위·만료를 만족하는 Wiki 최대 12개와 승인된 Skill을 선택하고, 역할 정책·업무·수락 조건·실행 계약·컨텍스트·JSON 출력 계약으로 prompt를 구성한다. prompt와 Runtime 결과를 저장·전송하기 전 best-effort redaction을 적용한다.
 8. Zod schema로 Runtime 결과를 검증한다.
 9. 완료 후보면 Runtime checkpoint의 blocker를 확인한 뒤, 현재 criterion revision의 source-controlled verifier batch를 유효 실행 workspace에서 실행한다.
 10. Worker batch가 모든 criterion을 PASS하면 `in_review`, 아니면 `blocked`로 결정한다. `checkpoint.verification`은 관찰 메모로만 저장한다.
 11. 결과를 저장하기 직전에 status/version·계약 revision·Issue lease 만료 여부를 다시 확인한다. lease가 달라졌거나 만료되었으면 결과를 저장하지 않고 heartbeat run을 `superseded`로 기록한다.
 12. 정상 결과의 상태 변경, checkpoint, work product, verifier batch/result, memory proposal, heartbeat run, activity/audit event를 같은 transaction으로 저장하고 Issue lease를 해제한다.
-13. `in_review` Issue는 Reviewer Worker가 같은 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 verifier를 별도 heartbeat에서 재실행한다. Reviewer batch가 PASS한 뒤 신뢰된 내부 운영자의 review action이 `done`을 확정한다.
+13. `in_review` Issue는 Reviewer Worker가 같은 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 verifier를 별도 heartbeat에서 재실행한다. Reviewer batch가 PASS한 뒤 같은 회사의 인증된 `owner` 또는 `reviewer` review action이 `done`을 확정한다.
 14. Agent lease를 해제하고 다음 scheduler tick을 기다린다.
 
 할당 업무가 없는 직원은 `last_heartbeat_at`만 갱신하며 LLM 호출과 heartbeat run을 만들지 않는다.
@@ -71,7 +72,7 @@ Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migra
 - Issue는 scope, 허용 도구, risk class, 반복·시간·비용·실패·외부 action 상한, stop condition, rollback, escalation owner를 가진 revision된 실행 계약이 있어야 checkout할 수 있다. 기존 Issue처럼 계약 revision이 없거나 snapshot digest가 맞지 않으면 fail-closed로 `blocked`가 된다.
 - `done` 또는 `in_review`를 요청한 Runtime 결과는 blocker 없는 checkpoint와 현재 criterion revision·실행 계약 revision/digest 전체에 대응하는 Worker verifier PASS batch가 있을 때만 `in_review`가 된다. 모델의 verification 문장 수와 artifact 선언은 gate에 사용하지 않는다.
 - `workspace.file.v1`은 유효 실행 workspace 내부의 일반 파일을 `realpath`, 크기 상한, SHA-256으로 확인한다. `npm.*` key는 source-controlled 고정 argv, 정리된 환경, timeout, 출력 상한으로 실행한다. legacy criterion·미등록 key·missing/symlink artifact는 fail-closed다.
-- Reviewer Worker가 `in_review` Issue의 registry를 별도 batch로 재실행한다. batch는 현재 `criteria_revision`, `status_version`, 실행 계약 revision/digest, registry digest와 일치해야 하며, 정상 결과 batch의 실패는 `blocked`, PASS batch는 신뢰된 내부 운영자의 review action을 통해 `done` 또는 `blocked`를 기록한다. 현재 agent ID 검사는 인증이 아니라 구조적 workflow 분리이며, P0-3 RBAC 전에는 신뢰 경계가 아니다.
+- Reviewer Worker가 `in_review` Issue의 registry를 별도 batch로 재실행한다. batch는 현재 `criteria_revision`, `status_version`, 실행 계약 revision/digest, registry digest와 일치해야 하며, 정상 결과 batch의 실패는 `blocked`, PASS batch는 인증된 `owner` 또는 `reviewer`의 review action을 통해 `done` 또는 `blocked`를 기록한다. review body는 caller가 지정하는 agent ID를 받지 않으며, human actor principal과 membership role을 audit에 기록한다.
 - Builder의 고위험·`web`·`maxExternalActions > 0` 계약은 Issue Approval과 action accounting이 구현될 때까지 checkout 전에 `blocked`된다. 해당 계약은 Reviewer verifier도 시작하지 않는다.
 - Goal의 `achieved`는 연결 Issue가 하나 이상이고 모두 `done`이며 work product가 있을 때만 허용된다.
 
@@ -94,11 +95,11 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 
 ### Codex CLI
 
-직원별 workspace와 `CODEX_HOME`을 사용하고 JSON schema, timeout, sandbox를 강제한다. Docker에서는 Worker 컨테이너가 쓰기 가능한 격리 경계다. 민감한 host 경로나 Docker socket을 mount하지 않는다.
+승인된 logical workspace 안에 Codex 상태 디렉터리를 두고 JSON schema, timeout, `workspace-write`/`read-only` sandbox 요청을 사용한다. schema/result 임시 directory는 안전한 slug prefix로 만들고 `finally`에서 정리한다. Linux timeout은 detached process group에 `SIGTERM` 후 250ms grace를 거쳐 `SIGKILL`을 보내며, 1초 내 `close`가 오지 않아도 bounded error로 반환한다. child environment에서 token/password/DB/proxy 계열 값을 제거한다. 이는 physical runner isolation이 아니다. Worker는 현재 전체 `runtime/agents` volume을 mount하며 per-agent mount, non-root namespace, egress firewall은 P0-3b 이후 항목이다.
 
 ### HTTP JSON
 
-`LLM_RUNTIME_URL`로 prompt와 구조화된 context를 전송하고 선택적으로 bearer token을 사용한다. 응답은 동일 Runtime schema를 통과해야 한다.
+`LLM_RUNTIME_URL`의 origin은 `R2STUDIO_HTTP_RUNTIME_ORIGINS` JSON allowlist의 canonical exact HTTPS origin과 같아야 한다. userinfo, fragment, IP literal, loopback host, redirect는 거부되며 선택적 bearer token은 redaction 대상이다. 응답은 동일 Runtime schema를 통과한다. DNS pinning·egress proxy는 아직 없다.
 
 ### Deterministic
 
@@ -117,26 +118,30 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 ## 안전 경계
 
 - API와 Runtime 출력을 구조적으로 검증한다.
+- `/api/health` 외 API는 Bearer token을 요구하고, 선택 company membership과 endpoint 역할을 application level에서 검사한다. human activity/audit에는 principal ID를 기록한다.
+- request/response, Worker 오류, verifier excerpt, 저장 payload에는 best-effort redaction을 적용한다.
+- workspace root allowlist는 raw host path를 API/DB 입력으로 받지 않고 logical reference를 canonical directory로 해석한다.
 - filesystem verifier artifact는 유효 실행 workspace 안의 일반 파일이어야 하며, DB에는 host 절대 경로 대신 상대 경로·hash·크기·media type·resolved path hash만 남긴다.
-- verifier registry는 source code에 고정되어 있고 criterion Runtime/API 입력은 command, argv, 환경을 제공할 수 없다. 다만 Project `workspacePath`는 별도 API 정책 입력이며 현재 root allowlist가 없어 command verifier cwd의 보안 경계가 아니다.
+- verifier registry는 source code에 고정되어 있고 criterion Runtime/API 입력은 command, argv, 환경을 제공할 수 없다. command cwd는 Worker가 검증한 logical workspace다.
 - 승인되지 않은 Wiki와 Skill은 컨텍스트에 포함하지 않는다.
 - 외부 발송, 배포, 결제, 삭제는 현재 도구로 제공하지 않는다.
 - Issue Builder Runtime의 `allowedTools`는 계약 값으로 축소되고 timeout도 계약 상한으로 축소된다. 그러나 `allowedTools`는 외부 행동 adapter·OS 권한 allowlist 전체를 대체하지 않는다.
-- 실행 계약의 scope include/exclude는 prompt와 checkpoint 정책이다. workspace filesystem 또는 네트워크의 OS 수준 containment를 집행하지 않으므로 보안 경계가 아니다.
+- 실행 계약의 scope include/exclude는 prompt와 checkpoint 정책이다. workspace root selection과 HTTP Runtime URL 검증은 집행하지만 Runtime filesystem syscall·DNS/network egress·scope 내 변경 자체를 OS 수준에서 containment하지는 않는다.
 - Builder의 고위험 계약과 외부 action 예산은 자동 실행하지 않고 checkout 전에 막는다. 승인 record·action accounting·idempotency가 생기기 전에는 이를 해제할 수 없다.
 
 프로덕션 요구사항은 [보안 모델](SECURITY.md)을 따른다.
 
 ## 현재 제약
 
-- 인증 없는 단일 회사 프로토타입
+- API의 OIDC/MFA/token lifecycle, Worker service identity, PostgreSQL RLS/service role 부재
 - 단일 scheduler와 DB polling
 - Task/Issue 이중 실행 모델
 - 실제 비용 정산, token telemetry, error fingerprint·stagnation 판정, retry backoff 부재
 - OpenAPI, pagination, API versioning 부재
 - 자동 backup, retention, distributed tracing 부재
-- registry command가 Agent write workspace의 package script를 실행하고 Project workspace root allowlist가 없으므로 read-only verifier image/evidence store 부재
-- workspace fingerprint가 파일 내용 snapshot이 아니고 verifier output excerpt redaction이 부재
+- registry command가 Agent write workspace의 package script를 실행하므로 read-only verifier image/evidence store 부재
+- workspace fingerprint가 파일 내용 snapshot이 아니며 redaction은 artifact·arbitrary encoding을 완전하게 덮지 못함
+- physical runner isolation, per-agent volume, network egress firewall, DNS rebinding 방어 부재
 - 실행 계약 scope의 OS 수준 집행, 외부 action accounting·승인 resume, lease 갱신/복구 부재
 - benchmark suite 부재
 

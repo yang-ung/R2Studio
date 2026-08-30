@@ -4,8 +4,10 @@ import { loadIssueExecutionContract, type ExecutionContract, type StoredExecutio
 import { loadIssueCriteria, persistVerificationBatch } from "../server/issue-verification.js";
 import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
 import { compilePrompt, selectWiki, type CheckpointContext, type WikiContext } from "./prompt.js";
-import { resolveWorkspacePath, selectRuntime, type LlmRuntime, type RuntimeAgent } from "./runtime.js";
+import { ensureRuntimeWorkspace, resolveRuntimeWorkspace, runtimeResultSchema, selectRuntime, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
 import { VERIFIER_REGISTRY_DIGEST, evaluateVerificationBatch, isCompletePassingBatch, type IssueCriterionContract } from "./verifiers.js";
+import { WorkspacePolicyError, type ResolvedWorkspaceReference } from "./workspace-policy.js";
+import { redactText, redactValue } from "../shared/redaction.js";
 
 const VERIFIER_MAX_SECONDS = 120;
 const LEASE_GRACE_SECONDS = 90;
@@ -13,8 +15,9 @@ const LEASE_GRACE_SECONDS = 90;
 const issueSelectColumns = `i.id, i.title, i.description, i.status::text AS status, i.status_version AS "statusVersion",
   i.criteria_revision AS "criteriaRevision", i.execution_contract_revision AS "executionContractRevision", i.priority,
   i.execution_lock_id AS "executionLockId", i.execution_lock_expires_at AS "executionLockExpiresAt",
-  COALESCE(p.slug, 'core') AS project_slug, p.workspace_path AS project_workspace_path,
-  owner.slug AS "assigneeSlug", owner.workspace_path AS "assigneeWorkspacePath"`;
+  COALESCE(p.slug, 'core') AS project_slug,
+  p.workspace_path AS "projectWorkspacePath", p.workspace_root_key AS "projectWorkspaceRootKey", p.workspace_relative_path AS "projectWorkspaceRelativePath",
+  owner.slug AS "assigneeSlug", owner.workspace_path AS "assigneeWorkspacePath", owner.workspace_root_key AS "assigneeWorkspaceRootKey", owner.workspace_relative_path AS "assigneeWorkspaceRelativePath"`;
 
 interface AgentRow extends RuntimeAgent {
   system_prompt: string;
@@ -55,9 +58,13 @@ interface IssueRow {
   executionLockId: string | null;
   executionLockExpiresAt: Date | null;
   project_slug: string;
-  project_workspace_path: string | null;
+  projectWorkspacePath: string | null;
+  projectWorkspaceRootKey: string | null;
+  projectWorkspaceRelativePath: string | null;
   assigneeSlug: string | null;
   assigneeWorkspacePath: string | null;
+  assigneeWorkspaceRootKey: string | null;
+  assigneeWorkspaceRelativePath: string | null;
 }
 
 interface CheckoutBlocker {
@@ -102,7 +109,7 @@ export class CompanyWorker {
   public async tick(): Promise<number> {
     const due = await this.pool.query<AgentRow>(
       `SELECT a.id, a.slug, a.name, a.role, a.system_prompt, a.allowed_actions, a.runtime_type AS "runtimeType", a.model,
-              a.workspace_path AS "workspacePath", a.codex_home_path AS "codexHomePath", a.max_runtime_seconds AS "maxRuntimeSeconds",
+              a.workspace_path AS "workspacePath", a.workspace_root_key AS "workspaceRootKey", a.workspace_relative_path AS "workspaceRelativePath", a.codex_home_path AS "codexHomePath", a.max_runtime_seconds AS "maxRuntimeSeconds",
               a.max_monthly_cents AS "maxMonthlyCents", a.monthly_spend_cents AS "monthlySpendCents",
               a.estimated_run_cents AS "estimatedRunCents", a.allowed_tools AS "allowedTools",
               d.policy_markdown AS department_policy, d.slug AS department_slug
@@ -150,6 +157,14 @@ export class CompanyWorker {
   }
 
   private async executeTask(agent: AgentRow, task: TaskRow): Promise<void> {
+    let executionAgent: AgentRow;
+    try {
+      const workspace = await ensureRuntimeWorkspace(agent);
+      executionAgent = { ...agent, workspacePath: workspace.path, workspaceRootKey: workspace.rootKey, workspaceRelativePath: workspace.relativePath };
+    } catch (error: unknown) {
+      await this.blockTaskForWorkspacePolicy(agent, task, error);
+      return;
+    }
     const runId = await this.startTaskRun(agent, task.id);
     if (!runId) return;
     try {
@@ -159,9 +174,8 @@ export class CompanyWorker {
       );
       if (!budget.rowCount) throw new Error("월 실행 예산이 소진되었습니다. 정책을 조정한 뒤 재개해야 합니다.");
       await this.pool.query("UPDATE heartbeat_runs SET reserved_cents = $1 WHERE id = $2", [budget.rows[0]?.reservedCents ?? 0, runId]);
-      const executionAgent: AgentRow = { ...agent, workspacePath: resolveWorkspacePath(agent) };
       const context = await this.loadRuntimeContext(agent, executionAgent, task, "task", task.id);
-      const result = await context.runtime.run({ prompt: context.prompt, agent: executionAgent, task, wiki: context.wiki, skills: context.skills });
+      const result = redactRuntimeResult(await context.runtime.run({ prompt: context.prompt, agent: executionAgent, task, wiki: context.wiki, skills: context.skills }));
       await withTransaction(this.pool, async (client) => {
         if (result.taskPatch) {
           const requested = result.taskPatch.status;
@@ -191,11 +205,12 @@ export class CompanyWorker {
     try {
       const work = this.issueWork(issue, criteria, contract.contract);
       const context = await this.loadRuntimeContext(agent, executionAgent, work, "issue", issue.id);
-      const result = await context.runtime.run({ prompt: context.prompt, agent: executionAgent, task: work, wiki: context.wiki, skills: context.skills });
+      const result = redactRuntimeResult(await context.runtime.run({ prompt: context.prompt, agent: executionAgent, task: work, wiki: context.wiki, skills: context.skills }));
       const requestedStatus = result.taskPatch?.status;
       const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
       const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
-      const verificationBatch = canEvaluate ? await evaluateVerificationBatch({ criteria, workspacePath: executionAgent.workspacePath }) : undefined;
+      const workspace = canEvaluate ? await resolveRuntimeWorkspace(executionAgent) : null;
+      const verificationBatch = canEvaluate ? await evaluateVerificationBatch({ criteria, workspace }) : undefined;
       const evidenceComplete = Boolean(verificationBatch && isCompletePassingBatch(criteria, verificationBatch, verificationBatch.results));
 
       await withTransaction(this.pool, async (client) => {
@@ -262,7 +277,7 @@ export class CompanyWorker {
   private async verifyIssueForReview(agent: AgentRow, claim: ReviewExecutionClaim): Promise<void> {
     const { issue, criteria, contract, runId, executionAgent } = claim;
     try {
-      const batch = await evaluateVerificationBatch({ criteria, workspacePath: executionAgent.workspacePath });
+      const batch = await evaluateVerificationBatch({ criteria, workspace: await resolveRuntimeWorkspace(executionAgent) });
       const evidenceComplete = isCompletePassingBatch(criteria, batch, batch.results);
       await withTransaction(this.pool, async (client) => {
         await this.assertIssueLease(client, claim);
@@ -331,7 +346,14 @@ export class CompanyWorker {
         }
         const criteria = await loadIssueCriteria(client, issue.id, issue.criteriaRevision);
         const effectiveAgent: AgentRow = { ...agent, allowedTools: policy.allowedTools, maxRuntimeSeconds: policy.maxRuntimeSeconds, maxMonthlyCents: policy.maxMonthlyCents, monthlySpendCents: policy.monthlySpendCents, estimatedRunCents: policy.estimatedRunCents };
-        const executionAgent: AgentRow = { ...effectiveAgent, workspacePath: this.issueWorkspacePath(issue, effectiveAgent), allowedTools: [...contract.contract.allowedTools], maxRuntimeSeconds: Math.min(policy.maxRuntimeSeconds, contract.contract.budget.maxRuntimeSeconds) };
+        let approvedWorkspace: ResolvedWorkspaceReference;
+        try {
+          approvedWorkspace = await ensureRuntimeWorkspace(this.issueWorkspaceAgent(issue, effectiveAgent));
+        } catch (error: unknown) {
+          await this.recordPreflightBlock(client, agent, issue, contract, this.workspacePolicyBlocker(error));
+          return { kind: "blocked", issueId: issue.id };
+        }
+        const executionAgent: AgentRow = { ...effectiveAgent, workspacePath: approvedWorkspace.path, workspaceRootKey: approvedWorkspace.rootKey, workspaceRelativePath: approvedWorkspace.relativePath, allowedTools: [...contract.contract.allowedTools], maxRuntimeSeconds: Math.min(policy.maxRuntimeSeconds, contract.contract.budget.maxRuntimeSeconds) };
         const leaseSeconds = this.issueLeaseSeconds(executionAgent.maxRuntimeSeconds, criteria.length);
         const started = await client.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, issue_id, status, execution_contract_revision, execution_contract_sha256) VALUES ($1, $2, $3, 'started', $4, $5) RETURNING id", [COMPANY_ID, agent.id, issue.id, contract.revision, contract.digest]);
         const runId = started.rows[0]?.id;
@@ -401,7 +423,14 @@ export class CompanyWorker {
           return { kind: "blocked", issueId: issue.id };
         }
         const criteria = await loadIssueCriteria(client, issue.id, issue.criteriaRevision);
-        const executionAgent: AgentRow = { ...agent, workspacePath: this.issueWorkspacePath(issue, agent) };
+        let approvedWorkspace: ResolvedWorkspaceReference;
+        try {
+          approvedWorkspace = await resolveRuntimeWorkspace(this.issueWorkspaceAgent(issue, agent));
+        } catch (error: unknown) {
+          await this.recordPreflightBlock(client, agent, issue, contract, this.workspacePolicyBlocker(error));
+          return { kind: "blocked", issueId: issue.id };
+        }
+        const executionAgent: AgentRow = { ...agent, workspacePath: approvedWorkspace.path, workspaceRootKey: approvedWorkspace.rootKey, workspaceRelativePath: approvedWorkspace.relativePath };
         const leaseSeconds = this.issueLeaseSeconds(0, criteria.length);
         const started = await client.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, issue_id, status, execution_contract_revision, execution_contract_sha256) VALUES ($1, $2, $3, 'started', $4, $5) RETURNING id", [COMPANY_ID, agent.id, issue.id, contract.revision, contract.digest]);
         const runId = started.rows[0]?.id;
@@ -435,7 +464,7 @@ export class CompanyWorker {
       if (!contract) return { blocker: { code: "execution_contract_missing", message: "Issue가 가리키는 실행 계약 snapshot을 찾을 수 없습니다.", nextAction: "Issue 실행 계약을 새 revision으로 다시 등록하고 상태를 todo로 전환하십시오." } };
       return { contract };
     } catch (error: unknown) {
-      return { blocker: { code: "execution_contract_integrity_failed", message: error instanceof Error ? error.message : String(error), nextAction: "계약 snapshot의 무결성과 입력 형식을 확인한 뒤 새 실행 계약 revision을 등록하십시오." } };
+      return { blocker: { code: "execution_contract_integrity_failed", message: redactText(error instanceof Error ? error.message : String(error)), nextAction: "계약 snapshot의 무결성과 입력 형식을 확인한 뒤 새 실행 계약 revision을 등록하십시오." } };
     }
   }
 
@@ -489,8 +518,8 @@ export class CompanyWorker {
     );
     const next = updated.rows[0];
     if (!next) throw new IssueLeaseLostError("Issue checkout blocker 기록이 다른 상태 변경과 충돌했습니다.");
-    await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, NULL, $3, '[]'::jsonb, '[]'::jsonb, $4, $5)", [issue.id, agent.id, `시스템 checkout preflight가 실행 계약 때문에 중단되었습니다: ${blocker.message}`, JSON.stringify([blocker.code]), blocker.nextAction]);
-    await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'system', $3, 'issue.checkout.blocked', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ reasonCode: blocker.code, message: blocker.message, nextAction: blocker.nextAction, statusVersion: next.statusVersion, executionContractRevision: contract?.revision ?? issue.executionContractRevision, executionContractDigest: contract?.digest ?? null })]);
+    await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, NULL, $3, '[]'::jsonb, '[]'::jsonb, $4, $5)", [issue.id, agent.id, redactText(`시스템 checkout preflight가 실행 계약 때문에 중단되었습니다: ${blocker.message}`), JSON.stringify([blocker.code]), redactText(blocker.nextAction)]);
+    await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'system', $3, 'issue.checkout.blocked', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify(redactValue({ reasonCode: blocker.code, message: blocker.message, nextAction: blocker.nextAction, statusVersion: next.statusVersion, executionContractRevision: contract?.revision ?? issue.executionContractRevision, executionContractDigest: contract?.digest ?? null }))]);
     await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
     await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.issue.checkout_blocked', $3)", [COMPANY_ID, agent.id, JSON.stringify({ issueId: issue.id, reasonCode: blocker.code, executionContractRevision: contract?.revision ?? issue.executionContractRevision })]);
   }
@@ -511,7 +540,7 @@ export class CompanyWorker {
   }
 
   private async failClaimedIssueRun(agentId: string, claim: IssueExecutionClaim | ReviewExecutionClaim, source: "worker" | "reviewer", error: unknown): Promise<void> {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = redactText(error instanceof Error ? error.message : String(error));
     const settled = await withTransaction(this.pool, async (client) => {
       const updated = await client.query<{ statusVersion: number }>(
         `UPDATE issues
@@ -526,20 +555,21 @@ export class CompanyWorker {
       if (!transition) return false;
       const blockerCode = `${source}_run_failed`;
       await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, '[]'::jsonb, '[]'::jsonb, $5, $6)", [claim.issue.id, agentId, claim.runId, `${source} 실행이 실패해 자동 재시도를 중단했습니다: ${message.slice(0, 2_000)}`, JSON.stringify([blockerCode]), "오류를 재현하고 계약·환경·rollback 계획을 갱신한 뒤 운영자가 todo로 재개하십시오."]);
-      await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'system', $3, 'issue.execution.failed', $4)", [COMPANY_ID, claim.issue.id, agentId, JSON.stringify({ runId: claim.runId, source, error: message.slice(0, 1_000), reasonCode: blockerCode, statusVersion: transition.statusVersion, executionContractRevision: claim.contract.revision, executionContractDigest: claim.contract.digest })]);
+      await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'system', $3, 'issue.execution.failed', $4)", [COMPANY_ID, claim.issue.id, agentId, JSON.stringify(redactValue({ runId: claim.runId, source, error: message.slice(0, 1_000), reasonCode: blockerCode, statusVersion: transition.statusVersion, executionContractRevision: claim.contract.revision, executionContractDigest: claim.contract.digest }))]);
       await client.query("UPDATE heartbeat_runs SET status = 'failed', error_message = $1, finished_at = now() WHERE id = $2", [message.slice(0, 5_000), claim.runId]);
       await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agentId]);
-      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.issue.failed', $3)", [COMPANY_ID, agentId, JSON.stringify({ runId: claim.runId, issueId: claim.issue.id, source, error: message.slice(0, 1_000) })]);
+      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.issue.failed', $3)", [COMPANY_ID, agentId, JSON.stringify(redactValue({ runId: claim.runId, issueId: claim.issue.id, source, error: message.slice(0, 1_000) }))]);
       return true;
     });
     if (!settled) await this.supersedeRun(agentId, claim.runId, "Issue checkout lease가 다른 실행으로 대체되어 결과를 저장하지 않았습니다.");
   }
 
   private async supersedeRun(agentId: string, runId: string, message: string): Promise<void> {
+    const redactedMessage = redactText(message);
     await withTransaction(this.pool, async (client) => {
-      await client.query("UPDATE heartbeat_runs SET status = 'superseded', error_message = $1, finished_at = now() WHERE id = $2 AND status = 'started'", [message.slice(0, 5_000), runId]);
+      await client.query("UPDATE heartbeat_runs SET status = 'superseded', error_message = $1, finished_at = now() WHERE id = $2 AND status = 'started'", [redactedMessage.slice(0, 5_000), runId]);
       await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agentId]);
-      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.superseded', $3)", [COMPANY_ID, agentId, JSON.stringify({ runId, reason: message.slice(0, 1_000) })]);
+      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.superseded', $3)", [COMPANY_ID, agentId, JSON.stringify(redactValue({ runId, reason: redactedMessage.slice(0, 1_000) }))]);
     });
   }
 
@@ -569,11 +599,11 @@ export class CompanyWorker {
   }
 
   private async failTaskRun(agentId: string, runId: string, taskId: string, error: unknown): Promise<void> {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = redactText(error instanceof Error ? error.message : String(error));
     await this.pool.query("UPDATE agents SET status = 'error' WHERE id = $1", [agentId]);
     await this.pool.query("UPDATE heartbeat_runs SET status = 'failed', error_message = $1, finished_at = now() WHERE id = $2", [message.slice(0, 5_000), runId]);
     await this.pool.query("UPDATE tasks SET run_attempts = run_attempts + 1, last_error = $1 WHERE id = $2", [message.slice(0, 5_000), taskId]);
-    await this.pool.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.failed', $3)", [COMPANY_ID, agentId, JSON.stringify({ runId, error: message.slice(0, 1_000) })]);
+    await this.pool.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.failed', $3)", [COMPANY_ID, agentId, JSON.stringify(redactValue({ runId, error: message.slice(0, 1_000) }))]);
   }
 
   private async loadRuntimeContext(agent: AgentRow, executionAgent: AgentRow, work: TaskRow, checkpointKind: "task" | "issue", checkpointId: string): Promise<{ runtime: LlmRuntime; prompt: string; wiki: WikiContext[]; skills: unknown[] }> {
@@ -584,14 +614,14 @@ export class CompanyWorker {
       this.pool.query("SELECT s.slug, s.title, s.description, s.content_markdown AS \"contentMarkdown\" FROM skills s JOIN agent_skill_assignments asa ON asa.skill_id = s.id WHERE asa.agent_id = $1 AND asa.enabled = true AND s.status = 'approved' ORDER BY asa.required DESC, s.updated_at DESC", [agent.id])
     ]);
     const selectedWiki = selectWiki(wiki.rows, { departmentSlug: agent.department_slug, agentSlug: agent.slug, projectSlug: work.project_slug, taskText: [work.title, work.objective, work.next_action].join(" ") });
-    const prompt = compilePrompt({ companyMission: company.rows[0]?.mission ?? "", agent: { name: agent.name, role: agent.role, systemPrompt: agent.system_prompt, departmentPolicy: agent.department_policy, allowedActions: agent.allowed_actions, allowedTools: executionAgent.allowedTools }, task: { title: work.title, objective: work.objective, nextAction: work.next_action, status: work.status }, checkpoint: checkpoint.rows[0], wiki: selectedWiki, skills: skills.rows });
+    const prompt = redactText(compilePrompt({ companyMission: company.rows[0]?.mission ?? "", agent: { name: agent.name, role: agent.role, systemPrompt: agent.system_prompt, departmentPolicy: agent.department_policy, allowedActions: agent.allowed_actions, allowedTools: executionAgent.allowedTools }, task: { title: work.title, objective: work.objective, nextAction: work.next_action, status: work.status }, checkpoint: checkpoint.rows[0], wiki: selectedWiki, skills: skills.rows }));
     return { runtime: this.fallbackRuntime ?? selectRuntime(executionAgent), prompt, wiki: selectedWiki, skills: skills.rows };
   }
 
   private async persistMemoryCandidates(client: pg.PoolClient, agentId: string, taskId: string | null, candidates: readonly { title: string; claim: string; evidence: string; reuseWhen: string; confidence: number }[] | undefined): Promise<void> {
     for (const memory of candidates ?? []) {
       if (memory.confidence < 0.8) continue;
-      await client.query("INSERT INTO memory_proposals (company_id, source_agent_id, task_id, title, claim, evidence, reuse_when, confidence) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [COMPANY_ID, agentId, taskId, memory.title, memory.claim, memory.evidence, memory.reuseWhen, memory.confidence]);
+      await client.query("INSERT INTO memory_proposals (company_id, source_agent_id, task_id, title, claim, evidence, reuse_when, confidence) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [COMPANY_ID, agentId, taskId, redactText(memory.title), redactText(memory.claim), redactText(memory.evidence), redactText(memory.reuseWhen), memory.confidence]);
     }
   }
 
@@ -611,8 +641,45 @@ export class CompanyWorker {
     return { id: issue.id, title: issue.title, objective: `${issue.description}\n\n실행 계약(변경 불가):\n${executionContract}\n\n수락 조건:\n${acceptanceCriteria}`, next_action: "실행 계약 범위 안에서 수락 조건을 만족하는 다음 검증 가능한 행동을 수행한다. 범위·민감정보·승인·verifier 충돌이 발생하면 즉시 checkpoint blocker와 escalation을 기록한다.", status: issue.status, priority: issue.priority, project_slug: issue.project_slug, requires_review: true, requires_approval: false };
   }
 
-  private issueWorkspacePath(issue: IssueRow, fallbackAgent: AgentRow): string {
-    return resolveWorkspacePath({ slug: issue.assigneeSlug ?? fallbackAgent.slug, workspacePath: issue.project_workspace_path ?? issue.assigneeWorkspacePath ?? fallbackAgent.workspacePath });
+  private issueWorkspaceAgent(issue: IssueRow, fallbackAgent: AgentRow): AgentRow {
+    const slug = issue.assigneeSlug ?? fallbackAgent.slug;
+    const projectWorkspaceConfigured = issue.projectWorkspacePath !== null || issue.projectWorkspaceRootKey !== null || issue.projectWorkspaceRelativePath !== null;
+    if (projectWorkspaceConfigured) {
+      return {
+        ...fallbackAgent,
+        slug,
+        workspacePath: issue.projectWorkspacePath,
+        workspaceRootKey: issue.projectWorkspaceRootKey,
+        workspaceRelativePath: issue.projectWorkspaceRelativePath
+      };
+    }
+    return {
+      ...fallbackAgent,
+      slug,
+      workspacePath: issue.assigneeWorkspacePath ?? fallbackAgent.workspacePath,
+      workspaceRootKey: issue.assigneeWorkspaceRootKey ?? fallbackAgent.workspaceRootKey ?? null,
+      workspaceRelativePath: issue.assigneeWorkspaceRelativePath ?? fallbackAgent.workspaceRelativePath ?? null
+    };
+  }
+
+  private workspacePolicyBlocker(error: unknown): CheckoutBlocker {
+    const detail = redactText(error instanceof Error ? error.message : String(error));
+    const reason = error instanceof WorkspacePolicyError ? error.code : "UNEXPECTED";
+    return {
+      code: "workspace_policy_violation",
+      message: `실행 workspace가 정책 검증을 통과하지 못했습니다 (${reason}): ${detail}`,
+      nextAction: "논리 workspace rootKey와 relativePath를 허용 root 아래의 실제 디렉터리로 수정하고, legacy raw workspace_path를 제거한 뒤 todo로 재개하십시오."
+    };
+  }
+
+  private async blockTaskForWorkspacePolicy(agent: AgentRow, task: TaskRow, error: unknown): Promise<void> {
+    const blocker = this.workspacePolicyBlocker(error);
+    await withTransaction(this.pool, async (client) => {
+      await client.query("UPDATE tasks SET status = 'blocked', next_action = $1, last_error = $2 WHERE id = $3 AND company_id = $4", [blocker.nextAction, blocker.message.slice(0, 5_000), task.id, COMPANY_ID]);
+      await client.query("INSERT INTO task_checkpoints (task_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, NULL, $3, '[]'::jsonb, '[]'::jsonb, $4, $5)", [task.id, agent.id, `시스템 preflight가 workspace 정책 때문에 Legacy Task 실행을 중단했습니다: ${blocker.message}`, JSON.stringify([blocker.code]), blocker.nextAction]);
+      await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
+      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.task.workspace_blocked', $3)", [COMPANY_ID, agent.id, JSON.stringify(redactValue({ taskId: task.id, reasonCode: blocker.code, message: blocker.message }))]);
+    });
   }
 
   private issueLeaseSeconds(runtimeSeconds: number, criterionCount: number): number {
@@ -623,4 +690,8 @@ export class CompanyWorker {
     const result = await this.pool.query<TaskRow>("SELECT id, title, objective, next_action, status, priority, project_slug, requires_review, requires_approval FROM tasks WHERE company_id = $1 AND owner_agent_id = $2 AND status IN ('todo', 'in_progress', 'blocked') ORDER BY priority ASC, updated_at ASC LIMIT 1", [COMPANY_ID, agentId]);
     return result.rows[0];
   }
+}
+
+function redactRuntimeResult(result: RuntimeResult): RuntimeResult {
+  return runtimeResultSchema.parse(redactValue(result));
 }

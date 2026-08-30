@@ -5,6 +5,8 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import { arch, platform, release } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
+import type { ResolvedWorkspaceReference } from "./workspace-policy.js";
+import { redactText } from "../shared/redaction.js";
 
 const MAX_ARTIFACT_BYTES = 10 * 1024 * 1024;
 const MAX_PROCESS_OUTPUT_BYTES = 256 * 1024;
@@ -151,18 +153,14 @@ export function criteriaContractDigest(criteria: readonly IssueCriterionContract
   return sha256(stableJson(criteria.map((criterion) => ({ id: criterion.id, position: criterion.position, description: criterion.description, verifierKey: criterion.verifierKey, verifierConfig: criterion.verifierConfig, legacy: criterion.legacy }))));
 }
 
-export async function evaluateVerificationBatch(input: { criteria: readonly IssueCriterionContract[]; workspacePath: string | null }): Promise<VerificationBatch> {
+export async function evaluateVerificationBatch(input: { criteria: readonly IssueCriterionContract[]; workspace: ResolvedWorkspaceReference | null }): Promise<VerificationBatch> {
   const startedAt = new Date();
   const contractDigest = criteriaContractDigest(input.criteria);
   let workspace: string | null = null;
   let workspaceFingerprint: string;
-  if (input.workspacePath) {
-    try {
-      workspace = await realpath(input.workspacePath);
-      workspaceFingerprint = sha256(workspace);
-    } catch {
-      workspaceFingerprint = sha256(`unavailable:${input.workspacePath}`);
-    }
+  if (input.workspace) {
+    workspace = input.workspace.path;
+    workspaceFingerprint = sha256(workspace);
   } else {
     workspaceFingerprint = sha256("unavailable:workspace");
   }
@@ -271,7 +269,7 @@ async function executeFixedCommand(criterionId: string, definition: CommandVerif
       outputBytes += chunk.length;
       if (Buffer.byteLength(outputExcerpt, "utf8") < MAX_PROCESS_OUTPUT_EXCERPT_BYTES) {
         const available = MAX_PROCESS_OUTPUT_EXCERPT_BYTES - Buffer.byteLength(outputExcerpt, "utf8");
-        outputExcerpt += chunk.toString("utf8").slice(0, available);
+        outputExcerpt += redactText(chunk.toString("utf8")).slice(0, available);
       }
     };
     let child;
@@ -310,7 +308,7 @@ async function executeFixedCommand(criterionId: string, definition: CommandVerif
 }
 
 function resultFromMessage(criterionId: string, verifierKey: string, verifierDefinitionDigest: string, outcome: VerificationOutcome, exitCode: number | null, startedAt: number, message: string, artifact: ArtifactManifestEntry | null = null): VerificationResult {
-  return { criterionId, verifierKey, verifierDefinitionDigest, outcome, exitCode, durationMs: Date.now() - startedAt, stdoutSha256: sha256(""), stderrSha256: sha256(message), outputExcerpt: message.slice(0, MAX_PROCESS_OUTPUT_EXCERPT_BYTES), artifact };
+  return { criterionId, verifierKey, verifierDefinitionDigest, outcome, exitCode, durationMs: Date.now() - startedAt, stdoutSha256: sha256(""), stderrSha256: sha256(message), outputExcerpt: redactText(message).slice(0, MAX_PROCESS_OUTPUT_EXCERPT_BYTES), artifact };
 }
 
 function aggregateBatchOutcome(results: readonly VerificationResult[]): VerificationBatchOutcome {

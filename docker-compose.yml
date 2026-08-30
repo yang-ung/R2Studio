@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: r2studio
       POSTGRES_DB: r2studio
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./db/migrations/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
@@ -23,7 +23,12 @@ services:
     environment:
       DATABASE_URL: postgresql://r2studio:r2studio@postgres:5432/r2studio
       PORT: 3001
-    ports: ["3001:3001"]
+      R2STUDIO_BOOTSTRAP_TOKEN: ${R2STUDIO_BOOTSTRAP_TOKEN:-}
+      R2STUDIO_BOOTSTRAP_COMPANY_ID: ${R2STUDIO_BOOTSTRAP_COMPANY_ID:-}
+      R2STUDIO_BOOTSTRAP_SUBJECT: ${R2STUDIO_BOOTSTRAP_SUBJECT:-local-owner}
+      R2STUDIO_BOOTSTRAP_DISPLAY_NAME: ${R2STUDIO_BOOTSTRAP_DISPLAY_NAME:-Local Owner}
+      R2STUDIO_WORKSPACE_ROOTS_JSON: ${R2STUDIO_WORKSPACE_ROOTS_JSON:-{"agents":"/app/runtime/agents"}}
+    ports: ["127.0.0.1:3001:3001"]
     depends_on:
       postgres: { condition: service_healthy }
   worker:
@@ -35,12 +40,12 @@ services:
       WORKER_TICK_MS: 30000
       LLM_RUNTIME_URL: ${LLM_RUNTIME_URL:-}
       LLM_RUNTIME_TOKEN: ${LLM_RUNTIME_TOKEN:-}
+      R2STUDIO_HTTP_RUNTIME_ORIGINS: ${R2STUDIO_HTTP_RUNTIME_ORIGINS:-[]}
+      R2STUDIO_WORKSPACE_ROOTS_JSON: ${R2STUDIO_WORKSPACE_ROOTS_JSON:-{"agents":"/app/runtime/agents"}}
       R2STUDIO_API_URL: http://api:3001
       CODEX_EXECUTABLE: codex
-      CODEX_USE_CONTAINER_SANDBOX: "true"
     volumes:
       - ./runtime/agents:/app/runtime/agents
-      - ${R2STUDIO_CODEX_AUTH_DIR:-./runtime/codex-auth}:/codex-auth
     depends_on:
       postgres: { condition: service_healthy }
   web:
@@ -49,7 +54,7 @@ services:
       target: web
     environment:
       API_PROXY_TARGET: http://api:3001
-    ports: ["5173:5173"]
+    ports: ["127.0.0.1:5173:5173"]
     depends_on: [api]
 volumes:
   postgres_data:

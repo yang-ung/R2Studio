@@ -81,9 +81,9 @@ npm run test:integration
 - TypeScript strict mode를 유지하고 `any` 대신 명시적 type을 사용한다.
 - DB 상태 변경은 불변조건이 여러 query에 걸치면 transaction과 lock을 사용한다.
 - 오류에는 비밀, prompt 전문, 인증 token을 포함하지 않는다.
-- verifier artifact는 Project workspace가 있으면 그것을, 없으면 Issue 담당 Agent workspace 또는 slug 기반 기본 workspace 안의 일반 파일만 허용한다. criterion config는 안전한 상대 경로·source-controlled verifier key만 사용한다. Project workspace path는 현재 root allowlist가 없어 신뢰된 내부 운영자만 설정한다.
+- verifier artifact는 Project logical workspace가 있으면 그것을, 없으면 Issue 담당 Agent workspace 또는 slug 기반 기본 workspace 안의 일반 파일만 허용한다. criterion config는 안전한 상대 경로·source-controlled verifier key만 사용한다. Worker는 configured root allowlist 안의 canonical directory로 해석한 workspace만 사용하며 raw `workspace_path`만 남은 Runtime은 실행하지 않는다.
 - 새 Issue API는 `executionContract`를 생략할 수 없고, 계약 변경은 새 revision으로만 기록한다. checkout 구현을 바꾸면 계약 누락·무결성 불일치·고위험·external action·도구 불일치·예산 초과에서 Runtime과 heartbeat run이 생기지 않는지 통합 테스트로 검증한다.
-- 계약의 scope와 `allowedTools`는 현재 prompt/Worker 정책 입력이지 OS 권한 경계가 아니다. filesystem sandbox, API 인증/RBAC, external-action idempotency·승인·accounting을 구현하기 전에는 이를 보안 통제로 주장하지 않는다.
+- 계약의 scope와 `allowedTools`는 현재 prompt/Worker 정책 입력이지 OS 권한 경계가 아니다. API 인증/RBAC와 logical workspace selection은 구현됐지만, filesystem sandbox, external-action idempotency·승인·accounting을 구현하기 전에는 이를 완전한 보안 통제로 주장하지 않는다.
 - 외부 action tool은 위험 등급, idempotency key, dry-run, 승인, audit를 갖추기 전 추가하지 않는다.
 
 ## PR/Issue 완료 템플릿

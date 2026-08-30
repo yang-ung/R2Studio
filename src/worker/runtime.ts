@@ -1,28 +1,91 @@
-import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, posix, win32 } from "node:path";
 import OpenAI from "openai";
 import { z } from "zod";
+import { httpRuntimeFetchOptions, validateHttpRuntimeEndpoint, type ValidatedHttpRuntimeEndpoint } from "./egress-policy.js";
+import { DEFAULT_WORKSPACE_ROOT_KEY, WorkspacePolicyError, ensureWorkspaceReference, resolveWorkspaceReference, type ResolvedWorkspaceReference, type WorkspaceReference } from "./workspace-policy.js";
+import { redactText, redactValue } from "../shared/redaction.js";
 
 export const runtimeResultSchema = z.object({
   summary: z.string().min(1).max(10_000),
   taskPatch: z.object({ status: z.enum(["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed"]).optional(), nextAction: z.string().min(3).max(1_000).optional() }).optional(),
-  checkpoint: z.object({ artifacts: z.array(z.string().min(1).max(500)).max(30).default([]), verification: z.array(z.string().min(1).max(1_000)).max(30).default([]), blockers: z.array(z.string().min(1).max(1_000)).max(20).default([]), nextAction: z.string().min(3).max(1_000) }).optional(),
+  checkpoint: z.object({ artifacts: z.array(z.string().min(1).max(500).refine(isSafeCheckpointArtifactReference, "checkpoint artifact는 안전한 workspace 상대 경로 또는 query 없는 HTTPS URL이어야 합니다.")).max(30).default([]), verification: z.array(z.string().min(1).max(1_000)).max(30).default([]), blockers: z.array(z.string().min(1).max(1_000)).max(20).default([]), nextAction: z.string().min(3).max(1_000) }).optional(),
   memoryCandidates: z.array(z.object({ title: z.string().min(3).max(180), claim: z.string().min(10).max(5_000), evidence: z.string().min(5).max(5_000), reuseWhen: z.string().min(5).max(2_000), confidence: z.number().min(0).max(1) })).max(8).optional()
 });
 export type RuntimeResult = z.infer<typeof runtimeResultSchema>;
-export interface RuntimeAgent { id: string; slug: string; name: string; role: string; runtimeType: "deterministic" | "openai_responses" | "codex_cli" | "http"; model: string | null; workspacePath: string | null; codexHomePath: string | null; maxRuntimeSeconds: number; maxMonthlyCents: number; monthlySpendCents: number; estimatedRunCents: number; allowedTools: string[]; }
+export interface RuntimeAgent { id: string; slug: string; name: string; role: string; runtimeType: "deterministic" | "openai_responses" | "codex_cli" | "http"; model: string | null; workspacePath: string | null; workspaceRootKey?: string | null; workspaceRelativePath?: string | null; codexHomePath: string | null; maxRuntimeSeconds: number; maxMonthlyCents: number; monthlySpendCents: number; estimatedRunCents: number; allowedTools: string[]; }
 export interface RuntimeInvocation { prompt: string; agent: RuntimeAgent; task: unknown; wiki: unknown[]; skills: unknown[]; }
 export interface LlmRuntime { run(input: RuntimeInvocation): Promise<RuntimeResult>; }
 
-export function resolveWorkspacePath(agent: Pick<RuntimeAgent, "slug" | "workspacePath">): string {
-  return resolve(agent.workspacePath ?? join(process.cwd(), "runtime", "agents", agent.slug, "workspace"));
+const CODEX_TERMINATION_GRACE_MS = 250;
+const CODEX_CLOSE_GRACE_MS = 1_000;
+
+export function codexRunDirectoryPrefix(slug: string): string {
+  // DB 외부 입력이 임시 디렉터리의 부모를 바꾸지 못하게 ASCII basename으로 축소한다.
+  const safeSlug = slug.slice(0, 256).normalize("NFKC").replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+  return join(tmpdir(), `r2studio-${safeSlug || "agent"}-`);
+}
+
+export function isSafeCheckpointArtifactReference(reference: string): boolean {
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/u.test(reference)) return isSafeHttpsArtifactUrl(reference);
+  if (reference.includes("\\") || reference.includes("\0") || isAbsolute(reference) || posix.isAbsolute(reference) || win32.isAbsolute(reference)) return false;
+  const segments = reference.split("/");
+  return segments.length > 0 && segments.every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+function isSafeHttpsArtifactUrl(reference: string): boolean {
+  try {
+    const url = new URL(reference);
+    return url.protocol === "https:" && url.hostname.length > 0 && url.username.length === 0 && url.password.length === 0 && url.search.length === 0 && url.hash.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+export function workspaceReferenceForAgent(agent: Pick<RuntimeAgent, "slug" | "workspacePath" | "workspaceRootKey" | "workspaceRelativePath">): WorkspaceReference {
+  const hasRootKey = agent.workspaceRootKey !== null && agent.workspaceRootKey !== undefined;
+  const hasRelativePath = agent.workspaceRelativePath !== null && agent.workspaceRelativePath !== undefined;
+  if (hasRootKey !== hasRelativePath) {
+    throw new WorkspacePolicyError("REFERENCE_INVALID", "workspace rootKey와 relativePath는 함께 설정되어야 합니다.");
+  }
+  if (hasRootKey && hasRelativePath) {
+    if (typeof agent.workspaceRootKey !== "string" || typeof agent.workspaceRelativePath !== "string") {
+      throw new WorkspacePolicyError("REFERENCE_INVALID", "workspace reference 형식이 올바르지 않습니다.");
+    }
+    return { rootKey: agent.workspaceRootKey, relativePath: agent.workspaceRelativePath };
+  }
+  if (agent.workspacePath !== null) {
+    throw new WorkspacePolicyError("REFERENCE_INVALID", "논리 workspace reference가 없는 legacy workspace_path는 실행할 수 없습니다.");
+  }
+  return { rootKey: DEFAULT_WORKSPACE_ROOT_KEY, relativePath: `${agent.slug}/workspace` };
+}
+
+export async function ensureRuntimeWorkspace(agent: Pick<RuntimeAgent, "slug" | "workspacePath" | "workspaceRootKey" | "workspaceRelativePath">): Promise<ResolvedWorkspaceReference> {
+  const workspace = await ensureWorkspaceReference(workspaceReferenceForAgent(agent));
+  assertResolvedWorkspaceMatchesAgent(agent, workspace);
+  return workspace;
+}
+
+export async function resolveRuntimeWorkspace(agent: Pick<RuntimeAgent, "slug" | "workspacePath" | "workspaceRootKey" | "workspaceRelativePath">): Promise<ResolvedWorkspaceReference> {
+  const workspace = await resolveWorkspaceReference(workspaceReferenceForAgent(agent));
+  assertResolvedWorkspaceMatchesAgent(agent, workspace);
+  return workspace;
+}
+
+function assertResolvedWorkspaceMatchesAgent(
+  agent: Pick<RuntimeAgent, "workspacePath">,
+  workspace: ResolvedWorkspaceReference
+): void {
+  if (agent.workspacePath !== null && agent.workspacePath !== workspace.path) {
+    throw new WorkspacePolicyError("SYMLINK_ESCAPE", "Runtime에 전달된 workspace path가 승인된 logical workspace와 일치하지 않습니다.");
+  }
 }
 
 export class OpenAIResponsesRuntime implements LlmRuntime {
   private readonly client: Pick<OpenAI, "responses">;
-  public constructor(apiKey = process.env.OPENAI_API_KEY, client?: Pick<OpenAI, "responses">) { if (!apiKey && !client) throw new Error("OPENAI_API_KEY가 필요합니다."); this.client = client ?? new OpenAI({ apiKey: apiKey! }); }
+  public constructor(apiKey = process.env.OPENAI_API_KEY, client?: Pick<OpenAI, "responses">) { if (!apiKey && !client) throw new Error("OPENAI_API_KEY가 필요합니다."); this.client = client ?? new OpenAI({ apiKey: apiKey!, baseURL: "https://api.openai.com/v1" }); }
   public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
     if (!input.agent.model) throw new Error(`${input.agent.slug}에 OpenAI model 설정이 필요합니다.`);
     const response = await this.client.responses.create({ model: input.agent.model, instructions: "반드시 지정된 JSON 객체만 반환한다. Markdown fence나 부가 설명을 쓰지 않는다.", input: input.prompt, max_output_tokens: 8_000 }, { signal: AbortSignal.timeout(input.agent.maxRuntimeSeconds * 1_000) });
@@ -33,35 +96,56 @@ export class OpenAIResponsesRuntime implements LlmRuntime {
 export class CodexCliRuntime implements LlmRuntime {
   public constructor(private readonly executable = process.env.CODEX_EXECUTABLE ?? "codex") {}
   public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
-    const workspace = resolveWorkspacePath(input.agent);
-    const codexHome = resolve(input.agent.codexHomePath ?? join(process.cwd(), "runtime", "agents", input.agent.slug, "codex-home"));
-    await mkdir(workspace, { recursive: true }); await mkdir(codexHome, { recursive: true });
-    const runDirectory = await mkdtemp(join(tmpdir(), `r2studio-${input.agent.slug}-`));
-    const schemaPath = join(runDirectory, "heartbeat.schema.json"); const outputPath = join(runDirectory, "result.json");
-    await writeFile(schemaPath, JSON.stringify(toJsonSchema()), "utf8");
-    const args = ["exec", "--ignore-user-config", "--json", "--cd", workspace, "--sandbox", sandboxFor(input.agent.allowedTools), "--output-schema", schemaPath, "--output-last-message", outputPath, "--skip-git-repo-check"];
-    // 네트워크는 명시적으로 web 권한을 받은 조사 업무에만 열어, 파일 작업 권한이 곧 외부 접근 권한이 되지 않게 한다.
-    if (input.agent.allowedTools.includes("web")) args.push("-c", "sandbox_workspace_write.network_access=true");
-    if (input.agent.model) args.push("--model", input.agent.model);
-    args.push(input.prompt);
-    let stdout = "";
-    try { stdout = await runCodex(this.executable, args, workspace, codexHome, input.agent.maxRuntimeSeconds); }
-    catch (error: unknown) { throw new Error(`Codex CLI 실행 실패: ${formatProcessError(error)}`); }
-    try { return completeCodexResult(runtimeResultSchema.parse(JSON.parse(await readFile(outputPath, "utf8"))), input); }
-    catch (error: unknown) {
-      const candidate = extractJsonObject(stdout);
-      if (candidate) return completeCodexResult(runtimeResultSchema.parse(candidate), input);
-      throw new Error(`Codex CLI가 구조화된 결과를 남기지 않았습니다: ${error instanceof Error ? error.message : String(error)} | stdout=${stdout.trim().slice(-2_000) || "(비어 있음)"}`);
+    const workspace = (await ensureRuntimeWorkspace(input.agent)).path;
+    // Codex 상태도 승인된 workspace 안에 두어 legacy codex_home_path가 별도 쓰기 경로가 되지 않게 한다.
+    const codexHome = join(workspace, ".r2studio-codex-home");
+    await mkdir(codexHome, { recursive: true });
+    const runDirectory = await mkdtemp(codexRunDirectoryPrefix(input.agent.slug));
+    let executionFailure: unknown;
+    try {
+      const schemaPath = join(runDirectory, "heartbeat.schema.json"); const outputPath = join(runDirectory, "result.json");
+      await writeFile(schemaPath, JSON.stringify(toJsonSchema()), "utf8");
+      const args = ["exec", "--ignore-user-config", "--json", "--cd", workspace, "--sandbox", sandboxFor(input.agent.allowedTools), "--output-schema", schemaPath, "--output-last-message", outputPath, "--skip-git-repo-check"];
+      // 네트워크는 명시적으로 web 권한을 받은 조사 업무에만 열어, 파일 작업 권한이 곧 외부 접근 권한이 되지 않게 한다.
+      if (input.agent.allowedTools.includes("web")) args.push("-c", "sandbox_workspace_write.network_access=true");
+      if (input.agent.model) args.push("--model", input.agent.model);
+      args.push(input.prompt);
+      let stdout = "";
+      try { stdout = await runCodex(this.executable, args, workspace, codexHome, input.agent.maxRuntimeSeconds); }
+      catch (error: unknown) { throw new Error(`Codex CLI 실행 실패: ${formatProcessError(error)}`); }
+      try { return completeCodexResult(runtimeResultSchema.parse(JSON.parse(await readFile(outputPath, "utf8"))), input); }
+      catch (error: unknown) {
+        const candidate = extractJsonObject(stdout);
+        if (candidate) return completeCodexResult(runtimeResultSchema.parse(candidate), input);
+        throw new Error(redactText(`Codex CLI가 구조화된 결과를 남기지 않았습니다: ${error instanceof Error ? error.message : String(error)} | stdout=${stdout.trim().slice(-2_000) || "(비어 있음)"}`));
+      }
+    } catch (error: unknown) {
+      executionFailure = error;
+      throw error;
+    } finally {
+      try {
+        await rm(runDirectory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch (cleanupError: unknown) {
+        if (executionFailure !== undefined) {
+          throw new AggregateError([executionFailure, cleanupError], "Codex CLI 실행과 임시 실행 디렉터리 정리에 모두 실패했습니다.");
+        }
+        throw new Error(`Codex 임시 실행 디렉터리를 정리하지 못했습니다: ${formatProcessError(cleanupError)}`);
+      }
     }
   }
 }
 
 export class HttpLlmRuntime implements LlmRuntime {
-  public constructor(private readonly endpoint: string, private readonly token?: string) {}
+  private readonly endpoint: ValidatedHttpRuntimeEndpoint;
+
+  public constructor(endpoint: string | ValidatedHttpRuntimeEndpoint, private readonly token?: string) {
+    this.endpoint = typeof endpoint === "string" ? validateHttpRuntimeEndpoint(endpoint) : endpoint;
+  }
+
   public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
-    const response = await fetch(this.endpoint, { method: "POST", headers: { "content-type": "application/json", ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) }, body: JSON.stringify(input), signal: AbortSignal.timeout(input.agent.maxRuntimeSeconds * 1_000) });
+    const response = await fetch(this.endpoint.endpoint, httpRuntimeFetchOptions({ method: "POST", headers: { "content-type": "application/json", ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) }, body: JSON.stringify(redactValue(input)), signal: AbortSignal.timeout(input.agent.maxRuntimeSeconds * 1_000) }));
     if (!response.ok) throw new Error(`LLM runtime HTTP ${response.status}`);
-    return runtimeResultSchema.parse(await response.json());
+    return runtimeResultSchema.parse(redactValue(await response.json()));
   }
 }
 
@@ -75,42 +159,107 @@ export class DeterministicRuntime implements LlmRuntime {
 export function selectRuntime(agent: RuntimeAgent): LlmRuntime {
   if (agent.runtimeType === "openai_responses") return new OpenAIResponsesRuntime();
   if (agent.runtimeType === "codex_cli") return new CodexCliRuntime();
-  if (agent.runtimeType === "http") { if (!process.env.LLM_RUNTIME_URL) throw new Error("LLM_RUNTIME_URL이 필요합니다."); return new HttpLlmRuntime(process.env.LLM_RUNTIME_URL, process.env.LLM_RUNTIME_TOKEN); }
+  if (agent.runtimeType === "http") { if (!process.env.LLM_RUNTIME_URL) throw new Error("LLM_RUNTIME_URL이 필요합니다."); return new HttpLlmRuntime(validateHttpRuntimeEndpoint(process.env.LLM_RUNTIME_URL), process.env.LLM_RUNTIME_TOKEN); }
   return new DeterministicRuntime();
 }
-function sandboxFor(tools: readonly string[]): "read-only" | "workspace-write" | "danger-full-access" {
+function sandboxFor(tools: readonly string[]): "read-only" | "workspace-write" {
   const mayWrite = tools.some((tool) => ["filesystem", "git", "test"].includes(tool));
   if (!mayWrite) return "read-only";
-  // Docker의 컨테이너 경계를 별도 sandbox로 사용하면 bwrap namespace 권한 없이도 직원 workspace에 산출물을 남길 수 있다.
-  return process.env.CODEX_USE_CONTAINER_SANDBOX === "true" ? "danger-full-access" : "workspace-write";
+  // Runtime 계약은 컨테이너 설정과 무관하게 허용 workspace 밖의 쓰기를 요구하지 않는다.
+  return "workspace-write";
 }
 async function runCodex(executable: string, args: string[], cwd: string, codexHome: string, timeoutSeconds: number): Promise<string> {
+  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
+    throw new Error("Codex CLI timeout은 0보다 큰 유한한 초 단위 값이어야 합니다.");
+  }
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { cwd, env: codexChildEnvironment(codexHome), stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(executable, args, {
+      cwd,
+      env: codexChildEnvironment(codexHome),
+      stdio: ["pipe", "pipe", "pipe"],
+      // POSIX에서는 별도 process group을 만들어 timeout이 손자 프로세스를 남기지 않게 한다.
+      detached: process.platform !== "win32"
+    });
     let stdout = "";
     let stderr = "";
-    const timer = setTimeout(() => child.kill("SIGTERM"), timeoutSeconds * 1_000);
-    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
-    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    let timedOut = false;
+    let terminationTimer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    let closeTimer: NodeJS.Timeout | undefined;
+    let settled = false;
+
+    const clearTimers = (): void => {
+      if (terminationTimer) clearTimeout(terminationTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (closeTimer) clearTimeout(closeTimer);
+    };
+    const settle = (callback: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      callback();
+    };
+    const timeoutError = (message: string, signal: NodeJS.Signals | null = "SIGKILL"): Error & { stdout: string; stderr: string; killed: boolean; signal: NodeJS.Signals | null } => Object.assign(new Error(message), { stdout, stderr, killed: true, signal });
+
+    child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+    child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
     child.on("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
+      settle(() => reject(error));
     });
     child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      if (code === 0) resolve(stdout);
-      else reject(Object.assign(new Error(`exit=${code ?? "null"} signal=${signal ?? "none"}`), { stdout, stderr, killed: signal !== null, signal }));
+      if (timedOut) {
+        settle(() => reject(timeoutError(`Codex CLI 시간 제한(${timeoutSeconds}초)을 초과해 프로세스 그룹 종료 절차를 실행했습니다.`, signal)));
+      } else if (code === 0) {
+        settle(() => resolve(stdout));
+      } else {
+        settle(() => reject(Object.assign(new Error(`exit=${code ?? "null"} signal=${signal ?? "none"}`), { stdout, stderr, killed: signal !== null, signal })));
+      }
     });
-    child.stdin.end();
+    terminationTimer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      signalCodexProcessGroup(child, "SIGTERM");
+      killTimer = setTimeout(() => {
+        if (settled) return;
+        signalCodexProcessGroup(child, "SIGKILL");
+        closeTimer = setTimeout(() => {
+          if (settled) return;
+          settle(() => reject(timeoutError(`Codex CLI 시간 제한(${timeoutSeconds}초) 뒤 SIGKILL을 보냈지만 ${CODEX_CLOSE_GRACE_MS}ms 안에 close 이벤트가 도착하지 않았습니다.`)));
+          releaseCodexChildStreams(child);
+        }, CODEX_CLOSE_GRACE_MS);
+      }, CODEX_TERMINATION_GRACE_MS);
+    }, Math.ceil(timeoutSeconds * 1_000));
+    child.stdin?.end();
   });
+}
+
+function signalCodexProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (process.platform !== "win32" && child.pid !== undefined) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // child가 이미 종료됐거나 group signal을 허용하지 않는 환경이면 direct child 종료를 시도한다.
+    }
+  }
+  try { child.kill(signal); } catch { /* 이미 종료된 child는 별도 처리할 필요가 없다. */ }
+}
+
+function releaseCodexChildStreams(child: ChildProcess): void {
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+  child.unref();
 }
 function codexChildEnvironment(codexHome: string): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome };
-  // Codex child는 Worker DB에 연결할 이유가 없으므로, 관례적인 PostgreSQL 연결 변수를 넘기지 않는다.
-  for (const name of ["DATABASE_URL", "PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD", "PGSSLMODE", "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD", "LLM_RUNTIME_URL", "LLM_RUNTIME_TOKEN"]) delete environment[name];
+  // Codex child는 Worker 제어 평면의 credential과 proxy를 상속할 이유가 없다.
+  for (const name of Object.keys(environment)) {
+    if (/(?:^|_)(?:token|secret|password|pass|api_key|private_key|database_url|connection_string)(?:$|_)/i.test(name) || /^(?:PG|POSTGRES_|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|OPENAI_BASE_URL)/i.test(name)) delete environment[name];
+  }
   return environment;
 }
-function formatProcessError(error: unknown): string { if (!(error instanceof Error)) return String(error); const detail = error as Error & { stdout?: string; stderr?: string; killed?: boolean; signal?: string | null }; return [error.message, detail.killed ? "killed=true" : "", detail.signal ? `signal=${detail.signal}` : "", detail.stderr?.trim() ? `stderr=${detail.stderr.trim().slice(-2_000)}` : "", detail.stdout?.trim() ? `stdout=${detail.stdout.trim().slice(-1_000)}` : ""].filter(Boolean).join(" | "); }
+function formatProcessError(error: unknown): string { if (!(error instanceof Error)) return redactText(String(error)); const detail = error as Error & { stdout?: string; stderr?: string; killed?: boolean; signal?: string | null }; return redactText([error.message, detail.killed ? "killed=true" : "", detail.signal ? `signal=${detail.signal}` : "", detail.stderr?.trim() ? `stderr=${detail.stderr.trim().slice(-2_000)}` : "", detail.stdout?.trim() ? `stdout=${detail.stdout.trim().slice(-1_000)}` : ""].filter(Boolean).join(" | ")); }
 function extractJsonObject(stdout: string): unknown | undefined {
   for (const line of stdout.trim().split("\n").reverse()) {
     try {

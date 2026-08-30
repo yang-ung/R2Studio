@@ -11,17 +11,23 @@
 
 ## P0 — 안전한 내부 운영 기반
 
-### 인증과 권한 — 미구현
+### 인증과 권한 — 부분 구현
 
-- API 사용자 인증과 Worker service identity
-- company/role/resource 기반 authorization
-- CORS, rate limit, request ID, 보안 header
+- API Bearer token의 SHA-256 저장, active principal/membership 검사, 다중 membership company 선택, endpoint role 검사, human actor principal audit가 구현되어 있다.
+- API resource query는 선택된 company ID로 application-level filter를 적용한다.
+- request ID와 기본 보안 header, response/Worker/verifier excerpt의 best-effort redaction이 구현되어 있다.
+
+추가 구현:
+
+- Worker service identity와 service-to-service 인증
+- PostgreSQL service role/RLS와 DB-level tenant/write 권한 분리
+- OIDC/MFA, token 발급·만료·회전 API, CORS allowlist, rate limit, CSRF/abuse 정책
 
 완료 기준:
 
-- 인증 없는 모든 상태 변경이 거부된다.
-- 다른 company 자원 ID로 접근할 수 없다.
-- 권한 matrix의 허용·거부 통합 테스트가 있다.
+- 인증 없는 모든 상태 변경이 거부되고, 회사/역할 matrix의 허용·거부 통합 테스트가 있다.
+- 다른 company 자원 ID가 application-level과 DB-level 모두에서 접근 불가하다.
+- Worker와 API가 서로 다른 최소 권한 DB/service identity를 사용한다.
 
 ### 루프 제어 plane — 부분 구현
 
@@ -53,13 +59,13 @@
 
 - 일반 상태 PATCH에서 `in_review`, `done`, `needs_approval` 직접 전환을 제거했다.
 - `status_version` CAS로 stale API 요청과 오래된 Worker 결과의 상태 덮어쓰기를 거부한다.
-- 활성 Reviewer agent ID와 comment를 요구하는 전용 review action이 `in_review → done | blocked`를 기록한다.
+- 인증된 `owner` 또는 `reviewer`의 comment를 받는 전용 review action이 `in_review → done | blocked`와 human actor principal을 기록한다.
 - Worker/Reviewer checkout은 Issue lease를 claim하고 결과 저장 전에 lease·계약 revision·status version을 재검증한다. 충돌·만료 결과는 `superseded`로 보존한다.
 - Reviewer Worker가 현재 criterion revision·실행 계약 revision/digest·status version·registry digest의 registry를 별도 batch로 재실행하며, `done`에는 Reviewer PASS batch가 필요하다.
 
 추가 구현:
 
-- 인증된 caller의 Reviewer RBAC
+- PostgreSQL RLS/service role로 보강된 Reviewer 권한과 Worker service identity
 - Reviewer verifier의 read-only sandbox와 immutable review artifact
 - Issue별 Approval 레코드, 승인/반려 resume·rollback 경로
 - lease 갱신, stale lease 회수, in-flight crash recovery
@@ -88,16 +94,22 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 
 ### Secret·sandbox 강화 — 부분 구현
 
-- 실행 계약 scope include/exclude는 prompt/checkpoint 정책이며 filesystem·network의 OS 수준 경계가 아니다.
-- secret manager 연동과 로그 redaction
-- Runtime별 egress allowlist
-- workspace mount 최소화와 read-only 기본값
-- malicious Wiki/Skill 및 prompt injection 회귀 테스트
+- Project/Agent workspace는 logical `{ rootKey, relativePath }`로 저장하며 `R2STUDIO_WORKSPACE_ROOTS_JSON` allowlist, `realpath` containment, symlink escape/비디렉터리 거부를 적용한다.
+- HTTP Runtime은 `R2STUDIO_HTTP_RUNTIME_ORIGINS`의 exact HTTPS origin만 사용하고 redirect, userinfo, fragment, IP literal, loopback host를 거부한다.
+- request/response, Worker 기록, verifier excerpt에는 best-effort redaction을 적용한다.
+- 실행 계약 scope include/exclude는 여전히 prompt/checkpoint 정책이며 Runtime filesystem·network의 OS 수준 경계가 아니다.
+
+추가 구현:
+
+- secret manager 연동, redaction coverage/retention 검증
+- DNS-aware egress proxy/firewall과 Runtime별 network policy
+- per-agent volume, non-root runner, read-only verifier image/evidence store를 포함한 physical runner isolation
+- malicious Wiki/Skill, prompt injection, DNS rebinding 회귀 테스트
 
 완료 기준:
 
-- fixture secret이 prompt, DB, 로그, artifact에 나타나지 않는다.
-- scope 밖 filesystem/network 접근이 실제 실행에서 거부된다.
+- fixture secret이 prompt, DB, 로그, artifact에 나타나지 않는 범위를 독립 evaluator가 검증한다.
+- scope 밖 filesystem/network 접근이 physical runner와 egress boundary에서 실제 거부된다.
 
 ## P1 — 정확성과 검증 가능성
 

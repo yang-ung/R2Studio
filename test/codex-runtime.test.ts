@@ -1,33 +1,184 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import test from "node:test";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { CodexCliRuntime, resolveWorkspacePath, type RuntimeAgent } from "../src/worker/runtime.js";
+import { dirname, join, relative } from "node:path";
+import { CodexCliRuntime, codexRunDirectoryPrefix, runtimeResultSchema, workspaceReferenceForAgent, type RuntimeAgent } from "../src/worker/runtime.js";
+import { WorkspacePolicyError } from "../src/worker/workspace-policy.js";
 
-test("workspace 미지정 Runtime과 verifier는 slug 기반 기본 경로를 공유한다", () => {
-  assert.equal(resolveWorkspacePath({ slug: "builder", workspacePath: null }), resolve(process.cwd(), "runtime", "agents", "builder", "workspace"));
+type SettledResult<T> =
+  | { kind: "fulfilled"; value: T }
+  | { kind: "rejected"; reason: unknown }
+  | { kind: "timeout" };
+
+async function settleWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<SettledResult<T>> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
+    void promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve({ kind: "fulfilled", value });
+      },
+      (reason: unknown) => {
+        clearTimeout(timer);
+        resolve({ kind: "rejected", reason });
+      }
+    );
+  });
+}
+
+async function killRecordedProcess(path: string): Promise<void> {
+  try {
+    const pid = Number((await readFile(path, "utf8")).trim());
+    if (Number.isSafeInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+  } catch {
+    // timeout 회귀가 있어도 테스트가 orphan process를 남기지 않게 최선으로 정리한다.
+  }
+}
+
+function restoreEnvironment(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
+test("workspace 미지정 Runtime은 slug 기반 논리 workspace reference를 사용한다", () => {
+  assert.deepEqual(workspaceReferenceForAgent({ slug: "builder", workspacePath: null }), { rootKey: "agents", relativePath: "builder/workspace" });
 });
 
-test("Codex runtime은 직원별 workspace와 CODEX_HOME으로 구조화된 결과를 받는다", async () => {
+test("legacy raw workspace_path는 Runtime 실행 reference로 승격되지 않는다", () => {
+  assert.throws(
+    () => workspaceReferenceForAgent({ slug: "builder", workspacePath: "/private/legacy-workspace", workspaceRootKey: null, workspaceRelativePath: null }),
+    (error: unknown) => error instanceof WorkspacePolicyError && error.code === "REFERENCE_INVALID"
+  );
+});
+
+test("Runtime checkpoint artifact는 workspace 상대 경로 또는 안전한 HTTPS URL만 허용한다", () => {
+  const valid = { summary: "결과", checkpoint: { artifacts: ["reports/verification.md", "https://evidence.example.test/report"], verification: [], blockers: [], nextAction: "검토한다" } };
+  assert.equal(runtimeResultSchema.safeParse(valid).success, true);
+  for (const artifact of ["/private/report.md", "../report.md", "reports\\report.md", "https://user:secret@evidence.example.test/report", "https://evidence.example.test/report?token=secret", "http://evidence.example.test/report"]) {
+    assert.equal(runtimeResultSchema.safeParse({ ...valid, checkpoint: { ...valid.checkpoint, artifacts: [artifact] } }).success, false, artifact);
+  }
+});
+
+test("Codex 임시 실행 prefix는 agent slug의 path traversal을 제거한다", async () => {
+  const prefix = codexRunDirectoryPrefix(`../../../../private/${String.fromCharCode(0)}-run`);
+  const relativePrefix = relative(tmpdir(), prefix);
+  assert.equal(relativePrefix.startsWith(".."), false);
+  assert.doesNotMatch(relativePrefix, /[\\/]/);
+  assert.match(relativePrefix, /^r2studio-[A-Za-z0-9_-]+-$/);
+  const runDirectory = await mkdtemp(prefix);
+  try {
+    const relativeDirectory = relative(tmpdir(), runDirectory);
+    assert.equal(relativeDirectory.startsWith(".."), false);
+    assert.doesNotMatch(relativeDirectory, /[\\/]/);
+    assert.match(relativeDirectory, /^r2studio-[A-Za-z0-9_-]+$/);
+  } finally {
+    await rm(runDirectory, { recursive: true, force: true });
+  }
+});
+
+test("Codex runtime은 직원별 workspace와 CODEX_HOME으로 구조화된 결과를 받고 성공 임시 파일을 정리한다", async () => {
   const root = await mkdtemp(join(tmpdir(), "r2studio-codex-test-"));
   const executable = join(root, "fake-codex.sh");
-  await writeFile(executable, "#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output-last-message\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf '%s' '{\"summary\":\"mock codex completed\",\"checkpoint\":{\"artifacts\":[\"artifact\"],\"verification\":[\"test\"],\"blockers\":[],\"nextAction\":\"review\"}}' > \"$out\"\nprintf '%s' \"$CODEX_HOME\" > \"$PWD/codex-home-seen.txt\"\nprintf '%s|%s' \"${DATABASE_URL:-}\" \"${LLM_RUNTIME_TOKEN:-}\" > \"$PWD/runtime-env-seen.txt\"\n", "utf8");
+  await writeFile(executable, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PWD/codex-args-seen.txt\"\nschema=''\nout=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output-schema\" ]; then schema=\"$2\"; shift 2; continue; fi\n  if [ \"$1\" = \"--output-last-message\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf '%s\\n%s' \"$schema\" \"$out\" > \"$PWD/codex-run-paths-seen.txt\"\nprintf '%s' '{\"summary\":\"mock codex completed\",\"checkpoint\":{\"artifacts\":[\"artifact\"],\"verification\":[\"test\"],\"blockers\":[],\"nextAction\":\"review\"}}' > \"$out\"\nprintf '%s' \"$CODEX_HOME\" > \"$PWD/codex-home-seen.txt\"\nprintf '%s|%s' \"${DATABASE_URL:-}\" \"${LLM_RUNTIME_TOKEN:-}\" > \"$PWD/runtime-env-seen.txt\"\n", "utf8");
   await chmod(executable, 0o755);
-  const agent: RuntimeAgent = { id: "agent-1", slug: "builder", name: "Builder", role: "Builder", runtimeType: "codex_cli", model: null, workspacePath: join(root, "workspace"), codexHomePath: join(root, "codex-home"), maxRuntimeSeconds: 30, maxMonthlyCents: 100, monthlySpendCents: 0, estimatedRunCents: 1, allowedTools: ["filesystem", "test"] };
+  const agent: RuntimeAgent = { id: "agent-1", slug: "builder", name: "Builder", role: "Builder", runtimeType: "codex_cli", model: null, workspacePath: null, workspaceRootKey: "test", workspaceRelativePath: "workspace", codexHomePath: join(root, "legacy-codex-home"), maxRuntimeSeconds: 30, maxMonthlyCents: 100, monthlySpendCents: 0, estimatedRunCents: 1, allowedTools: ["filesystem", "test"] };
   const priorDatabaseUrl = process.env.DATABASE_URL;
   const priorRuntimeToken = process.env.LLM_RUNTIME_TOKEN;
+  const priorWorkspaceRoots = process.env.R2STUDIO_WORKSPACE_ROOTS_JSON;
+  const priorContainerSandbox = process.env.CODEX_USE_CONTAINER_SANDBOX;
   process.env.DATABASE_URL = "postgresql://secret:secret@db:5432/r2studio";
   process.env.LLM_RUNTIME_TOKEN = "runtime-secret";
+  process.env.R2STUDIO_WORKSPACE_ROOTS_JSON = JSON.stringify({ test: root });
+  process.env.CODEX_USE_CONTAINER_SANDBOX = "true";
   try {
     const result = await new CodexCliRuntime(executable).run({ prompt: "do work", agent, task: null, wiki: [], skills: [] });
     assert.equal(result.summary, "mock codex completed");
-    assert.equal((await readFile(join(root, "workspace", "codex-home-seen.txt"), "utf8")), agent.codexHomePath);
+    assert.equal((await readFile(join(root, "workspace", "codex-home-seen.txt"), "utf8")), join(await realpath(root), "workspace", ".r2studio-codex-home"));
     assert.equal((await readFile(join(root, "workspace", "runtime-env-seen.txt"), "utf8")), "|");
+    assert.match(await readFile(join(root, "workspace", "codex-args-seen.txt"), "utf8"), /--sandbox\nworkspace-write\n/);
+    const [schemaPath, outputPath] = (await readFile(join(root, "workspace", "codex-run-paths-seen.txt"), "utf8")).split("\n");
+    assert.ok(schemaPath);
+    assert.ok(outputPath);
+    assert.equal(dirname(schemaPath), dirname(outputPath));
+    await assert.rejects(stat(dirname(schemaPath)), { code: "ENOENT" });
   } finally {
-    if (priorDatabaseUrl === undefined) delete process.env.DATABASE_URL;
-    else process.env.DATABASE_URL = priorDatabaseUrl;
-    if (priorRuntimeToken === undefined) delete process.env.LLM_RUNTIME_TOKEN;
-    else process.env.LLM_RUNTIME_TOKEN = priorRuntimeToken;
+    restoreEnvironment("DATABASE_URL", priorDatabaseUrl);
+    restoreEnvironment("LLM_RUNTIME_TOKEN", priorRuntimeToken);
+    restoreEnvironment("R2STUDIO_WORKSPACE_ROOTS_JSON", priorWorkspaceRoots);
+    restoreEnvironment("CODEX_USE_CONTAINER_SANDBOX", priorContainerSandbox);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex 실패 run도 schema와 result 임시 디렉터리를 정리한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-codex-failure-test-"));
+  const executable = join(root, "failing-codex.sh");
+  await writeFile(executable, "#!/bin/sh\nschema=''\nout=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output-schema\" ]; then schema=\"$2\"; shift 2; continue; fi\n  if [ \"$1\" = \"--output-last-message\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf '%s\\n%s' \"$schema\" \"$out\" > \"$PWD/codex-failure-run-paths.txt\"\nexit 17\n", "utf8");
+  await chmod(executable, 0o755);
+  const priorWorkspaceRoots = process.env.R2STUDIO_WORKSPACE_ROOTS_JSON;
+  process.env.R2STUDIO_WORKSPACE_ROOTS_JSON = JSON.stringify({ test: root });
+  const agent: RuntimeAgent = { id: "agent-1", slug: "builder", name: "Builder", role: "Builder", runtimeType: "codex_cli", model: null, workspacePath: null, workspaceRootKey: "test", workspaceRelativePath: "workspace", codexHomePath: null, maxRuntimeSeconds: 30, maxMonthlyCents: 100, monthlySpendCents: 0, estimatedRunCents: 1, allowedTools: [] };
+  try {
+    await assert.rejects(
+      () => new CodexCliRuntime(executable).run({ prompt: "do work", agent, task: null, wiki: [], skills: [] }),
+      /Codex CLI 실행 실패: .*exit=17/
+    );
+    const [schemaPath, outputPath] = (await readFile(join(root, "workspace", "codex-failure-run-paths.txt"), "utf8")).split("\n");
+    assert.ok(schemaPath);
+    assert.ok(outputPath);
+    assert.equal(dirname(schemaPath), dirname(outputPath));
+    await assert.rejects(stat(dirname(schemaPath)), { code: "ENOENT" });
+  } finally {
+    restoreEnvironment("R2STUDIO_WORKSPACE_ROOTS_JSON", priorWorkspaceRoots);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex timeout은 process group에 SIGTERM 뒤 SIGKILL을 보내고 유한 시간에 실패한다", { skip: process.platform === "win32" }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-codex-timeout-test-"));
+  const executable = join(root, "timeout-codex.mjs");
+  await writeFile(executable, `#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync("timeout-main.pid", String(process.pid));\nprocess.on("SIGTERM", () => writeFileSync("timeout-sigterm.txt", "SIGTERM"));\nsetInterval(() => {}, 1_000);\n`, "utf8");
+  await chmod(executable, 0o755);
+  const priorWorkspaceRoots = process.env.R2STUDIO_WORKSPACE_ROOTS_JSON;
+  process.env.R2STUDIO_WORKSPACE_ROOTS_JSON = JSON.stringify({ test: root });
+  const agent: RuntimeAgent = { id: "agent-1", slug: "builder", name: "Builder", role: "Builder", runtimeType: "codex_cli", model: null, workspacePath: null, workspaceRootKey: "test", workspaceRelativePath: "workspace", codexHomePath: null, maxRuntimeSeconds: 1, maxMonthlyCents: 100, monthlySpendCents: 0, estimatedRunCents: 1, allowedTools: [] };
+  const workspace = join(root, "workspace");
+  try {
+    const outcome = await settleWithin(new CodexCliRuntime(executable).run({ prompt: "do work", agent, task: null, wiki: [], skills: [] }), 4_000);
+    if (outcome.kind === "timeout") {
+      await killRecordedProcess(join(workspace, "timeout-main.pid"));
+      assert.fail("Codex timeout이 4초 안에 종료되지 않았습니다.");
+    }
+    assert.equal(outcome.kind, "rejected");
+    assert.match(String(outcome.reason), /시간 제한/);
+    assert.match(String(outcome.reason), /signal=SIGKILL/);
+    assert.equal(await readFile(join(workspace, "timeout-sigterm.txt"), "utf8"), "SIGTERM");
+  } finally {
+    await killRecordedProcess(join(workspace, "timeout-main.pid"));
+    restoreEnvironment("R2STUDIO_WORKSPACE_ROOTS_JSON", priorWorkspaceRoots);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex timeout은 close 이벤트를 잃어도 bounded error로 반환한다", { skip: process.platform === "win32" }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-codex-close-test-"));
+  const executable = join(root, "close-stall-codex.mjs");
+  await writeFile(executable, `#!${process.execPath}\nimport { spawn } from "node:child_process";\nimport { writeFileSync } from "node:fs";\nwriteFileSync("timeout-main.pid", String(process.pid));\nconst escaped = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10_000)"], { detached: true, stdio: "inherit" });\nwriteFileSync("timeout-escaped.pid", String(escaped.pid));\nescaped.unref();\nsetInterval(() => {}, 1_000);\n`, "utf8");
+  await chmod(executable, 0o755);
+  const priorWorkspaceRoots = process.env.R2STUDIO_WORKSPACE_ROOTS_JSON;
+  process.env.R2STUDIO_WORKSPACE_ROOTS_JSON = JSON.stringify({ test: root });
+  const agent: RuntimeAgent = { id: "agent-1", slug: "builder", name: "Builder", role: "Builder", runtimeType: "codex_cli", model: null, workspacePath: null, workspaceRootKey: "test", workspaceRelativePath: "workspace", codexHomePath: null, maxRuntimeSeconds: 1, maxMonthlyCents: 100, monthlySpendCents: 0, estimatedRunCents: 1, allowedTools: [] };
+  const workspace = join(root, "workspace");
+  try {
+    const outcome = await settleWithin(new CodexCliRuntime(executable).run({ prompt: "do work", agent, task: null, wiki: [], skills: [] }), 4_000);
+    if (outcome.kind === "timeout") assert.fail("Codex close event 누락 시 호출자가 4초 안에 반환되지 않았습니다.");
+    assert.equal(outcome.kind, "rejected");
+    assert.match(String(outcome.reason), /close 이벤트가 도착하지 않았습니다/);
+  } finally {
+    await killRecordedProcess(join(workspace, "timeout-main.pid"));
+    await killRecordedProcess(join(workspace, "timeout-escaped.pid"));
+    restoreEnvironment("R2STUDIO_WORKSPACE_ROOTS_JSON", priorWorkspaceRoots);
+    await rm(root, { recursive: true, force: true });
   }
 });

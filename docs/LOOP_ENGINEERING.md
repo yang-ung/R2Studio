@@ -49,7 +49,7 @@ Issue는 실행 전에 다음 정보를 가져야 한다.
 | Rollback | 상태 변경을 되돌리는 방법 |
 | Escalation owner | 사람 또는 Reviewer |
 
-현재 새 Issue는 위 실행 정보를 구조화한 `executionContract`를 API에 함께 제출해야 한다. 계약은 `scope(includePaths, excludePaths, summary)`, `allowedTools`, `riskClass`, `budget(maxIterations, maxRuntimeSeconds, maxCostCents, maxFailures, maxExternalActions)`, 네 개의 필수 stop flag, rollback strategy/instructions, escalation owner로 구성된다. API 저장은 SHA-256 digest를 가진 새 revision snapshot을 추가하며, 기존 Issue처럼 revision이 없거나 snapshot 무결성이 맞지 않으면 checkout은 fail-closed로 `blocked`된다. DB-level UPDATE/DELETE 권한 분리는 아직 없다.
+현재 새 Issue는 위 실행 정보를 구조화한 `executionContract`를 API에 함께 제출해야 한다. 계약은 `scope(includePaths, excludePaths, summary)`, `allowedTools`, `riskClass`, `budget(maxIterations, maxRuntimeSeconds, maxCostCents, maxFailures, maxExternalActions)`, 네 개의 필수 stop flag, rollback strategy/instructions, escalation owner로 구성된다. API 저장은 SHA-256 digest를 가진 새 revision snapshot을 추가하며, 기존 Issue처럼 revision이 없거나 snapshot 무결성이 맞지 않으면 checkout은 fail-closed로 `blocked`된다. API mutation은 Bearer principal의 company/role을 검사하지만 DB-level UPDATE/DELETE 권한 분리(RLS/service role)와 Worker service identity는 아직 없다.
 
 계약 변경은 실행 중이 아닌 `todo`·`blocked`·`failed` Issue에서 `status_version` CAS를 통과할 때만 새 revision으로 만든다. 기존 snapshot은 덮어쓰지 않는다. scope 경로는 workspace 기준 안전한 상대 경로로 입력 검증하지만, 현재 include/exclude는 prompt와 checkpoint에 전달하는 정책일 뿐 filesystem 또는 네트워크의 OS 수준 경계가 아니다.
 
@@ -73,7 +73,7 @@ Checkpoint는 다음을 포함한다.
 ```json
 {
   "summary": "이번 반복에서 검증된 사실",
-  "artifacts": ["/absolute/workspace/path/report.json"],
+  "artifacts": ["reports/verification.md"],
   "verification": ["npm test: exit 0, 15 passed"],
   "blockers": [],
   "nextAction": "남은 수락 조건 하나를 계약 테스트로 검증한다"
@@ -87,7 +87,7 @@ summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact�
 - Generator는 변경을 제안하거나 수행한다.
 - Deterministic evaluator는 typecheck, test, build, schema, SQL constraint, 정적 분석처럼 기계적 판정을 담당한다.
 - Reviewer는 요구사항 적합성, 누락, 보안, 유지보수성을 독립적으로 검토한다.
-- 최종 승인자는 외부 행동과 `done` 전환을 결정한다. 현재 API 인증 전에는 신뢰된 내부 운영자만 이 역할을 수행한다.
+- 최종 승인자는 외부 행동과 `done` 전환을 결정한다. 현재 `done` review action은 인증된 `owner` 또는 `reviewer` membership을 요구하지만, 외부 행동 승인 record와 Worker service identity는 아직 없다.
 
 같은 모델의 “잘 되었다”는 완료 증거가 아니다. 가능하면 생성에 사용하지 않은 verifier, 별도 fixture, 별도 Reviewer를 사용한다. 평가 기준은 생성 결과를 보기 전에 Issue에 고정한다.
 
@@ -101,11 +101,11 @@ summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact�
 | Builder checkout의 고위험·`web` 계약 또는 `maxExternalActions > 0` | `blocked` | Issue Approval·action accounting 구현 전에는 자동 실행하지 않음 |
 | Runtime·Reviewer 오류 | Issue는 `blocked` | 원인과 rollback/escalation을 기록한 뒤 운영자가 재개; 자동 backoff는 P1 |
 | 반복 불가능한 계약/데이터/환경 오류 | `failed` | 오류 분류와 재현 절차 기록 |
-| Reviewer batch PASS 뒤 신뢰된 내부 운영자가 모든 근거를 수락 | `done` | Goal 집계 및 지식 후보 검토 |
+| Reviewer batch PASS 뒤 인증된 `owner` 또는 `reviewer`가 모든 근거를 수락 | `done` | Goal 집계 및 지식 후보 검토 |
 
 ### 현재 Issue 상태 경계
 
-R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 현재 criterion revision과 실행 계약 revision/digest 전체의 등록 verifier PASS batch가 있는 완료 후보만 `in_review`로 올린다. Reviewer Worker는 같은 Issue workspace에서 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 batch를 별도 heartbeat로 다시 실행하고, 최종 `done`은 그 Reviewer PASS batch, 활성 Reviewer agent ID, review comment를 가진 전용 review action만 수행한다. 현재 Reviewer ID는 권한 인증이 아니므로 P0-3 RBAC 전에는 신뢰된 로컬 환경에서만 사용한다.
+R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 현재 criterion revision과 실행 계약 revision/digest 전체의 등록 verifier PASS batch가 있는 완료 후보만 `in_review`로 올린다. Reviewer Worker는 같은 canonical logical Issue workspace에서 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 batch를 별도 heartbeat로 다시 실행하고, 최종 `done`은 그 Reviewer PASS batch와 review comment를 가진 전용 review action만 수행한다. API caller는 동일 company의 `owner` 또는 `reviewer`여야 하며 human actor principal이 기록된다. 이 application-level RBAC는 PostgreSQL RLS/service role이나 Worker identity를 대체하지 않는다.
 
 Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Agent lease와 Issue lease를 heartbeat run ID에 묶어 claim한다. 결과 저장 직전에 status/version·계약 revision·lease를 재확인하며, lease가 만료되거나 다른 실행으로 바뀌면 결과를 저장하지 않고 run을 `superseded`로 남긴다. Issue별 Approval 모델은 아직 없어 Runtime의 `needs_approval` 요청도 `blocked`로 바뀐다. 실제 승인 대기 상태에는 approval record, 승인자 identity, action accounting, resume/rollback 계약과 통합 검증이 필요하다.
 
@@ -123,7 +123,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 
 - 동일 오류 fingerprint와 무진전(stagnation) 판정
 - 전체 deadline, 변경 파일 수, diff 크기
-- scope 밖 변경의 실제 filesystem 검출 및 차단
+- execution contract scope 밖 변경의 실제 filesystem 검출 및 차단
 - 외부 action의 실제 계수·승인·idempotency
 - transient 오류의 backoff, jitter, dead-letter, 자동 재개
 
@@ -177,7 +177,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 
 - [ ] Issue가 Goal/Project와 연결되어 있다.
 - [ ] 수락 조건이 PASS/FAIL 가능하다.
-- [ ] workspace와 허용 도구가 최소 범위다.
+- [ ] workspace `{ rootKey, relativePath }`가 `R2STUDIO_WORKSPACE_ROOTS_JSON` allowlist 안에 있고 허용 도구가 최소 범위다.
 - [ ] verifier와 artifact 위치가 정해져 있다.
 - [ ] 반복·시간·비용 상한과 이관 담당자가 있다.
 - [ ] 위험 action과 승인 지점이 표시되어 있다.
@@ -200,18 +200,19 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 
 ## 11. 구현에 필요한 제어 기능
 
-현재 R2Studio에는 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, 실행 계약 revision/digest, 계약별 반복·실패·시간·비용 preflight가 있다. lease를 잃은 결과는 상태를 덮어쓰지 않고 `superseded` run으로 보존한다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
+현재 R2Studio에는 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, 실행 계약 revision/digest, 계약별 반복·실패·시간·비용 preflight가 있다. Workspace는 logical reference를 `realpath` containment로 해석하고 HTTP Runtime endpoint는 exact-origin allowlist로 검증한다. lease를 잃은 결과는 상태를 덮어쓰지 않고 `superseded` run으로 보존한다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
 
 - 반복 번호, 오류 fingerprint, progress score, stop reason 저장
 - transient 오류의 exponential backoff와 dead-letter 상태
 - 전체 deadline, 변경 파일 수·diff 크기, 실제 외부 action 수의 집행
-- scope include/exclude의 filesystem·네트워크 수준 containment
+- scope include/exclude의 filesystem·네트워크 수준 containment과 physical runner isolation
 - read-only verifier image/asset과 immutable evidence store
 - verifier command가 수정된 workspace script를 신뢰하지 않도록 하는 sandbox 분리
 - context/token/cost/latency telemetry
 - loop pause/resume/cancel과 operator override
 - benchmark Issue suite와 회귀 dashboard
 - 승인 action의 idempotency와 resume token
+- Worker service identity, PostgreSQL service role/RLS, OIDC/token lifecycle
 
 구체적인 우선순위와 완료 정의는 [구현 로드맵](ROADMAP.md)에 있다.
 

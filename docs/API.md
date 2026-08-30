@@ -5,16 +5,24 @@
 - Base URL: `/api`
 - 요청·응답: `application/json` (`204 No Content` 제외)
 - 요청 본문 제한: 256 KiB
-- 인증: 현재 없음. 신뢰된 로컬/내부망 밖에 노출하지 않는다.
-- 회사 범위: 현재 고정된 단일 `COMPANY_ID`만 지원한다.
+- 인증: `GET /health`를 제외한 모든 endpoint는 `Authorization: Bearer <opaque-token>`을 요구한다.
+- 회사 범위: token의 활성 membership 하나를 사용한다. 활성 membership이 둘 이상이면 `X-R2-Company-Id: <uuid>`로 하나를 선택해야 한다. 이 header는 하이픈 UUID 표기 하나여야 하며 빈 값, 복수 값, 비 UUID 값은 token DB 조회 전에 거부한다.
 - 날짜: ISO 8601 UTC 문자열
 - ID: UUID. Issue 표시 식별자는 `R2-{number}` 형식이다.
 
-Zod 입력 검증 실패는 `400`, 존재하지 않는 자원은 `404`, 상태 불변조건 위반은 `409`, 예상하지 못한 오류는 `500`을 반환한다. 오류 응답의 기본 형태는 다음과 같다.
+token 원문은 DB에 저장하지 않고 SHA-256 hash만 저장한다. `R2STUDIO_BOOTSTRAP_TOKEN`을 API 시작 시 제공하면 없는 local owner principal, membership, token만 만든다. 기존 principal/membership이 `disabled`이거나 현재 bootstrap token이 `revoked` 또는 만료되었으면 API는 이를 재활성화하지 않고 시작을 중단한다. 활성 bootstrap identity에서 token 값을 바꾸면 같은 label의 이전 **활성** token만 revoke한다. public token 발급·만료 관리 API와 OIDC는 아직 없다.
+
+`owner`는 모든 endpoint를 수행할 수 있다. `operator`는 Goal/Project/Issue/Task 변경, agent wake, Skill 제안을 수행할 수 있고, `reviewer`는 Issue review, `approver`는 Wiki·memory·Skill·Legacy Approval 결정을 수행한다. `viewer`는 역할 제한이 없는 조회만 수행한다. 모든 resource query는 선택된 company ID로 application level filter를 적용한다. PostgreSQL RLS/service role은 아직 없으므로, 직접 DB connection은 이 API의 company filter와 RBAC를 우회한다.
+
+대시보드는 `GET /session`의 서버 확정 역할을 먼저 읽고, owner 전용 `/agents`와 owner·approver 전용 `/approvals` 요청 및 조작 버튼을 해당 역할에서만 사용한다. 클라이언트의 이 분기는 UX를 위한 것이며, 권한의 최종 경계는 각 API endpoint의 서버 검사다.
+
+Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/membership 또는 역할 거부는 `403`, 복수 membership에서 회사 header를 생략하거나 잘못된 header 형식은 `400`이다. Zod 입력 검증 실패는 `400`, 존재하지 않는 자원은 `404`, 상태 불변조건 위반은 `409`, 예상하지 못한 오류는 `500`을 반환한다. 오류 응답의 기본 형태는 다음과 같다.
 
 ```json
 { "error": "사람이 이해할 수 있는 오류 메시지" }
 ```
+
+인증·workspace 정책 오류에는 안정적인 `code`도 포함된다. 응답과 서버 오류 로그는 redaction을 적용하지만, 이를 비밀 관리 시스템으로 간주해서는 안 된다.
 
 ## 상태 값
 
@@ -31,9 +39,21 @@ Zod 입력 검증 실패는 `400`, 존재하지 않는 자원은 `404`, 상태 �
 
 | Method | Path | 설명 |
 |---|---|---|
-| `GET` | `/health` | DB 연결 상태와 서버 시각 확인 |
+| `GET` | `/health` | 인증 없이 DB 연결 상태와 서버 시각 확인 |
+| `GET` | `/session` | 현재 Bearer token으로 확정된 principal, company, membership role 조회 |
 | `GET` | `/verifiers` | source-controlled verifier catalog 조회 |
 | `GET` | `/dashboard` | 회사, 직원, Task 집계, 기억 후보, 최근 실행 조회 |
+
+`GET /session` 응답은 token 원문이나 token hash를 포함하지 않는다.
+
+```json
+{
+  "principalId": "00000000-0000-4000-8000-000000000901",
+  "companyId": "00000000-0000-4000-8000-000000000001",
+  "role": "operator",
+  "displayName": "Operations On-call"
+}
+```
 
 ### Goal
 
@@ -69,9 +89,26 @@ Zod 입력 검증 실패는 `400`, 존재하지 않는 자원은 `404`, 상태 �
 | `PUT` | `/issues/:id/acceptance-criteria` | 새 criterion revision 생성 |
 | `PUT` | `/issues/:id/execution-contract` | 새 실행 계약 revision 생성 |
 | `PATCH` | `/issues/:id/status` | 운영 상태 변경 및 선택적 comment 기록 |
-| `POST` | `/issues/:id/review` | 활성 Reviewer의 승인 또는 반려 결정 |
+| `POST` | `/issues/:id/review` | 인증된 `owner` 또는 `reviewer`의 승인 또는 반려 결정 |
 | `POST` | `/issues/:id/dependencies` | blocker Issue 연결 |
 | `GET` | `/issues/:id/activity` | comment, activity, 산출물, checkpoint, 실행 기록 조회 |
+
+Project 생성 본문은 raw host path 대신 선택적인 logical workspace를 쓴다.
+
+```json
+{
+  "goalId": "00000000-0000-4000-8000-000000000201",
+  "slug": "core",
+  "name": "Core",
+  "description": "핵심 구현 workspace",
+  "workspace": {
+    "rootKey": "agents",
+    "relativePath": "lin/workspace"
+  }
+}
+```
+
+`workspace`는 `null`일 수 있다. 설정하면 `rootKey`와 `relativePath`만 포함해야 하며, `relativePath`의 절대 경로, `..`, 역슬래시, 빈/`.` segment는 거부된다. `rootKey`는 API process의 `R2STUDIO_WORKSPACE_ROOTS_JSON`에 있어야 한다. 실제 directory·`realpath` containment·symlink escape 검사는 Worker checkout에서 수행된다. 응답과 `GET /projects`는 `workspaceRootKey`, `workspaceRelativePath`를 반환한다. 이전 `workspacePath` 입력은 더 이상 허용하지 않는다.
 
 Issue 생성 본문:
 
@@ -128,7 +165,7 @@ Issue 생성 본문:
 }
 ```
 
-`acceptanceCriteria`와 `executionContract`는 모두 필수다. `acceptanceCriteria`는 하나 이상이어야 하며, 빈 배열·객체/문자열 혼합·중복 criterion ID·미등록 `verifierKey`는 `400`으로 거부된다. 구조화 criterion은 `id`, `description`, `verifierKey`, `verifierConfig`를 가진다. 허용 key는 `GET /api/verifiers`가 반환하며 현재 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`이다. criterion 입력은 명령·인자·환경을 정할 수 없다. 단, command verifier의 cwd는 Project workspace 또는 Issue 담당 Agent workspace로 결정되며, Project `workspacePath`는 현재 별도 API 정책 입력이고 root allowlist가 없다. 인증 전에는 신뢰된 로컬/내부 운영자만 이 값을 설정해야 한다.
+`acceptanceCriteria`와 `executionContract`는 모두 필수다. `acceptanceCriteria`는 하나 이상이어야 하며, 빈 배열·객체/문자열 혼합·중복 criterion ID·미등록 `verifierKey`는 `400`으로 거부된다. 구조화 criterion은 `id`, `description`, `verifierKey`, `verifierConfig`를 가진다. 허용 key는 `GET /api/verifiers`가 반환하며 현재 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`이다. criterion 입력은 명령·인자·환경을 정할 수 없다. command verifier cwd는 Project의 logical workspace 또는 Issue 담당 Agent의 logical workspace로 결정되며, Worker가 allowlisted root 안의 canonical directory로 해석하지 못하면 checkout을 fail-closed한다.
 
 `executionContract`는 다음을 모두 가져야 한다.
 
@@ -229,22 +266,21 @@ Worker가 `done` 또는 `in_review`를 요청하면 checkpoint blocker가 비어
 
 실행 전 Worker checkout은 계약이 없거나 digest 검증에 실패한 Issue, 고위험 계약, `web`을 포함하면서 `maxExternalActions: 0`인 계약, `maxExternalActions > 0`인 계약, 담당 Agent 정책에 없는 도구를 요구한 계약, Agent 월 예산 또는 계약의 반복·실패·예약 비용 한도를 넘은 계약을 fail-closed 한다. 이 경우 Runtime과 `heartbeat_runs`를 만들지 않고 Issue를 `blocked`로 전환하며, `issue_checkpoints`에 blocker/next action, `activity_events`에 `issue.checkout.blocked`를 남긴다. 계약 도구가 담당 Agent 정책의 부분집합일 때만 Runtime에는 계약의 `allowedTools` 목록을 그대로 전달하고, Runtime timeout은 Agent와 계약 상한 중 작은 값으로 제한한다.
 
-`scope`, `stopConditions`, `rollbackPlan`, `escalationOwner`는 형식 검증 후 Runtime prompt에 전달·기록되는 계약 값이다. 파일시스템 sandbox, 경로별 OS 권한, scope 위반 감시, stop condition 신호 감시, 호출 단위 external-action accounting, Issue별 Approval, API 인증/RBAC는 아직 구현되지 않았다. 따라서 이 필드는 적대적 Runtime에 대한 보안 경계나 실제 외부 행동 권한 부여로 해석하면 안 된다.
+`scope`, `stopConditions`, `rollbackPlan`, `escalationOwner`는 형식 검증 후 Runtime prompt에 전달·기록되는 계약 값이다. API Bearer 인증·회사/역할 검사는 구현되었지만, 파일시스템 sandbox, 경로별 OS 권한, scope 위반 감시, stop condition 신호 감시, 호출 단위 external-action accounting, Issue별 Approval은 아직 구현되지 않았다. 따라서 이 필드는 적대적 Runtime에 대한 보안 경계나 실제 외부 행동 권한 부여로 해석하면 안 된다.
 
 Reviewer 결정 본문은 다음과 같다.
 
 ```json
 {
-  "reviewerAgentId": "00000000-0000-4000-8000-000000000013",
   "decision": "approve",
   "expectedStatusVersion": 2,
   "comment": "수락 조건과 산출물의 근거를 독립적으로 확인했다."
 }
 ```
 
-`reviewerAgentId`는 같은 회사의 활성 `Reviewer` 역할이어야 하며, `approve`는 `done`, `reject`는 `blocked`로 전환한다. `approve`에는 현재 Issue의 `criteriaRevision`, `statusVersion`, 실행 계약 revision/digest, registry digest와 일치하는 **Reviewer source PASS batch**가 추가로 필요하다. 승인 경로는 현재 contract snapshot을 다시 canonical hash로 검증하므로 저장 row가 digest 없이 변조됐으면 `409`으로 거부한다. Reviewer Worker는 `in_review` Issue를 선택해 Builder와 같은 유효 실행 workspace에서 별도 heartbeat로 등록 verifier를 재실행한다. 정상 batch가 실패하면 Worker가 Issue를 `blocked`로 전환한다. 고위험 계약은 Issue Approval 모델이 구현될 때까지 Reviewer verifier도 시작하지 않고 fail-closed 한다. `in_review`가 아닌 현재 상태, 오래된 version, 비활성 또는 비-Reviewer ID, Reviewer PASS batch 누락은 `409`으로 거부한다. 성공 시 comment와 `issue.review.approved` 또는 `issue.review.rejected` activity가 동일 transaction으로 남는다. 현재 API에는 caller 인증이 없으므로 이 ID 검사는 **workflow 경계일 뿐 권한 경계가 아니다**. 이 endpoint를 신뢰된 로컬/내부망 밖에 노출해서는 안 된다. workspace fingerprint는 경로 hash일 뿐이므로 Reviewer PASS 뒤 파일·package script 변경을 자동 검출하지 않는다.
+호출자는 같은 회사의 `owner` 또는 `reviewer` membership이어야 한다. `approve`는 `done`, `reject`는 `blocked`로 전환한다. `approve`에는 현재 Issue의 `criteriaRevision`, `statusVersion`, 실행 계약 revision/digest, registry digest와 일치하는 **Reviewer source PASS batch**가 추가로 필요하다. 승인 경로는 현재 contract snapshot을 다시 canonical hash로 검증하므로 저장 row가 digest 없이 변조됐으면 `409`으로 거부한다. Reviewer Worker는 `in_review` Issue를 선택해 Builder와 같은 유효 logical workspace에서 별도 heartbeat로 등록 verifier를 재실행한다. 정상 batch가 실패하면 Worker가 Issue를 `blocked`로 전환한다. 고위험 계약은 Issue Approval 모델이 구현될 때까지 Reviewer verifier도 시작하지 않고 fail-closed 한다. `in_review`가 아닌 현재 상태, 오래된 version, Reviewer PASS batch 누락은 `409`으로 거부한다. 성공 시 comment와 `issue.review.approved` 또는 `issue.review.rejected` activity가 동일 transaction으로 남고 human actor principal도 기록된다. 이 검사는 application level authorization이며 PostgreSQL RLS/service role이나 OIDC를 대체하지 않는다. workspace fingerprint는 경로 hash일 뿐이므로 Reviewer PASS 뒤 파일·package script 변경을 자동 검출하지 않는다.
 
-`GET /issues/:id/activity`는 checkpoint의 관찰 메모와 별도로 `runs`(실행 계약 revision/digest 포함), `verificationRuns`(source, criterion/실행 계약 revision, registry/contract/canonical-workspace-path fingerprint, artifact manifest), `verificationResults`(criterion ID, key, outcome, exit code, duration, output excerpt, artifact hash), `executionContracts`(최신부터의 API-level append-only 계약 snapshot)을 반환한다. 여기의 workspace fingerprint는 파일 내용 snapshot이 아니다. output excerpt는 제한된 진단용 데이터이며 secret redaction은 아직 구현되지 않았다.
+`GET /issues/:id/activity`는 checkpoint의 관찰 메모와 별도로 `runs`(실행 계약 revision/digest 포함), `verificationRuns`(source, criterion/실행 계약 revision, registry/contract/canonical-workspace-path fingerprint, artifact manifest), `verificationResults`(criterion ID, key, outcome, exit code, duration, output excerpt, artifact hash), `executionContracts`(최신부터의 API-level append-only 계약 snapshot)을 반환한다. 여기의 workspace fingerprint는 파일 내용 snapshot이 아니다. output excerpt는 길이 제한과 best-effort secret redaction을 적용하지만, arbitrary encoding·artifact 파일·외부 시스템의 비밀 유출을 완전하게 막지는 못한다.
 
 ### Agent
 
@@ -270,6 +306,8 @@ Reviewer 결정 본문은 다음과 같다.
 ```
 
 허용 도구 값은 `filesystem | git | test | web`이다. 이 필드는 정책 표현이며, 실제 도구 adapter와 승인 계층이 구현되기 전까지 외부 행동 권한을 의미하지 않는다.
+
+`runtimeType: "http"`는 `LLM_RUNTIME_URL`과 `R2STUDIO_HTTP_RUNTIME_ORIGINS`가 Worker 환경에 함께 있어야 한다. allowlist는 `["https://runtime.example.com"]`처럼 path, query, fragment, trailing slash, default port 표기가 없는 canonical exact HTTPS origin JSON 배열이다. 비어 있는 allowlist, HTTP, userinfo, fragment, IP literal, loopback host, allowlist 밖 origin은 Runtime 시작 전에 거부되며 fetch redirect도 허용하지 않는다. 이는 hostname DNS 재해석을 막는 proxy/egress firewall을 대체하지 않는다.
 
 ### Legacy Task
 
