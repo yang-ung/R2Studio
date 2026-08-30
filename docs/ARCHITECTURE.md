@@ -16,7 +16,7 @@ R2Studio는 여러 LLM 직원을 지속적으로 실행하면서도 업무 상�
 
 | 컴포넌트 | 책임 | 구현 |
 |---|---|---|
-| Web | 운영 대시보드 | React/Vite. Bearer token·선택 회사 ID를 sessionStorage에서 읽어 API 요청에 넣는다. non-null Project logical workspace 입력은 아직 없다. |
+| Web | 운영 대시보드 | React/Vite. Bearer token·선택 회사 ID를 sessionStorage에서 읽어 API 요청에 넣고, Project/Agent logical workspace와 Agent 실행 profile을 사용해 Issue 계약 기본값을 만든다. |
 | API | Bearer principal 인증, company/role 검사, 입력 검증, 상태 전이, 조회, 승인 | Express/Zod, `src/server/` |
 | Worker | scheduler, checkout, prompt 구성, Runtime 호출, 결과 저장 | `src/worker/` |
 | Runtime | OpenAI Responses, Codex CLI, HTTP, deterministic adapter | `src/worker/runtime.ts` |
@@ -26,7 +26,7 @@ R2Studio는 여러 LLM 직원을 지속적으로 실행하면서도 업무 상�
 ## 배포 구조
 
 ```text
-Authenticated API client / Browser :5173
+Authenticated API client / Browser :${R2STUDIO_WEB_PORT:-5174} → Web container :5173
     ↓ Bearer token + optional X-R2-Company-Id
 Express API :3001 ─────┐
                        ├─ PostgreSQL :5432
@@ -37,7 +37,7 @@ Worker scheduler ──────┘
     └─ Deterministic Runtime
 ```
 
-Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migration runner는 하나의 DB session에서 advisory lock과 파일 단위 transaction을 유지하므로 동시에 시작해도 한 프로세스씩 적용한다.
+Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migration runner는 하나의 DB session에서 advisory lock과 파일 단위 transaction을 유지하므로 동시에 시작해도 한 프로세스씩 적용한다. Worker scheduler는 single-flight라 긴 heartbeat가 다음 interval과 겹치지 않으며, 유휴 PostgreSQL 연결 오류를 기록한 뒤 다음 tick에서 새 연결로 재시도한다. Compose는 Worker에 `init`, `unless-stopped` restart policy, 2분 stop grace를 준다. 이는 단일 process의 개발 복원력이며 durable queue·lease recovery·physical runner isolation은 아니다.
 
 ## 업무 실행 흐름
 
@@ -107,7 +107,7 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 
 ## 트랜잭션과 동시성
 
-- DB 다중 변경은 `withTransaction`을 사용한다.
+- API mutation의 business write와 audit/activity는 같은 `withTransaction` client에서 commit하거나 rollback한다. Worker의 정상 Issue 결과도 상태·checkpoint·evidence·run·audit을 같은 transaction으로 저장한다.
 - Agent execution lease는 동일 직원의 중복 실행을 막고, Issue execution lease는 하나의 Issue를 Builder 또는 Reviewer 중 하나만 checkout하게 한다.
 - Builder와 Reviewer의 Issue 선택은 `FOR UPDATE SKIP LOCKED`를 사용하고, lease claim은 status version·계약 revision·만료 조건을 다시 확인한다.
 - migration은 하나의 `PoolClient`의 PostgreSQL advisory lock과 파일 단위 transaction으로 직렬화한다.

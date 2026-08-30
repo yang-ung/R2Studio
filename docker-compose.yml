@@ -27,10 +27,11 @@ services:
       R2STUDIO_BOOTSTRAP_COMPANY_ID: ${R2STUDIO_BOOTSTRAP_COMPANY_ID:-}
       R2STUDIO_BOOTSTRAP_SUBJECT: ${R2STUDIO_BOOTSTRAP_SUBJECT:-local-owner}
       R2STUDIO_BOOTSTRAP_DISPLAY_NAME: ${R2STUDIO_BOOTSTRAP_DISPLAY_NAME:-Local Owner}
-      R2STUDIO_WORKSPACE_ROOTS_JSON: ${R2STUDIO_WORKSPACE_ROOTS_JSON:-{"agents":"/app/runtime/agents"}}
+      R2STUDIO_WORKSPACE_ROOTS_JSON: '${R2STUDIO_WORKSPACE_ROOTS_JSON:-{"agents":"/app/runtime/agents","projects":"/app/runtime/projects"}}'
     ports: ["127.0.0.1:3001:3001"]
     depends_on:
       postgres: { condition: service_healthy }
+    restart: unless-stopped
   worker:
     build:
       context: .
@@ -41,20 +42,26 @@ services:
       LLM_RUNTIME_URL: ${LLM_RUNTIME_URL:-}
       LLM_RUNTIME_TOKEN: ${LLM_RUNTIME_TOKEN:-}
       R2STUDIO_HTTP_RUNTIME_ORIGINS: ${R2STUDIO_HTTP_RUNTIME_ORIGINS:-[]}
-      R2STUDIO_WORKSPACE_ROOTS_JSON: ${R2STUDIO_WORKSPACE_ROOTS_JSON:-{"agents":"/app/runtime/agents"}}
+      R2STUDIO_WORKSPACE_ROOTS_JSON: '${R2STUDIO_WORKSPACE_ROOTS_JSON:-{"agents":"/app/runtime/agents","projects":"/app/runtime/projects"}}'
       R2STUDIO_API_URL: http://api:3001
       CODEX_EXECUTABLE: codex
+      WORKER_SHUTDOWN_TIMEOUT_MS: ${WORKER_SHUTDOWN_TIMEOUT_MS:-90000}
     volumes:
       - ./runtime/agents:/app/runtime/agents
+      - ${R2STUDIO_PROJECT_WORKSPACE_HOST_PATH:-.}:/app/runtime/projects/default:rw
     depends_on:
       postgres: { condition: service_healthy }
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 2m
   web:
     build:
       context: .
       target: web
     environment:
       API_PROXY_TARGET: http://api:3001
-    ports: ["127.0.0.1:5173:5173"]
+    ports: ["127.0.0.1:${R2STUDIO_WEB_PORT:-5174}:5173"]
     depends_on: [api]
+    restart: unless-stopped
 volumes:
   postgres_data:

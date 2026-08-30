@@ -41,7 +41,7 @@ Worker (직접 DB 연결, 별도 service identity 없음)
 
 - Project/Agent workspace는 raw absolute path가 아니라 `{ rootKey, relativePath }`다. `R2STUDIO_WORKSPACE_ROOTS_JSON`은 key→절대 root JSON map만 받는다.
 - Worker는 절대 경로, `..`, 역슬래시, 빈/`.` segment, 미등록 root, 비디렉터리를 거부하고 `realpath` containment로 symlink escape를 막는다. Agent 기본 workspace는 `agents/<slug>/workspace`이며 생성 전에도 각 경로 segment를 검사한다.
-- legacy `workspace_path`만 가진 Runtime은 실행하지 않고 checkout을 `blocked`로 남긴다.
+- legacy `workspace_path`만 가진 Runtime은 실행하지 않고 checkout을 `blocked`로 남긴다. owner는 Agent policy에서 logical reference 또는 기본 workspace로 전환할 수 있다.
 - HTTP Runtime은 `R2STUDIO_HTTP_RUNTIME_ORIGINS`의 canonical exact HTTPS origin만 호출한다. userinfo, fragment, 모든 IP literal, loopback host, allowlist 밖 origin과 redirect를 거부한다.
 
 HTTP allowlist는 fetch 직전 URL 검증일 뿐 DNS pinning, hostname 재해석 방지, egress proxy/firewall, 다른 Runtime의 network 정책을 제공하지 않는다. logical workspace containment도 Runtime process의 open/write syscall을 강제하는 물리적 sandbox가 아니다.
@@ -54,6 +54,8 @@ HTTP allowlist는 fetch 직전 URL 검증일 뿐 DNS pinning, hostname 재해석
 - `workspace.file.v1`의 일반 파일, symlink 거부, 크기 상한, SHA-256 artifact manifest
 - source-controlled verifier registry와 shell 없는 fixed argv
 - Builder/Reviewer의 분리된 verifier batch, 현재 revision/digest 검사, 인증된 `owner`/`reviewer` review action
+- API mutation의 업무 row와 audit/activity event를 하나의 transaction으로 기록해 event insert 실패 시 업무 변경도 rollback
+- 유휴 PostgreSQL 연결 오류 listener, 단일 in-flight Worker scheduler, SIGTERM drain, Compose restart 정책
 - request/response payload, Worker 오류·checkpoint·audit/activity payload, verifier excerpt에 대한 best-effort redaction
 - `X-Request-Id`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`
 
@@ -62,10 +64,11 @@ redaction은 환경 변수 이름/알려진 token·URI 패턴/민감 object key 
 ## 아직 남은 위험
 
 - verifier command는 Agent가 쓰기 가능한 workspace에서 `package.json` script를 실행할 수 있다. 읽기 전용 verifier image, immutable evidence copy, content snapshot, registry 변경 RBAC가 없다.
-- Codex는 `workspace-write` 또는 `read-only` sandbox mode를 요청하지만, host/container filesystem·namespace·network를 적대적 코드로부터 물리적으로 분리하는 runner는 없다. 현재 Worker는 전체 `runtime/agents` volume을 mount한다.
+- Codex는 `workspace-write` 또는 `read-only` sandbox mode를 요청하지만, host/container filesystem·namespace·network를 적대적 코드로부터 물리적으로 분리하는 runner는 없다. 현재 Worker는 전체 `runtime/agents`와 개발자가 지정한 host Project를 `/app/runtime/projects/default`에 read-write mount한다. 이는 로컬 개발 편의용 trusted input이며 tenant 또는 hostile Runtime 경계가 아니다.
 - workspace 경로는 `realpath`로 검사하지만 shared writable mount에서 검사와 실제 Runtime/verifier 사용 사이에 다른 process가 directory 또는 symlink를 바꾸는 TOCTOU를 막지 못한다. 안정적인 directory handle, immutable snapshot, per-agent mount가 없는 한 containment 검사는 P0-3b physical runner isolation 전의 논리 검증일 뿐이다.
 - Codex child 환경에서 token/password/DB/proxy 계열 환경 변수는 제거하지만 workspace 안의 credential·생성물과 실행 가능한 도구 자체는 신뢰 경계 밖이다.
 - API auth는 API process 안에서만 수행한다. Worker는 PostgreSQL에 직접 연결하며, DB service role/RLS와 Worker service identity가 없다.
+- DB 재시작 뒤 pool 오류를 기록하고 다음 scheduler tick을 계속 시도하지만, 실행 중 Runtime abort, stale lease 회수, durable ready/health 상태와 crash recovery는 아직 없다.
 - rate limit, CORS allowlist, CSRF 모델, TLS 종료, token expiration/rotation API, anomaly detection, immutable audit export가 없다.
 - 실행 계약 `scope` include/exclude와 stop condition은 prompt/checkpoint 정책이다. path별 변경 차단, network containment, 실제 external action accounting·승인 resume은 없다.
 
@@ -79,6 +82,8 @@ redaction은 환경 변수 이름/알려진 token·URI 패턴/민감 object key 
 6. DNS-aware egress proxy/firewall과 Runtime별 최소 network/credential 권한
 7. tool/action 위험 등급, dry-run, idempotency key, human approval, action/rollback accounting
 8. prompt injection·악성 Wiki/Skill·symlink/DNS rebinding 회귀 테스트와 공급망 검사
+
+P0-3b의 첫 구현은 Worker에서 Codex·직접 command verifier 실행을 제거하고 `RunnerClient` 없이는 checkout을 fail-closed하는 것이다. 신뢰된 별도 supervisor가 job마다 non-root, read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`, network 없음, 단일 workspace mount, DB credential 없음, timeout 뒤 container 제거를 보장해야 한다. 이후 migration owner·API·회사별 Worker role을 분리하고 RLS를 적용한다.
 
 ## 비밀 관리
 

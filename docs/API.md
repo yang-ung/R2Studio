@@ -286,7 +286,8 @@ Reviewer 결정 본문은 다음과 같다.
 
 | Method | Path | 설명 |
 |---|---|---|
-| `GET` | `/agents` | Runtime·예산·도구 정책을 포함한 직원 목록 |
+| `GET` | `/agents` | owner 전용 Runtime·예산·도구 정책을 포함한 직원 목록 |
+| `GET` | `/agents/execution-profiles` | owner/operator용 Issue 생성 보조 프로필(도구·workspace 준비 상태) |
 | `PATCH` | `/agents/:id/policy` | 직원 실행 정책 전체 교체 |
 | `POST` | `/agents/:id/wake` | 다음 scheduler tick에서 즉시 대상이 되도록 wake 요청 |
 
@@ -301,9 +302,17 @@ Reviewer 결정 본문은 다음과 같다.
   "maxMonthlyCents": 5000,
   "estimatedRunCents": 10,
   "allowedTools": ["filesystem", "git", "test"],
-  "status": "active"
+  "status": "active",
+  "workspace": {
+    "rootKey": "agents",
+    "relativePath": "lin/workspace"
+  }
 }
 ```
+
+`workspace`는 생략하면 기존 logical reference를 유지한다. `null`이면 legacy raw `workspace_path`와 명시적 reference를 지우고 `agents/<agent-slug>/workspace` 기본 경로를 사용한다. object면 Project workspace와 같은 `{ rootKey, relativePath }` 검증을 통과해야 하며, raw path는 받아들이지 않는다. object 또는 `null`을 저장할 때는 legacy raw path도 함께 제거한다.
+
+`GET /agents/execution-profiles`는 `owner` 또는 `operator`가 호출할 수 있다. 각 row는 `id`, `name`, `role`, `status`, `allowedTools`, `workspaceConfigured`를 반환한다. `workspaceConfigured: false`는 legacy raw `workspace_path`가 남아 Worker가 실행 전에 차단한다는 뜻이다. 이 endpoint는 예산·model·raw host path를 노출하지 않으며, Issue form이 실제 Agent policy 밖의 도구를 기본 선택하지 않도록 하기 위한 read-only 보조 정보다.
 
 허용 도구 값은 `filesystem | git | test | web`이다. 이 필드는 정책 표현이며, 실제 도구 adapter와 승인 계층이 구현되기 전까지 외부 행동 권한을 의미하지 않는다.
 

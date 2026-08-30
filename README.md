@@ -50,17 +50,17 @@ export R2STUDIO_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
 docker compose up --build
 ```
 
-- 대시보드: `http://localhost:5173`
+- 대시보드: `http://127.0.0.1:5174` (`R2STUDIO_WEB_PORT`로 변경 가능)
 - API 요청: `Authorization: Bearer $R2STUDIO_BOOTSTRAP_TOKEN`
-- API 상태: `http://localhost:3001/api/health`
+- API 상태: `http://127.0.0.1:3001/api/health`
 
 ```bash
 curl --fail \
   -H "Authorization: Bearer $R2STUDIO_BOOTSTRAP_TOKEN" \
-  http://localhost:3001/api/goals
+  http://127.0.0.1:3001/api/goals
 ```
 
-대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 API 요청에 전송한다. non-null logical Project workspace를 설정하는 UI는 아직 없으므로, workspace를 지정해야 하면 인증된 API client를 사용한다. `sessionStorage` 보관은 운영 secret manager나 SSO를 대체하지 않는다.
+대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 API 요청에 전송한다. owner는 Agent 정책에서 기본 또는 명시적 logical workspace를 설정할 수 있고, operator/owner는 Project 생성 때 `{ rootKey, relativePath }`를 지정할 수 있다. Compose 기본값은 현재 저장소를 Worker의 `projects/default`로 mount하므로, Project에는 `rootKey: "projects"`, `relativePath: "default"`를 사용할 수 있다. 다른 trusted source를 연결하려면 `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH`를 그 디렉터리로 설정한다. 이 mount는 내부 개발 편의용이며 P0-3b physical runner isolation이 아니다. `sessionStorage` 보관은 운영 secret manager나 SSO를 대체하지 않는다.
 
 로컬 개발:
 
@@ -73,7 +73,7 @@ npm run db:migrate
 npm run dev
 ```
 
-실제 모델 없이 데이터 흐름을 확인하려면 직원의 `runtimeType`을 `deterministic`으로 지정한다. 실제 런타임 설정은 [운영 가이드](docs/OPERATIONS.md#런타임-설정)를 따른다.
+실제 모델 없이 scheduler·DB 상태 저장만 확인하려면 직원의 `runtimeType`을 `deterministic`으로 지정한다. 이 Runtime은 산출물을 만들거나 verifier PASS를 만들어 완료 흐름을 통과하지 않는다. 실제 실행과 검토에는 workspace와 실제 Runtime을 준비해야 한다. 설정은 [운영 가이드](docs/OPERATIONS.md#런타임-설정)를 따른다.
 
 ## 검증
 

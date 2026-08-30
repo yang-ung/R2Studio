@@ -80,7 +80,7 @@ Checkpoint는 다음을 포함한다.
 }
 ```
 
-summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact는 현재 사람이 읽는 임의 reference이며 경로 containment나 hash를 강제하지 않는다. HTTPS URL도 checkpoint 기록에는 허용되지만 자동 `in_review` evidence에는 사용할 수 없다. containment·SHA-256은 `workspace.file.v1`의 `verifierConfig.artifactPath`에만 적용된다. `verification`은 사람이 읽는 관찰 메모이며, criterion PASS의 권위 근거는 등록 verifier batch/result다.
+summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact는 workspace 안전 상대 경로 또는 credential·query·fragment 없는 HTTPS URL만 받지만, 파일 존재·canonical containment·content hash를 자동 검증하는 완료 근거는 아니다. HTTPS URL도 checkpoint 기록에는 허용되지만 자동 `in_review` evidence에는 사용할 수 없다. canonical containment·일반 파일 확인·SHA-256은 `workspace.file.v1`의 `verifierConfig.artifactPath`에만 적용된다. `verification`은 사람이 읽는 관찰 메모이며, criterion PASS의 권위 근거는 등록 verifier batch/result다.
 
 ## 4. Generator와 Evaluator 분리
 

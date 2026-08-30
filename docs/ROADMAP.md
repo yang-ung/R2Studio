@@ -38,6 +38,7 @@
 - Builder Runtime은 계약 도구 집합으로 축소되고 timeout은 Agent/계약 상한 중 작은 값이 된다. scope include/exclude는 prompt/checkpoint 정책이며 아직 OS containment가 아니다.
 - Builder와 Reviewer는 `FOR UPDATE SKIP LOCKED` 선택 후 Agent/Issue lease를 claim한다. 저장 시 lease·status/version·계약 revision이 달라지면 결과는 `superseded` run으로 보존된다.
 - 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 외부 action accounting과 Issue Approval이 없으므로 그러한 계약은 자동 실행하지 않는다.
+- Worker scheduler는 process 안의 heartbeat tick을 단일 in-flight로 제한하고, PostgreSQL 유휴 연결 오류를 기록한 뒤 다음 tick을 계속 시도한다. SIGTERM/SIGINT에서는 새 tick을 멈추고 현재 tick을 bounded drain하며 Compose restart 정책을 적용한다.
 
 추가 구현:
 
@@ -47,6 +48,7 @@
 - 전체 deadline, 변경 파일 수·diff 크기, 외부 action 수의 실제 계수
 - pause/resume/cancel과 lease 갱신·crash recovery
 - scope include/exclude의 OS 수준 filesystem/network containment
+- Runtime abort, stale lease 회수, durable Worker readiness/healthcheck
 
 완료 기준:
 
@@ -95,6 +97,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 ### Secret·sandbox 강화 — 부분 구현
 
 - Project/Agent workspace는 logical `{ rootKey, relativePath }`로 저장하며 `R2STUDIO_WORKSPACE_ROOTS_JSON` allowlist, `realpath` containment, symlink escape/비디렉터리 거부를 적용한다.
+- owner는 Agent legacy raw workspace를 logical reference 또는 기본 workspace로 전환하고 Project logical workspace를 설정할 수 있다. 개발 Compose의 host Project mount는 trusted local convenience일 뿐 Runtime isolation이 아니다.
 - HTTP Runtime은 `R2STUDIO_HTTP_RUNTIME_ORIGINS`의 exact HTTPS origin만 사용하고 redirect, userinfo, fragment, IP literal, loopback host를 거부한다.
 - request/response, Worker 기록, verifier excerpt에는 best-effort redaction을 적용한다.
 - 실행 계약 scope include/exclude는 여전히 prompt/checkpoint 정책이며 Runtime filesystem·network의 OS 수준 경계가 아니다.
@@ -154,6 +157,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 - Issue `status_version` 기반 CAS와 병렬 PATCH 충돌 거부
 - `FOR UPDATE SKIP LOCKED` 후보 선택, Agent/Issue lease claim, lease 상실 결과의 `superseded` 보존
 - append-only execution contract revision과 revision/digest를 포함한 heartbeat·verifier provenance
+- API business mutation과 audit/activity event의 같은-transaction 기록; event insert 실패 시 business row rollback
 
 추가 구현:
 

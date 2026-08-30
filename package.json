@@ -12,8 +12,8 @@
     "start": "npm run dev",
     "typecheck": "tsc --noEmit && tsc --noEmit -p web/tsconfig.json",
     "build": "vite build --config web/vite.config.ts",
-    "test": "tsx --test test/*.test.ts"
-    ,"test:integration": "R2STUDIO_API_URL=${R2STUDIO_API_URL:-http://localhost:3001} DATABASE_URL=${DATABASE_URL:-postgresql://r2studio:r2studio@localhost:5432/r2studio} tsx --test test/integration.test.ts"
+    "test": "tsx --test test/*.test.ts",
+    "test:integration": "R2STUDIO_API_URL=${R2STUDIO_API_URL:-http://127.0.0.1:3001} DATABASE_URL=${DATABASE_URL:-postgresql://r2studio:r2studio@127.0.0.1:5432/r2studio} tsx --test test/integration.test.ts"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",

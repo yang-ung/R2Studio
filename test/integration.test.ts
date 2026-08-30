@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import pg from "pg";
 import test, { after, before } from "node:test";
 import { hashAccessToken, type CompanyMembershipRole } from "../src/server/auth.js";
+import { createApp } from "../src/server/app.js";
 import { COMPANY_ID } from "../src/server/db.js";
 import { DeterministicRuntime, type LlmRuntime, type RuntimeInvocation, type RuntimeResult } from "../src/worker/runtime.js";
 import { CompanyWorker } from "../src/worker/worker.js";
@@ -37,6 +39,7 @@ interface IntegrationIdentity {
 
 interface AuthenticationFixtures {
   owner: IntegrationIdentity;
+  operator: IntegrationIdentity;
   viewer: IntegrationIdentity;
   otherOwner: IntegrationIdentity;
   otherCompanyId: string;
@@ -55,11 +58,13 @@ before(async () => {
     await pool.query("INSERT INTO companies (id, name, mission) VALUES ($1, $2, $3)", [otherCompanyId, `Integration Other Company ${otherCompanyId}`, "인증 tenant 경계를 검증하는 임시 회사입니다."]);
     const owner = await createIntegrationIdentity(pool, COMPANY_ID, "owner", "Integration Owner");
     principalIds.push(owner.principalId);
+    const operator = await createIntegrationIdentity(pool, COMPANY_ID, "operator", "Integration Operator");
+    principalIds.push(operator.principalId);
     const viewer = await createIntegrationIdentity(pool, COMPANY_ID, "viewer", "Integration Viewer");
     principalIds.push(viewer.principalId);
     const otherOwner = await createIntegrationIdentity(pool, otherCompanyId, "owner", "Integration Other Owner");
     principalIds.push(otherOwner.principalId);
-    authenticationFixtures = { owner, viewer, otherOwner, otherCompanyId, principalIds };
+    authenticationFixtures = { owner, operator, viewer, otherOwner, otherCompanyId, principalIds };
   } catch (error: unknown) {
     if (principalIds.length > 0) await pool.query("DELETE FROM auth_principals WHERE id = ANY($1::uuid[])", [principalIds]);
     await pool.query("DELETE FROM companies WHERE id = $1", [otherCompanyId]);
@@ -132,12 +137,21 @@ test("보호 API는 Bearer token이 없으면 401, viewer mutation이면 403을 
     displayName: "Integration Viewer"
   });
 
-  const [viewerAgents, viewerApprovals] = await Promise.all([
+  const [viewerAgents, viewerApprovals, viewerProfiles, operatorProfiles] = await Promise.all([
     fetch(`${apiBase}/api/agents`, { headers: authenticatedHeaders(viewer) }),
-    fetch(`${apiBase}/api/approvals`, { headers: authenticatedHeaders(viewer) })
+    fetch(`${apiBase}/api/approvals`, { headers: authenticatedHeaders(viewer) }),
+    fetch(`${apiBase}/api/agents/execution-profiles`, { headers: authenticatedHeaders(viewer) }),
+    fetch(`${apiBase}/api/agents/execution-profiles`, { headers: authenticatedHeaders(currentAuthenticationFixtures().operator) })
   ]);
   assert.equal(viewerAgents.status, 403);
   assert.equal(viewerApprovals.status, 403);
+  assert.equal(viewerProfiles.status, 403);
+  assert.equal(operatorProfiles.status, 200);
+  const profiles = await operatorProfiles.json() as Array<{ id: string; allowedTools: string[]; workspaceConfigured: boolean }>;
+  const builderProfile = profiles.find((profile) => profile.id === builderAgentId);
+  assert.ok(builderProfile);
+  assert.ok(Array.isArray(builderProfile.allowedTools));
+  assert.equal(typeof builderProfile.workspaceConfigured, "boolean");
 });
 
 test("다른 회사 owner는 현재 회사 resource를 404로 관찰한다", { skip: integrationSkip }, async () => {
@@ -337,6 +351,77 @@ test("legacy raw workspace_path는 Worker Runtime 호출 전에 task를 blocked�
     assert.deepEqual(checkpoint.rows[0]?.blockers, ["workspace_policy_violation"]);
   } finally {
     if (taskId) await pool.query("DELETE FROM tasks WHERE id = $1", [taskId]);
+    await restoreAgents(pool, priorAgents);
+    await pool.end();
+  }
+});
+
+test("owner API는 legacy Agent를 logical workspace로 전환해 Worker 실행을 복구한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const priorAgents = await snapshotAgents(pool);
+  let taskId: string | undefined;
+  try {
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await pool.query(
+      "UPDATE agents SET workspace_path = $2, workspace_root_key = NULL, workspace_relative_path = NULL WHERE id = $1",
+      [builderAgentId, "/private/r2studio-legacy-workspace"]
+    );
+    const policies = await request<Array<{
+      id: string;
+      runtimeType: "deterministic" | "openai_responses" | "codex_cli" | "http";
+      model: string | null;
+      wakeIntervalSeconds: number;
+      maxRuntimeSeconds: number;
+      maxMonthlyCents: number;
+      estimatedRunCents: number;
+      allowedTools: string[];
+      status: "active" | "paused";
+    }>>("/api/agents", "GET");
+    const builder = policies.find((agent) => agent.id === builderAgentId);
+    assert.ok(builder);
+
+    const beforeProfiles = await request<Array<{ id: string; workspaceConfigured: boolean }>>("/api/agents/execution-profiles", "GET");
+    assert.equal(beforeProfiles.find((profile) => profile.id === builderAgentId)?.workspaceConfigured, false);
+
+    const updated = await request<{ workspaceRootKey: string | null; workspaceRelativePath: string | null }>(`/api/agents/${builderAgentId}/policy`, "PATCH", {
+      runtimeType: builder.runtimeType,
+      model: builder.model,
+      wakeIntervalSeconds: builder.wakeIntervalSeconds,
+      maxRuntimeSeconds: builder.maxRuntimeSeconds,
+      maxMonthlyCents: builder.maxMonthlyCents,
+      estimatedRunCents: builder.estimatedRunCents,
+      allowedTools: ["filesystem", "git", "test"],
+      status: "active",
+      workspace: { rootKey: "agents", relativePath: sharedWorkerWorkspaceRelativePath }
+    });
+    assert.equal(updated.workspaceRootKey, "agents");
+    assert.equal(updated.workspaceRelativePath, sharedWorkerWorkspaceRelativePath);
+    const stored = await pool.query<{ workspacePath: string | null; workspaceRootKey: string | null; workspaceRelativePath: string | null }>(
+      "SELECT workspace_path AS \"workspacePath\", workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\" FROM agents WHERE id = $1",
+      [builderAgentId]
+    );
+    assert.deepEqual(stored.rows[0], { workspacePath: null, workspaceRootKey: "agents", workspaceRelativePath: sharedWorkerWorkspaceRelativePath });
+    const afterProfiles = await request<Array<{ id: string; workspaceConfigured: boolean }>>("/api/agents/execution-profiles", "GET");
+    assert.equal(afterProfiles.find((profile) => profile.id === builderAgentId)?.workspaceConfigured, true);
+
+    const created = await pool.query<{ id: string }>(
+      "INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, priority, requires_review) VALUES ($1, $2, $3, $4, $5, 1, false) RETURNING id",
+      [COMPANY_ID, builderAgentId, "legacy workspace API 복구", "API로 logical workspace를 저장한 Agent가 Worker를 실행할 수 있는지 검증합니다.", "결정론적 Runtime을 실행한다."]
+    );
+    taskId = created.rows[0]?.id;
+    assert.ok(taskId);
+    assert.equal(await new CompanyWorker(pool, new DeterministicRuntime()).tick(), 1);
+    const task = await pool.query<{ status: string }>("SELECT status::text AS status FROM tasks WHERE id = $1", [taskId]);
+    const checkpoint = await pool.query<{ blockers: string[] }>("SELECT blockers FROM task_checkpoints WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1", [taskId]);
+    const run = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE task_id = $1", [taskId]);
+    assert.equal(task.rows[0]?.status, "in_progress");
+    assert.deepEqual(checkpoint.rows[0]?.blockers, []);
+    assert.equal(run.rows[0]?.count, 1);
+  } finally {
+    if (taskId) {
+      await pool.query("DELETE FROM heartbeat_runs WHERE task_id = $1", [taskId]);
+      await pool.query("DELETE FROM tasks WHERE id = $1", [taskId]);
+    }
     await restoreAgents(pool, priorAgents);
     await pool.end();
   }
@@ -784,6 +869,311 @@ test("할당 업무가 없는 직원은 LLM 실행을 만들지 않고 idle hear
     await pool.end();
   }
 });
+
+test("로컬 createApp은 audit/activity insert 실패 시 생성과 복합 mutation을 함께 rollback한다", { skip: !databaseUrl }, async () => {
+  if (!databaseUrl) return;
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const companyId = randomUUID();
+  const suffix = randomUUID().replaceAll("-", "");
+  let principalId: string | undefined;
+  let localApi: LocalApiFixture | undefined;
+  let trigger: EventInsertFailureTrigger | undefined;
+
+  try {
+    await pool.query(
+      "INSERT INTO companies (id, name, mission) VALUES ($1, $2, $3)",
+      [companyId, `Atomicity Integration ${suffix}`, "감사 이벤트 실패가 business write를 rollback하는지 격리 검증합니다."]
+    );
+    const owner = await createIntegrationIdentity(pool, companyId, "owner", `Atomicity Owner ${suffix}`);
+    principalId = owner.principalId;
+    localApi = await startLocalApi(pool);
+    const request = async (path: string, body: unknown): Promise<Response> => fetch(`${localApi?.baseUrl ?? ""}${path}`, {
+      method: "POST",
+      headers: authenticatedHeaders(owner),
+      body: JSON.stringify(body)
+    });
+
+    const failedGoalTitle = `activity failure goal ${suffix}`;
+    trigger = await installEventInsertFailure(pool, {
+      companyId,
+      eventTable: "activity_events",
+      eventType: "goal.created",
+      fixture: { kind: "goal_title", value: failedGoalTitle },
+      nameSuffix: `${suffix}_goal`
+    });
+    const failedGoalResponse = await request("/api/goals", {
+      title: failedGoalTitle,
+      description: "activity insert가 실패하면 Goal 생성도 commit되면 안 됩니다.",
+      acceptanceCriteria: ["Goal과 activity event가 함께 rollback된다."],
+      ownerAgentId: null,
+      parentGoalId: null,
+      targetAt: null
+    });
+    assert.equal(failedGoalResponse.status, 500);
+    await trigger.remove();
+    trigger = undefined;
+    assert.equal(await countRows(pool, "SELECT count(*)::int AS count FROM goals WHERE company_id = $1 AND title = $2", [companyId, failedGoalTitle]), 0);
+    assert.equal(await countRows(pool, "SELECT count(*)::int AS count FROM activity_events WHERE company_id = $1 AND event_type = 'goal.created'", [companyId]), 0);
+
+    const successfulGoalTitle = `activity success goal ${suffix}`;
+    const successfulGoalResponse = await request("/api/goals", {
+      title: successfulGoalTitle,
+      description: "trigger를 제거한 뒤 Goal과 activity event가 함께 저장되어야 합니다.",
+      acceptanceCriteria: ["Goal 생성과 activity event 저장이 성공한다."],
+      ownerAgentId: null,
+      parentGoalId: null,
+      targetAt: null
+    });
+    assert.equal(successfulGoalResponse.status, 201);
+    assert.equal(await countRows(pool, "SELECT count(*)::int AS count FROM goals WHERE company_id = $1 AND title = $2", [companyId, successfulGoalTitle]), 1);
+    assert.equal(await countRows(pool, "SELECT count(*)::int AS count FROM activity_events WHERE company_id = $1 AND event_type = 'goal.created'", [companyId]), 1);
+
+    const failedIssueTitle = `activity failure issue ${suffix}`;
+    trigger = await installEventInsertFailure(pool, {
+      companyId,
+      eventTable: "activity_events",
+      eventType: "issue.created",
+      fixture: { kind: "issue_title", value: failedIssueTitle },
+      nameSuffix: `${suffix}_issue`
+    });
+    const failedIssueResponse = await request("/api/issues", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: null,
+      title: failedIssueTitle,
+      description: "criterion과 execution contract를 포함한 Issue 생성은 activity와 하나의 transaction이어야 합니다.",
+      acceptanceCriteria: [workspaceCriterion("atomicity-report", "atomicity-report.md")],
+      executionContract: executionContract(),
+      priority: 3
+    });
+    assert.equal(failedIssueResponse.status, 500);
+    await trigger.remove();
+    trigger = undefined;
+    assert.equal(await countRows(pool, "SELECT count(*)::int AS count FROM issues WHERE company_id = $1 AND title = $2", [companyId, failedIssueTitle]), 0);
+    assert.equal(
+      await countRows(
+        pool,
+        `SELECT count(*)::int AS count
+         FROM issue_acceptance_criteria criteria
+         JOIN issues issue ON issue.id = criteria.issue_id
+         WHERE issue.company_id = $1 AND issue.title = $2`,
+        [companyId, failedIssueTitle]
+      ),
+      0
+    );
+    assert.equal(
+      await countRows(
+        pool,
+        `SELECT count(*)::int AS count
+         FROM issue_execution_contracts contract
+         JOIN issues issue ON issue.id = contract.issue_id
+         WHERE issue.company_id = $1 AND issue.title = $2`,
+        [companyId, failedIssueTitle]
+      ),
+      0
+    );
+    assert.equal(await countRows(pool, "SELECT count(*)::int AS count FROM activity_events WHERE company_id = $1 AND event_type = 'issue.created'", [companyId]), 0);
+
+    const task = await pool.query<{ id: string }>(
+      "INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, priority) VALUES ($1, NULL, $2, $3, $4, 3) RETURNING id",
+      [companyId, `approval task ${suffix}`, "감사 insert 실패 시 완료 처리도 rollback되어야 합니다.", "승인 결과를 확인한다."]
+    );
+    const taskId = task.rows[0]?.id;
+    assert.ok(taskId);
+    const approval = await pool.query<{ id: string }>(
+      "INSERT INTO approvals (company_id, task_id, requested_by_agent_id, kind, payload) VALUES ($1, $2, NULL, 'task_completion', '{}'::jsonb) RETURNING id",
+      [companyId, taskId]
+    );
+    const approvalId = approval.rows[0]?.id;
+    assert.ok(approvalId);
+
+    const failedApprovalDecisionNote = `감사 event 실패 rollback 검증 ${suffix}`;
+    trigger = await installEventInsertFailure(pool, {
+      companyId,
+      eventTable: "audit_events",
+      eventType: "approval.approved",
+      fixture: { kind: "approval_decision_note", value: failedApprovalDecisionNote },
+      nameSuffix: `${suffix}_approval`
+    });
+    const failedApprovalResponse = await request(`/api/approvals/${approvalId}/approve`, { decisionNote: failedApprovalDecisionNote });
+    assert.equal(failedApprovalResponse.status, 500);
+    await trigger.remove();
+    trigger = undefined;
+    const approvalAfterFailure = await pool.query<{ status: string; decisionNote: string | null; decidedAt: Date | null }>(
+      "SELECT status::text AS status, decision_note AS \"decisionNote\", decided_at AS \"decidedAt\" FROM approvals WHERE id = $1",
+      [approvalId]
+    );
+    const taskAfterFailure = await pool.query<{ status: string }>("SELECT status::text AS status FROM tasks WHERE id = $1", [taskId]);
+    assert.deepEqual(approvalAfterFailure.rows[0], { status: "pending", decisionNote: null, decidedAt: null });
+    assert.equal(taskAfterFailure.rows[0]?.status, "todo");
+    assert.equal(await countRows(pool, "SELECT count(*)::int AS count FROM audit_events WHERE company_id = $1 AND event_type = 'approval.approved'", [companyId]), 0);
+
+    const successfulApprovalResponse = await request(`/api/approvals/${approvalId}/approve`, { decisionNote: "trigger 제거 뒤 승인 성공 검증" });
+    assert.equal(successfulApprovalResponse.status, 200);
+    const approvalAfterSuccess = await pool.query<{ status: string; decisionNote: string | null }>(
+      "SELECT status::text AS status, decision_note AS \"decisionNote\" FROM approvals WHERE id = $1",
+      [approvalId]
+    );
+    const taskAfterSuccess = await pool.query<{ status: string }>("SELECT status::text AS status FROM tasks WHERE id = $1", [taskId]);
+    assert.deepEqual(approvalAfterSuccess.rows[0], { status: "approved", decisionNote: "trigger 제거 뒤 승인 성공 검증" });
+    assert.equal(taskAfterSuccess.rows[0]?.status, "done");
+    assert.equal(await countRows(pool, "SELECT count(*)::int AS count FROM audit_events WHERE company_id = $1 AND event_type = 'approval.approved'", [companyId]), 1);
+  } finally {
+    if (trigger) await trigger.remove();
+    if (localApi) await localApi.close();
+    await pool.query("DELETE FROM companies WHERE id = $1", [companyId]);
+    if (principalId) await pool.query("DELETE FROM auth_principals WHERE id = $1", [principalId]);
+    await pool.end();
+  }
+});
+
+interface LocalApiFixture {
+  readonly baseUrl: string;
+  close(): Promise<void>;
+}
+
+interface EventInsertFailureTrigger {
+  remove(): Promise<void>;
+}
+
+type EventTable = "audit_events" | "activity_events";
+type EventFailureFixture =
+  | { readonly kind: "goal_title"; readonly value: string }
+  | { readonly kind: "issue_title"; readonly value: string }
+  | { readonly kind: "approval_decision_note"; readonly value: string };
+
+async function startLocalApi(pool: pg.Pool): Promise<LocalApiFixture> {
+  const server = createServer(createApp(pool));
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: Error): void => {
+      server.off("listening", onListening);
+      reject(error);
+    };
+    const onListening = (): void => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(0, "127.0.0.1");
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    await closeLocalApiServer(server);
+    throw new Error("격리 createApp listener의 TCP 주소를 확인하지 못했습니다.");
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    close: () => closeLocalApiServer(server)
+  };
+}
+
+async function closeLocalApiServer(server: Server): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.close((error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+    server.closeIdleConnections();
+  });
+}
+
+async function installEventInsertFailure(
+  pool: pg.Pool,
+  input: {
+    readonly companyId: string;
+    readonly eventTable: EventTable;
+    readonly eventType: string;
+    readonly fixture: EventFailureFixture;
+    readonly nameSuffix: string;
+  }
+): Promise<EventInsertFailureTrigger> {
+  const identifierSuffix = input.nameSuffix.slice(-20);
+  const functionName = `atomicity_failure_fn_${identifierSuffix}`;
+  const triggerName = `atomicity_failure_tr_${identifierSuffix}`;
+  const quotedFunctionName = quoteSqlIdentifier(functionName);
+  const quotedTriggerName = quoteSqlIdentifier(triggerName);
+  const companyLiteral = quoteSqlLiteral(input.companyId);
+  const eventLiteral = quoteSqlLiteral(input.eventType);
+  const fixturePredicate = eventFailureFixturePredicate(input.fixture, companyLiteral);
+  try {
+    await pool.query(
+      `CREATE FUNCTION ${quotedFunctionName}()
+       RETURNS trigger
+       LANGUAGE plpgsql
+       AS $atomicity$
+       BEGIN
+         IF NEW.company_id = ${companyLiteral}::uuid
+            AND NEW.event_type = ${eventLiteral}
+            AND ${fixturePredicate} THEN
+           RAISE EXCEPTION 'atomicity integration trigger rejected %', NEW.event_type USING ERRCODE = 'P0001';
+         END IF;
+         RETURN NEW;
+       END;
+       $atomicity$;`
+    );
+    await pool.query(
+      `CREATE TRIGGER ${quotedTriggerName}
+       BEFORE INSERT ON ${input.eventTable}
+       FOR EACH ROW
+       EXECUTE FUNCTION ${quotedFunctionName}();`
+    );
+  } catch (error: unknown) {
+    await pool.query(`DROP TRIGGER IF EXISTS ${quotedTriggerName} ON ${input.eventTable}`);
+    await pool.query(`DROP FUNCTION IF EXISTS ${quotedFunctionName}()`);
+    throw error;
+  }
+  return {
+    remove: async (): Promise<void> => {
+      await pool.query(`DROP TRIGGER IF EXISTS ${quotedTriggerName} ON ${input.eventTable}`);
+      await pool.query(`DROP FUNCTION IF EXISTS ${quotedFunctionName}()`);
+    }
+  };
+}
+
+function eventFailureFixturePredicate(fixture: EventFailureFixture, companyLiteral: string): string {
+  const valueLiteral = quoteSqlLiteral(fixture.value);
+  switch (fixture.kind) {
+    case "goal_title":
+      return `EXISTS (
+        SELECT 1
+        FROM goals fixture_goal
+        WHERE fixture_goal.company_id = ${companyLiteral}::uuid
+          AND fixture_goal.id::text = NEW.payload->>'goalId'
+          AND fixture_goal.title = ${valueLiteral}
+      )`;
+    case "issue_title":
+      return `EXISTS (
+        SELECT 1
+        FROM issues fixture_issue
+        WHERE fixture_issue.company_id = ${companyLiteral}::uuid
+          AND fixture_issue.id = NEW.issue_id
+          AND fixture_issue.title = ${valueLiteral}
+      )`;
+    case "approval_decision_note":
+      return `EXISTS (
+        SELECT 1
+        FROM approvals fixture_approval
+        WHERE fixture_approval.company_id = ${companyLiteral}::uuid
+          AND fixture_approval.id::text = NEW.payload->>'approvalId'
+          AND fixture_approval.decision_note = ${valueLiteral}
+      )`;
+  }
+}
+
+async function countRows(pool: pg.Pool, text: string, values: unknown[]): Promise<number> {
+  const result = await pool.query<{ count: number }>(text, values);
+  return result.rows[0]?.count ?? 0;
+}
+
+function quoteSqlIdentifier(value: string): string {
+  return `"${value.replaceAll("\"", "\"\"")}"`;
+}
+
+function quoteSqlLiteral(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
 
 async function snapshotAgents(pool: pg.Pool): Promise<AgentSnapshot[]> {
   const result = await pool.query<AgentSnapshot>("SELECT id, status, last_heartbeat_at AS \"lastHeartbeatAt\", workspace_path AS \"workspacePath\", workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\", monthly_spend_cents AS \"monthlySpendCents\", allowed_tools AS \"allowedTools\" FROM agents WHERE company_id = $1", [COMPANY_ID]);

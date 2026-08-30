@@ -16,9 +16,9 @@
 | 항목 | 결과 | 한계 |
 |---|---|---|
 | `npm run typecheck` | 통과 | TypeScript 정적 검증만 수행 |
-| `npm test` | 14개 통과, integration 11개 skip | DB/API가 없으면 실제 흐름을 검증하지 않음 |
-| `docker compose up -d --build postgres api` | PostgreSQL healthy, API health 200 | Worker·Web lifecycle은 아직 미검증 |
-| `npm run test:integration` | 11개 통과, skip 0 | 현재 개발 DB를 사용하므로 테스트 격리가 필요 |
+| `npm test` | 47개 통과, integration 18개 skip | DB/API URL을 주입하지 않으면 실제 흐름을 검증하지 않음 |
+| `docker compose up -d --build postgres api web` | PostgreSQL healthy, API health 200, Web 200 | Worker는 실제 Codex 실행을 막기 위해 검증 뒤 의도적으로 정지 |
+| `npm run test:integration` | 18개 통과, skip 0 | 현재 개발 DB를 사용하므로 테스트 격리가 필요 |
 
 ## 확인된 약점과 처리 상태
 
@@ -29,7 +29,8 @@
 | P0 | in_review | Runtime verification 문자열 수에 의존하던 완료 gate | criterion ID·고정 registry·Worker/Reviewer 별도 batch로 자기보고 우회를 차단했으나 read-only verifier sandbox와 immutable evidence copy는 아직 없다 | `src/worker/verifiers.ts`, `src/server/issue-verification.ts`, `src/worker/worker.ts` |
 | P0 | in_review | 실행 계약의 API-level append-only snapshot·checkout gate는 구현됐지만 DB write 권한 분리·immutable evidence·scope OS 경계·RBAC·action accounting이 없다 | 신뢰되지 않은 workspace나 외부 action을 안전하게 허용할 수 없고, Reviewer PASS 뒤 workspace 변경을 자동 감지하지 못함 | `010_issue_execution_contract.sql`, `src/server/issue-execution-contract.ts`, `src/worker/worker.ts` |
 | P0 | in_review | API Bearer auth·company/role RBAC, logical workspace root allowlist, HTTP Runtime exact-origin policy, redaction은 구현됐지만 Worker identity·DB RLS/service role·physical runner isolation·OIDC/CORS/rate limit이 없다 | 외부 노출 또는 적대적 Runtime은 여전히 정책·지식·상태·비밀 경계를 우회할 수 있다 | `011_auth_identity.sql`, `012_workspace_references.sql`, `src/server/auth.ts`, `src/worker/{workspace-policy,egress-policy}.ts`, `docs/SECURITY.md` |
-| P1 | Worker lifecycle과 Compose recovery가 검증되지 않음 | DB 종료 시 Worker가 비정상 종료하고 복구 경로가 불명확 | 기존 container log, `src/worker/index.ts` |
+| P1 | 부분 해소 | Worker tick이 겹치고 유휴 PostgreSQL 오류가 process 종료로 승격될 수 있었음 | 단일 Worker가 DB 재시작 뒤 멈추거나 같은 Agent를 중복 heartbeat할 수 있었음 | `src/worker/scheduler.ts`, `src/server/db.ts`, Compose PostgreSQL 재시작 검증 |
+| P1 | 부분 해소 | API 업무 mutation과 audit/activity event가 분리 transaction이었음 | event insert 실패 시 상태만 남아 감사·활동 기록이 끊길 수 있었음 | `src/server/app.ts`, 강제 trigger 실패 integration 회귀 |
 | P1 | Legacy Task와 Issue가 동시에 실행 모델로 남아 있음 | 상태·감사·기억 provenance가 분리됨 | `src/worker/worker.ts`, `docs/ROADMAP.md` |
 | P2 | telemetry, benchmark, 실제 비용 정산이 없음 | 모델·정책 변경의 품질·비용 회귀를 판정할 수 없음 | `docs/ROADMAP.md` |
 
@@ -176,7 +177,7 @@ rollback:
 
 - `011_auth_identity.sql`은 `auth_principals`, `company_memberships`, SHA-256 token hash를 저장하는 `api_access_tokens`와 human actor audit/activity/comment 연결을 추가한다. `/api/health` 외 API는 Bearer token을 요구하며, 다중 active membership은 `X-R2-Company-Id` 선택이 필요하다.
 - `owner`, `operator`, `reviewer`, `approver`, `viewer` 역할을 API route에 적용하고 `GET /api/session`으로 확정 role을 반환한다. 대시보드는 이 role에 맞는 조회·조작만 호출한다. resource query는 선택된 회사 ID로 application level filter를 적용한다. `R2STUDIO_BOOTSTRAP_TOKEN`은 없는 local owner identity만 만들며 disabled/revoked identity를 재기동으로 복구하지 않는다. 활성 identity의 token 교체만 같은 label의 이전 active token을 revoke한다.
-- `012_workspace_references.sql`과 workspace policy는 key→absolute root JSON map만 받고, absolute path·`..`·역슬래시·비directory·symlink escape를 거부한다. 새 Agent 기본 workspace만 containment 검사 뒤 만들 수 있으며 legacy raw `workspace_path`만 남은 Runtime은 실행하지 않는다.
+- `012_workspace_references.sql`과 workspace policy는 key→absolute root JSON map만 받고, absolute path·`..`·역슬래시·비directory·symlink escape를 거부한다. 새 Agent 기본 workspace만 containment 검사 뒤 만들 수 있으며 legacy raw `workspace_path`만 남은 Runtime은 실행하지 않는다. owner는 Agent policy API/대시보드에서 이를 explicit logical reference 또는 Agent 기본 workspace로 전환할 수 있고, Project도 logical workspace를 입력할 수 있다.
 - HTTP Runtime은 `R2STUDIO_HTTP_RUNTIME_ORIGINS`의 path/query/fragment/default-port/trailing-slash 없는 canonical exact HTTPS origin만 허용한다. empty allowlist, userinfo, fragment, IP literal, loopback host, redirect는 차단한다.
 - redaction은 환경 유래 secret, Bearer token, URI userinfo, 민감 key/query(접두사·percent-encoding 변형 포함)를 대상으로 한다. Runtime checkpoint artifact는 workspace 상대 경로 또는 credential/query/fragment 없는 HTTPS URL만 허용한다. 이는 로그/응답의 best-effort 처리이며 artifact 내용, 백업, 임의 인코딩, 이미 전송된 외부 요청을 완전히 보호하지 않는다.
 - Codex CLI는 sanitized slug의 OS temp run directory에 schema/result를 만들고 성공·실패 모두 정리한다. POSIX timeout은 dedicated process group에 `SIGTERM` 뒤 `SIGKILL`을 보내며 close event가 오지 않아도 bounded error로 반환한다. 개발 Compose published port는 loopback으로만 bind한다.
@@ -192,20 +193,21 @@ rollback:
 | fixture secret이 API JSON, Worker 저장 payload, verifier excerpt에 그대로 남지 않는다 | `test/redaction.test.ts`와 API/Worker 회귀 테스트 |
 | Codex result/schema 임시 파일이 성공·실패·timeout 뒤 남지 않고, TERM을 무시하는 process group이 제한 시간 안에 종료된다 | `test/codex-runtime.test.ts` |
 | viewer/operator/approver가 허용되지 않은 owner endpoint 때문에 대시보드 전체 로딩에 실패하지 않는다 | `/api/session` 및 역할 matrix 통합 테스트, Web type/build gate |
+| legacy Agent를 logical workspace로 전환한 뒤 정상 Issue가 실제 Worker checkout까지 도달한다 | Agent policy/profile API와 deterministic Worker PostgreSQL integration 테스트 |
 
 검토 범위와 한계:
 
 - API role 검사는 PostgreSQL RLS/service role이나 Worker service identity가 아니다.
 - logical workspace와 exact HTTP URL 검사는 OS syscall containment, per-agent mount, DNS-aware egress firewall, immutable evidence를 제공하지 않는다. shared writable mount에서는 `realpath` 검사 뒤 symlink가 교체되는 TOCTOU race도 남는다.
-- Web 대시보드는 Bearer token과 선택 회사 ID를 sessionStorage에 보관해 전송하지만, non-null logical Project workspace 입력은 아직 제공하지 않는다. 브라우저 token 보관은 OIDC나 운영 token lifecycle을 대체하지 않는다.
+- Web 대시보드는 Project logical workspace 입력, Agent 기본/explicit workspace 전환, 실행 가능 profile 조회를 제공한다. Bearer token과 선택 회사 ID를 sessionStorage에 보관하는 점은 OIDC나 운영 token lifecycle을 대체하지 않는다.
 
 검증 checkpoint (2026-08-30):
 
 - `npm run typecheck` 통과.
-- `npm test` 통과: 41개 통과, API/DB integration 16개는 환경 미주입으로 skip. Codex 성공·실패·timeout/close-stall temporary directory 정리, slug traversal, bootstrap fail-closed, malformed company header, redaction query 변형, artifact reference를 포함한다.
+- `npm test` 통과: 47개 통과, API/DB integration 18개는 환경 미주입으로 skip. Codex 성공·실패·timeout/close-stall temporary directory 정리, slug traversal, bootstrap fail-closed, malformed company header, redaction query 변형, artifact reference, Worker scheduler 단일 실행을 포함한다.
 - `npm run build`, `docker compose config --quiet` 통과.
-- `docker compose up -d --build postgres api` 후 `/api/health`가 `200`을 반환하고 migration `011_auth_identity.sql`, `012_workspace_references.sql`까지 12개가 적용됨을 확인했다.
-- `DATABASE_URL=postgresql://r2studio:r2studio@localhost:5432/r2studio R2STUDIO_API_URL=http://localhost:3001 npm run test:integration` 통과: 16개 통과, skip 0. 인증/role/session, company non-enumeration, actor principal, redaction, workspace legacy fail-closed와 Issue/Worker/Reviewer 흐름을 확인했다.
+- `docker compose up -d --build postgres api web` 후 `/api/health`와 Web root가 `200`을 반환하고 migration `011_auth_identity.sql`, `012_workspace_references.sql`까지 12개가 적용됨을 확인했다.
+- `DATABASE_URL=postgresql://r2studio:r2studio@127.0.0.1:5432/r2studio R2STUDIO_API_URL=http://127.0.0.1:3001 npm run test:integration` 통과: 18개 통과, skip 0. 인증/role/session, company non-enumeration, actor principal, redaction, legacy Agent의 logical workspace 복구 후 Worker checkout, Issue/Worker/Reviewer 흐름을 확인했다.
 - OS temp root의 stale `r2studio-*` 59개를 현재 실행 process가 없음을 확인한 뒤 정리했고, 회귀 테스트 종료 뒤 동일 prefix 디렉터리가 남지 않음을 확인했다.
 
 ### P0-3b — physical runner·DB·edge 보안 경계
@@ -214,31 +216,35 @@ rollback:
 
 범위:
 
-1. per-agent volume 또는 namespace, non-root runner, read-only verifier image, immutable evidence store, filesystem/network syscall 정책을 갖춘 physical runner isolation을 구현한다.
-2. API와 Worker의 PostgreSQL service role을 분리하고 RLS와 Worker service identity로 회사·resource·write 권한을 DB level에서 강제한다.
-3. OIDC 또는 관리형 identity provider, MFA, token 발급·만료·회전 lifecycle, 사용자/서비스 principal 운영 절차를 구현한다.
-4. CORS allowlist, rate limit, abuse/CSRF 정책, TLS/secret manager/운영 observability를 추가한다.
-5. DNS-aware egress proxy 또는 firewall로 HTTP Runtime과 다른 Runtime의 network egress를 강제하고 DNS rebinding·private DNS address를 다룬다.
+1. **P0-3b.0 — fail-closed execution boundary:** `RunnerClient`를 도입하고 endpoint가 없으면 Codex 및 command verifier 직접 실행을 checkout 전에 차단한다. Worker image에서 Codex와 전체 Agent workspace mount를 제거한다.
+2. **P0-3b.1 — trusted runner supervisor:** Worker와 분리된 trusted supervisor가 job마다 하나의 runner container를 만든다. runner는 non-root, read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`, init, CPU/memory/PID 상한, network 없음, 단일 명시 workspace mount, read-only verifier snapshot, DB credential·API token·Docker socket 없음, timeout 뒤 강제 제거를 보장한다. Worker에는 Docker 권한을 주지 않는다.
+3. **P0-3b.2 — DB role compatibility migration:** no-login schema owner, one-shot migrator, 최소 권한 API role, 회사 범위 Worker role과 private security-definer function을 additive migration으로 만든다. API는 request transaction 안에서 검증된 principal/company context만 설정하고, Worker identity는 환경 변수나 임의 GUC가 아니라 DB `session_user`로 매핑한다.
+4. **P0-3b.3 — RLS enforcement migration:** legacy shared login의 table 권한을 회수하고 tenant table에 RLS/policy를 적용한다. membership 재검증, tenant consistency FK/trigger, append-only evidence/audit grant를 함께 검증한다. migration은 API/Worker 기동과 분리된 one-shot service에서만 실행한다.
+5. OIDC 또는 관리형 identity provider, MFA, token 발급·만료·회전 lifecycle, CORS allowlist, rate limit, abuse/CSRF, TLS/secret manager, 운영 observability, DNS-aware egress proxy/firewall을 위 경계 위에 추가한다.
 
 수락 조건과 verifier:
 
 | 수락 조건 | 실제 verifier |
 |---|---|
-| hostile Runtime이 다른 Agent workspace, Worker/DB credential, host filesystem에 접근하지 못한다 | isolated runner e2e와 mount/user/network namespace 검사 |
-| API/Worker DB role이 다른 회사 row 또는 허용되지 않은 write를 직접 수행하지 못한다 | PostgreSQL role/RLS integration 테스트 |
-| Worker는 별도 service identity 없이 checkout·상태 변경을 수행하지 못한다 | service-to-service authentication integration 테스트 |
+| runner endpoint 없이 Worker가 Codex/command verifier를 직접 실행하지 못한다 | `RunnerClient` fail-closed unit/API checkout regression |
+| hostile Runtime이 다른 Agent workspace, Worker/DB credential, host filesystem에 접근하지 못하고 timeout 뒤 detached child가 남지 않는다 | adversarial runner e2e, `docker inspect` mount/user/capability/network 검사, timeout 뒤 container 목록 assertion |
+| verifier가 immutable read-only snapshot과 SHA-256 evidence를 사용한다 | snapshot mutation regression과 evidence digest integration 테스트 |
+| API/Worker DB role이 다른 회사 row 또는 허용되지 않은 write를 직접 수행하지 못한다 | PostgreSQL role/RLS integration 테스트와 direct SQL deny assertion |
+| Worker가 DB `session_user`에 매핑된 회사 범위 밖 checkout·상태 변경을 수행하지 못한다 | worker role impersonation·RLS integration 테스트 |
 | browser origin·과도 요청·token lifecycle 위반이 edge에서 거부된다 | CORS/rate-limit/OIDC e2e 테스트 |
 | DNS가 private/link-local/multicast address로 재해석돼도 Runtime egress가 차단된다 | controlled DNS/egress proxy regression 테스트 |
 
 ### P1 — Worker lifecycle, 루프 제어, 단일 실행 모델
 
-상태: `planned`
+상태: `in_review` (기초 복구·원자성만 구현)
 
-- signal-safe shutdown, DB 오류 정책, restart/readiness/healthcheck를 Compose와 Worker에 구현한다.
+- `WorkerScheduler`는 같은 process의 heartbeat tick을 단일 in-flight로 직렬화하고, transient tick 오류가 다음 interval을 멈추게 하지 않는다.
+- PostgreSQL pool의 유휴 연결 오류를 process-level listener에서 redaction과 함께 기록한다. Compose Worker는 `init`, `restart: unless-stopped`, 2분 stop grace를 사용하고 SIGTERM/SIGINT에서 새 tick을 중단한 뒤 현재 tick을 bounded drain한다.
+- API의 business mutation과 audit/activity event를 하나의 DB transaction으로 묶었다. 강제 audit/activity insert 실패 시 Goal, Issue/criteria/contract, Approval 상태 변경이 함께 rollback되는 회귀 테스트를 추가했다.
+- signal-safe shutdown의 Runtime abort 경계, stale lease 회수, durable readiness/healthcheck, error fingerprint/backoff/dead-letter/pause/resume/cancel은 아직 구현하지 않는다.
 - Issue별 iteration/failure/error fingerprint/backoff/dead-letter/pause/resume/cancel을 추가한다.
 - Legacy Task를 Issue로 migrate하고 memory proposal에 Issue provenance를 기록한다.
 - 통합 테스트를 개발 DB와 격리한 test Compose project/database에서 실행한다.
-- API mutation과 audit/activity 기록을 하나의 DB transaction으로 묶고, audit write 실패가 상태 변경만 남기지 않는 회귀 테스트를 추가한다.
 
 완료 판정:
 
@@ -246,6 +252,13 @@ rollback:
 - 같은 오류가 반복 한도를 넘으면 Runtime 호출을 중단한다.
 - `npm run test:integration`은 격리 DB에서 실행되고 skip 0이다.
 - 강제 audit insert 실패 시 business mutation과 audit row가 함께 rollback된다.
+
+검증 checkpoint (2026-08-30):
+
+- `test/worker-scheduler.test.ts`는 overlap 억제, drain 성공·timeout, transient failure 뒤 다음 tick, env 값 검증, pool error listener 등록을 확인한다.
+- running Worker에서 PostgreSQL을 재시작했을 때 `57P01` idle-client 오류가 기록됐고 다음 scheduler 주기 뒤 Worker container가 실행 상태를 유지했다. 검증 중 Agent를 일시 pause하고 종료 뒤 원래 state/timestamp로 복원했다.
+- `npm run test:integration`은 activity/audit insert를 강제로 실패시키는 DB trigger에서 business row가 rollback되는 세 경로를 포함한다.
+- 검증 종료 뒤 실제 Codex 작업이 재개되지 않도록 Worker container는 의도적으로 정지했다. 이는 Worker의 readiness 또는 runtime abort 보장이 아니다.
 
 ### P2 — 관측성, benchmark, 운영 확장
 

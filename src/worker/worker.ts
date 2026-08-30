@@ -120,7 +120,14 @@ export class CompanyWorker {
        ORDER BY a.last_heartbeat_at NULLS FIRST`,
       [COMPANY_ID]
     );
-    for (const agent of due.rows) await this.heartbeat(agent);
+    for (const agent of due.rows) {
+      try {
+        await this.heartbeat(agent);
+      } catch (error: unknown) {
+        // 한 직원의 transient failure가 뒤에 대기 중인 독립 직원의 heartbeat까지 멈추게 하지 않는다.
+        console.error("worker heartbeat failed", redactValue({ agentId: agent.id, agentSlug: agent.slug, error }));
+      }
+    }
     return due.rowCount ?? 0;
   }
 

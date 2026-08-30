@@ -4,7 +4,7 @@
 
 현재 버전은 내부 운영 프로토타입이다. `/api/health`를 제외한 API는 Bearer token과 선택된 회사 membership을 요구하지만, 이 검사는 API process의 application level 경계다. Worker service identity, PostgreSQL service role/RLS, OIDC, CORS/rate limit, 적대적 Runtime의 physical runner isolation은 아직 없다. API와 PostgreSQL을 공용 인터넷에 노출하지 않는다. 실제 업무 전 [보안 모델](SECURITY.md)의 현재 제약을 확인한다.
 
-개발 Compose는 PostgreSQL, API, Web의 published port를 각각 `127.0.0.1:5432`, `127.0.0.1:3001`, `127.0.0.1:5173`에만 바인딩한다. 이는 원격 호스트의 직접 접속만 막는다. Compose 내부 서비스와 host의 local process는 여전히 PostgreSQL에 연결할 수 있고, 현재 `r2studio` DSN은 API/Worker와 공유되며 RLS가 없다. 따라서 직접 DB 접속은 company filter와 API RBAC를 우회할 수 있다.
+개발 Compose는 PostgreSQL과 API를 각각 `127.0.0.1:5432`, `127.0.0.1:3001`에, Web은 기본 `127.0.0.1:5174`(`R2STUDIO_WEB_PORT`로 변경)에만 바인딩한다. 이는 원격 호스트의 직접 접속만 막는다. Compose 내부 서비스와 host의 local process는 여전히 PostgreSQL에 연결할 수 있고, 현재 `r2studio` DSN은 API/Worker와 공유되며 RLS가 없다. 따라서 직접 DB 접속은 company filter와 API RBAC를 우회할 수 있다.
 
 ## 최초 기동
 
@@ -18,14 +18,14 @@ docker compose up --build
 
 ```bash
 docker compose ps
-curl --fail http://localhost:3001/api/health
+curl --fail http://127.0.0.1:3001/api/health
 curl --fail \
   -H "Authorization: Bearer $R2STUDIO_BOOTSTRAP_TOKEN" \
-  http://localhost:3001/api/goals
-curl --fail http://localhost:5173
+  http://127.0.0.1:3001/api/goals
+curl --fail http://127.0.0.1:5174
 ```
 
-`R2STUDIO_BOOTSTRAP_TOKEN`은 API 시작 시 존재하지 않는 local owner principal, membership, token만 만든다. 활성 bootstrap identity에서 값이 바뀌면 같은 bootstrap label의 이전 **활성** token만 revoke된다. `disabled` principal/membership, `revoked` 또는 만료된 현재 bootstrap token을 발견하면 재기동으로 복구하지 않고 API 시작을 중단한다. 이 상태는 권한 있는 DB 운영자가 incident 절차에 따라 명시적으로 처리해야 하며, 단순 재기동이나 환경변수 재적용은 복구 수단이 아니다. Web 대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 요청에 전송한다. non-null logical Project workspace를 설정하는 UI는 아직 없으므로, workspace 지정은 인증된 API client로 수행한다. 브라우저 session storage는 운영 token lifecycle이나 SSO를 대체하지 않는다.
+`R2STUDIO_BOOTSTRAP_TOKEN`은 API 시작 시 존재하지 않는 local owner principal, membership, token만 만든다. 활성 bootstrap identity에서 값이 바뀌면 같은 bootstrap label의 이전 **활성** token만 revoke된다. `disabled` principal/membership, `revoked` 또는 만료된 현재 bootstrap token을 발견하면 재기동으로 복구하지 않고 API 시작을 중단한다. 이 상태는 권한 있는 DB 운영자가 incident 절차에 따라 명시적으로 처리해야 하며, 단순 재기동이나 환경변수 재적용은 복구 수단이 아니다. Web 대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 요청에 전송한다. owner는 Agent 정책에서 logical workspace를 지정하거나 기본 workspace로 전환할 수 있고, owner/operator는 Project 생성 때 logical workspace를 설정할 수 있다. 브라우저 session storage는 운영 token lifecycle이나 SSO를 대체하지 않는다.
 
 기본 직원:
 
@@ -42,18 +42,21 @@ curl --fail http://localhost:5173
 | `DATABASE_URL` | API/Worker/migrate | 필수 | PostgreSQL connection string |
 | `PORT` | API | `3001` | HTTP port |
 | `WORKER_TICK_MS` | Worker | `30000` | scheduler polling 간격 |
+| `WORKER_SHUTDOWN_TIMEOUT_MS` | Worker | `90000` | SIGINT/SIGTERM 뒤 현재 single-flight tick을 기다리는 최대 시간. 초과 시 종료 code를 실패로 남긴다. Runtime abort와 stale lease recovery는 아직 별도 구현이 필요하다. |
+| `R2STUDIO_WEB_PORT` | Web Compose | `5174` | Host에서 Web container의 `5173`을 공개할 loopback port. 이미 점유된 포트면 안전한 미사용 port로 바꾸고 URL도 함께 변경한다. |
 | `R2STUDIO_BOOTSTRAP_TOKEN` | API | 로컬 최초 기동 시 설정 | opaque bootstrap token. 원문은 DB에 저장하지 않고 SHA-256 hash만 저장한다. 비어 있으면 bootstrap principal을 만들지 않는다. disabled/revoked/만료 상태는 재기동으로 되살리지 않으며 시작을 fail-closed 한다. |
 | `R2STUDIO_BOOTSTRAP_COMPANY_ID` | API | 선택 | bootstrap owner를 연결할 회사 UUID. 비어 있으면 seed 기본 회사 ID를 사용한다. |
 | `R2STUDIO_BOOTSTRAP_SUBJECT` | API | `local-owner` | bootstrap human principal의 안정적인 subject |
 | `R2STUDIO_BOOTSTRAP_DISPLAY_NAME` | API | `Local Owner` | bootstrap principal 표시 이름 |
-| `R2STUDIO_WORKSPACE_ROOTS_JSON` | API/Worker | 개발 기본 `{"agents":"<cwd>/runtime/agents"}` | logical `rootKey`→절대 root JSON map. Compose 기본값은 `{"agents":"/app/runtime/agents"}`이다. |
+| `R2STUDIO_WORKSPACE_ROOTS_JSON` | API/Worker | 개발 기본 `{"agents":"<cwd>/runtime/agents"}` | logical `rootKey`→절대 root JSON map. Compose 기본값은 `{"agents":"/app/runtime/agents","projects":"/app/runtime/projects"}`이다. |
+| `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH` | Worker Compose | `.` | trusted host source를 Worker의 `/app/runtime/projects/default`로 mount한다. 기본 root `projects`에서는 `relativePath: "default"`를 사용한다. home directory나 여러 프로젝트를 한 번에 mount하지 않는다. |
 | `OPENAI_API_KEY` | OpenAI Runtime | 해당 Runtime 사용 시 필수 | API key |
 | `LLM_RUNTIME_URL` | HTTP Runtime | 해당 Runtime 사용 시 필수 | HTTPS JSON endpoint. origin이 allowlist에 정확히 일치해야 한다. |
 | `LLM_RUNTIME_TOKEN` | HTTP Runtime | 선택 | bearer token |
 | `R2STUDIO_HTTP_RUNTIME_ORIGINS` | HTTP Runtime | `[]` | exact canonical HTTPS origin JSON 배열. 비어 있으면 HTTP Runtime은 fail-closed로 비활성화된다. |
 | `CODEX_EXECUTABLE` | Codex Runtime | `codex` | executable path/name |
-| `R2STUDIO_API_URL` | 통합 테스트 | `http://localhost:3001` | 테스트 대상 API |
-| `API_PROXY_TARGET` | Vite | `http://localhost:3001` | 개발 proxy 대상 |
+| `R2STUDIO_API_URL` | 통합 테스트 | `http://127.0.0.1:3001` | 테스트 대상 API |
+| `API_PROXY_TARGET` | Vite | `http://127.0.0.1:3001` | 개발 proxy 대상 |
 
 비밀을 `.env.example`, Wiki, checkpoint, 로그에 넣지 않는다.
 
@@ -69,11 +72,11 @@ curl --fail http://localhost:5173
 
 ### Codex CLI
 
-1. 직원의 logical workspace `{ rootKey, relativePath }`가 Worker의 `R2STUDIO_WORKSPACE_ROOTS_JSON`에 있는 root 아래의 실제 directory를 가리키는지 확인한다. Project workspace가 있으면 우선하며, 없으면 담당 Agent workspace(없으면 `agents/<slug>/workspace`)를 사용한다.
+1. 직원의 logical workspace `{ rootKey, relativePath }`가 Worker의 `R2STUDIO_WORKSPACE_ROOTS_JSON`에 있는 root 아래의 실제 directory를 가리키는지 확인한다. Project workspace가 있으면 우선하며, 없으면 담당 Agent workspace(없으면 `agents/<slug>/workspace`)를 사용한다. Compose 기본 개발 source는 `{ "rootKey": "projects", "relativePath": "default" }`다. Agent 정책 화면에서 legacy raw workspace를 이 logical reference 또는 기본 workspace로 전환해야 한다.
 2. Compose는 host Codex 인증 directory나 `codex_home_path`를 mount하지 않는다. 현재 container image에 Codex 인증을 공급하는 운영 방식은 별도로 설계되지 않았으므로, 실제 Codex credential을 주입하기 전에 [보안 모델](SECURITY.md)의 비밀 경계를 검토하고 제한된 staging 실행으로 확인한다.
 3. `allowedTools`는 업무에 필요한 최소 집합만 부여한다. 쓰기 도구가 없으면 `read-only`, 있으면 `workspace-write` Codex sandbox 요청을 사용한다. `web`은 명시적인 허용 도구일 때만 Codex network access 요청을 추가한다.
 
-Codex는 `--ignore-user-config`를 사용하며 상태 directory를 승인된 workspace의 `.r2studio-codex-home`에 둔다. schema/result 임시 directory는 안전하게 축소한 agent slug prefix로 만들고 성공·실패 모두에서 제거한다. Linux container에서 timeout은 별도 process group에 `SIGTERM`을 보낸 뒤 250ms 후 `SIGKILL`로 승격하며, 이후 1초 안에 `close` 이벤트가 없으면 Worker를 계속 기다리게 하지 않고 오류로 반환한다. child environment에서는 token/password/DB/proxy 계열 변수를 제거한다. 그러나 Worker container는 여전히 전체 `runtime/agents` volume을 mount하고, per-agent volume·non-root runner·read-only verifier image·네트워크 egress firewall은 없다. Codex sandbox mode와 환경 scrub은 P0-3b physical runner isolation을 대체하지 않는다.
+Codex는 `--ignore-user-config`를 사용하며 상태 directory를 승인된 workspace의 `.r2studio-codex-home`에 둔다. schema/result 임시 directory는 안전하게 축소한 agent slug prefix로 만들고 성공·실패 모두에서 제거한다. Linux container에서 timeout은 별도 process group에 `SIGTERM`을 보낸 뒤 250ms 후 `SIGKILL`로 승격하며, 이후 1초 안에 `close` 이벤트가 없으면 Worker를 계속 기다리게 하지 않고 오류로 반환한다. child environment에서는 token/password/DB/proxy 계열 변수를 제거한다. Compose의 `projects/default` host bind와 전체 `runtime/agents` bind는 trusted local development 편의용이다. per-agent volume·non-root runner·read-only verifier image·네트워크 egress firewall은 없으므로 Codex sandbox mode와 환경 scrub은 P0-3b physical runner isolation을 대체하지 않는다.
 
 ### HTTP JSON
 
@@ -118,7 +121,7 @@ DB migration, scheduler, 상태 저장 흐름 확인 전용이다. 실제 산출
 
 ## 배포와 마이그레이션
 
-API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migration은 하나의 DB session에서 advisory lock을 유지하고 파일별 transaction으로 순차 적용된다. `009_issue_verifier_registry.sql`은 기존 Issue의 `acceptance_criteria`가 문자열 배열인지 preflight한다. 비문자 JSON 원소가 있으면 자동 변환하지 않고 migration을 중단하므로, 배포 전에 해당 legacy Issue를 명시적으로 정리해야 한다. `010_issue_execution_contract.sql`은 기존 Issue에 계약을 추측해 backfill하지 않는다. `011_auth_identity.sql`은 principal·membership·token hash와 human actor audit column을 추가한다. `012_workspace_references.sql`은 Agent/Project에 logical workspace 열을 추가하며, raw legacy `workspace_path`만 남은 row는 Runtime에서 fail-closed다. 배포 후 기존 Issue는 계약을 등록하기 전 checkout에서 `blocked`가 되므로, 필요한 Issue의 `statusVersion`과 계약 입력을 미리 준비한다.
+API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migration은 하나의 DB session에서 advisory lock을 유지하고 파일별 transaction으로 순차 적용된다. `009_issue_verifier_registry.sql`은 기존 Issue의 `acceptance_criteria`가 문자열 배열인지 preflight한다. 비문자 JSON 원소가 있으면 자동 변환하지 않고 migration을 중단하므로, 배포 전에 해당 legacy Issue를 명시적으로 정리해야 한다. `010_issue_execution_contract.sql`은 기존 Issue에 계약을 추측해 backfill하지 않는다. `011_auth_identity.sql`은 principal·membership·token hash와 human actor audit column을 추가한다. `012_workspace_references.sql`은 Agent/Project에 logical workspace 열을 추가한다. raw legacy `workspace_path`만 남은 row는 Runtime에서 fail-closed지만, owner는 `PATCH /api/agents/:id/policy` 또는 대시보드 Agent 정책에서 logical reference나 기본 workspace로 전환할 수 있다. P0-3b에서 migrator/API/Worker DB role을 분리하면 이 start-time migration topology도 one-shot migration service로 바꿔야 한다.
 
 운영 절차:
 
@@ -187,6 +190,8 @@ preflight blocker는 heartbeat run과 Runtime 비용을 만들지 않는다. 같
 
 - `docker compose ps`와 PostgreSQL healthcheck를 확인한다.
 - `DATABASE_URL`, DNS, credential, connection 수를 확인한다.
+- Worker는 유휴 PostgreSQL connection의 error event를 기록하고 다음 single-flight tick에서 pool이 만든 새 connection으로 재시도한다. Compose Worker는 `unless-stopped` restart policy를 사용한다. 실제 DB restart 뒤 `worker`가 계속 `Up`인지 확인한다.
+- 현재 Worker readiness endpoint, durable Worker instance record, Runtime abort, stale lease recovery는 없다. DB 장기 장애나 shutdown timeout 뒤에는 Issue lease/run을 사람이 점검하고 P1 recovery 절차를 적용한다.
 - 실패한 Runtime 결과로 업무 상태를 수동 완료 처리하지 않는다.
 
 ## 변경 후 검증
@@ -197,7 +202,7 @@ npm test
 npm run build
 docker compose config --quiet
 docker compose up --build -d
-curl --fail http://localhost:3001/api/health
+curl --fail http://127.0.0.1:3001/api/health
 npm run test:integration
 ```
 
