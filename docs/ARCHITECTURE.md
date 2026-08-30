@@ -10,7 +10,8 @@ R2Studio는 여러 LLM 직원을 지속적으로 실행하면서도 업무 상�
 - 장기기억은 승인된 Wiki이며 대화 전문이나 임의 embedding 저장소가 아니다.
 - 외부·비가역 행동은 명시적 승인 경계 밖에서 실행하지 않는다.
 - Issue 실행은 revision된 실행 계약의 checkout preflight를 통과한 뒤에만 시작한다. 현재 미구현된 제어는 로드맵에 표시한다.
-- API request는 Bearer principal의 company membership/role로 범위를 정한다. 이는 application-level 경계이며 DB RLS/service role을 뜻하지 않는다.
+- API request는 Bearer principal의 company membership/role로 범위를 정하고, transaction-local company context를 DB에 전달한다. API/Worker runtime role의 tenant RLS, tenant-qualified composite FK, derived-table tenant-reference trigger가 별도 row/reference boundary를 적용한다.
+- schema/auth owner가 이후 만드는 object의 자동 권한은 global·public default ACL에서도 owner-only여야 한다. runtime startup은 non-owner default grant 또는 grant option drift를 허용하지 않는다.
 
 ## 컴포넌트
 
@@ -28,9 +29,11 @@ R2Studio는 여러 LLM 직원을 지속적으로 실행하면서도 업무 상�
 ```text
 Authenticated API client / Browser :${R2STUDIO_WEB_PORT:-5174} → Web container :5173
     ↓ Bearer token + optional X-R2-Company-Id
-Express API :3001 ─────┐
-                       ├─ PostgreSQL :5432
-Worker scheduler ──────┘
+one-shot migrate (`r2studio_migrator`) → one-shot bootstrap (`r2studio_bootstrap`)
+                                             ↓
+Express API :3001 (`r2studio_api`) ────────┐
+                                             ├─ PostgreSQL :5432
+Worker scheduler (`r2studio_worker`) ──────┘
     ├─ OpenAI Responses API
     ├─ trusted Runner job API
     │   ├─ workspace.file verifier (runner direct, read-only)
@@ -47,11 +50,13 @@ raw source → network-none runner-stage → named generation volume (read-only)
 
 각 disposable runner-job은 stage volume, candidate volume, stable deployment supervisor ID에서 파생한 v3 scope label을 가진다. Compose 기본값은 project별 두 volume과 supervisor ID를 함께 분리하고, runner 재기동의 orphan recovery는 정확히 이 v3 scope가 같은 이전 job만 회수한다. custom volume 또는 Compose 밖 배포는 고유·안정적인 supervisor ID와 두 volume 이름을 명시해야 하며, 같은 ID의 runner는 동시에 하나만 활성화할 수 있다. v2 또는 scope-version 없는 legacy container는 자동 회수하지 않는다. 별도 candidate volume은 runner만 writable로 mount하며, P0-4a/4b.0 manager가 pinned stage generation을 copy-on-write candidate로 seal한다. P0-4b.1은 full sealed candidate pin을 재검사한 뒤 `candidates/<executionId>/workspace`만 verifier에 read-only로 전달한다. `candidate.v2.json`은 parent generation·scope·변경 digest뿐 아니라 Issue·heartbeat run·실행 계약 revision/digest binding을 content digest와 exact manifest pin에 함께 묶는다. P0-4b.2에서 Worker는 internal trusted receipt provider가 준 pin을 자체 binding 검증 뒤에만 evidence로 소비하고, DB/review source에는 exact target·candidate full provenance·batch-stable local verifier image ID를 저장한다. `candidate_required` 계약은 provider가 없으면 `candidate_receipt_provider_unavailable`으로 Runtime 전 checkout을 막고, completion receipt가 없으면 `candidate_receipt_missing`으로 current-stage fallback 없이 막는다. v1 `delivery_mode = NULL` snapshot은 기존 SHA를 보존한 채 API/UI에서 후보 요구 미기록으로 구분된다. 이 경계는 public receipt endpoint나 live writer, candidate diff/review bundle, source apply가 아니며 P0-4c 승인 전에는 `codex` capability도 없다. `scripts/runner-compose-e2e.ts`는 own orphan 회수, 같은 volume·다른 supervisor ID와 legacy sentinel 보존, batch-stable runner/anchor/sandbox job image binding, exact candidate subpath mount·fixture candidate manifest/binding·cleanup을 실제 Engine에서 검증하며 GitHub Actions gate에 포함된다.
 
-Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migration runner는 하나의 DB session에서 advisory lock과 파일 단위 transaction을 유지하므로 동시에 시작해도 한 프로세스씩 적용한다. Worker scheduler는 single-flight라 긴 heartbeat가 다음 interval과 겹치지 않으며, 유휴 PostgreSQL 연결 오류를 기록한 뒤 다음 tick에서 새 연결로 재시도한다. Compose는 Worker에 `init`, `unless-stopped` restart policy, 2분 stop grace를 준다. 이는 단일 process의 개발 복원력이며 durable queue·lease recovery·physical runner isolation은 아니다.
+Compose에서는 `migrate` one-shot service만 migration을 실행하고, `bootstrap` one-shot service가 auth bootstrap 함수를 호출한 뒤 API를 시작한다. migrator는 하나의 DB session에서 schema owner를 temporary `SET ROLE`하고 advisory lock과 파일 단위 transaction을 유지한다. `016_runtime_roles_rls.sql`은 role 속성과 허용 membership 두 edge(부여 role→member 기준 `r2studio_auth_owner→r2studio_schema_owner`, `r2studio_schema_owner→r2studio_migrator`; `admin=false`, `inherit=false`, `set=true`) 및 public application object direct ACL을 preflight하고 새 설치에서 auth owner가 세 auth helper의 `PUBLIC EXECUTE`를 명시적으로 회수한다. `017_legacy_security_definer_guard.sql`은 이미 적용된 초기 `016`의 동일 ACL만 좁게 수복하고 extension member를 포함한 allowlist 밖 public `SECURITY DEFINER`/ACL drift를 fail-closed한다. `018_tenant_reference_integrity.sql`은 cross-tenant reference preflight 뒤 tenant-qualified composite FK와 company ID 없는 파생 테이블의 trigger를 설치한다. `db:bootstrap-roles`도 ownership 변경 전에 topology와 runtime ACL 경계를 검사한다. API·Worker·bootstrap startup assertion은 runtime role의 속성·membership·schema/database/인증 table privilege와 public `SECURITY DEFINER` allowlist drift를 검사한다. 불명 membership·직접 ACL·unknown definer·cross-tenant reference는 자동 revoke·수정하지 않으므로 기존 volume 전환은 서비스 중지·복구 가능한 backup·운영자 승인된 명시적 remediation·legacy credential 조치가 필요하다. `r2studio_bootstrap` LOGIN role은 one-shot process 종료 뒤에도 지속하고 existing company ID에 owner membership/token을 만들 수 있으므로, P1 credential boundary 보완 전 live writer와 production multi-tenant 배포를 열지 않는다. Worker scheduler는 single-flight라 긴 heartbeat가 다음 interval과 겹치지 않으며, 유휴 PostgreSQL 연결 오류를 기록한 뒤 다음 tick에서 새 연결로 재시도한다. Compose는 Worker에 `init`, `unless-stopped` restart policy, 2분 stop grace를 준다. 이는 단일 process의 개발 복원력이며 durable queue·lease recovery·physical runner isolation은 아니다.
+
+`019_default_privilege_guard.sql`은 `016`의 `IN SCHEMA public` revoke가 global function default의 `PUBLIC EXECUTE`를 상쇄하지 못한 PostgreSQL 합성 규칙을 보완한다. schema/auth owner의 global·public default ACL에서 owner 외 grant 또는 grant option이 있으면 기존 volume migration을 rollback하며 자동 회수하지 않는다. 새 volume init과 `db:bootstrap-roles`는 두 owner의 global PUBLIC default를 명시적으로 revoke한다. API·Worker·bootstrap은 startup에서 effective default ACL을 다시 계산해 이후 drift를 차단한다. 따라서 기존 volume 운영자는 backup 확인 후 오류에 나온 default privilege를 명시적으로 회수한 뒤에만 재실행한다.
 
 ### API liveness와 deployment readiness
 
-API는 시작 시 `R2STUDIO_AUTH_MODE`를 `bootstrap` 또는 `preprovisioned`로 명시적으로 해석한다. `bootstrap`은 bootstrap token으로 local owner를 만들 수 있고, `preprovisioned`는 bootstrap token 없이 이미 provision된 인증 주체만 사용한다. Docker build는 모든 target image의 OCI `org.opencontainers.image.revision` label에 `R2STUDIO_BUILD_REVISION`을 bake한다. API·Worker·Web·trusted runner/runner-stage에는 runtime 환경변수도 bake하지만, disposable `runner-job`은 closed-set sandbox 환경을 보존하기 위해 label만 사용한다.
+API는 시작 시 `R2STUDIO_AUTH_MODE`를 `bootstrap` 또는 `preprovisioned`로 명시적으로 해석한다. `bootstrap`은 bootstrap token으로 local owner를 만들 수 있고, `preprovisioned`는 bootstrap token 없이 이미 provision된 인증 주체만 사용한다. 하지만 one-shot `bootstrap` service 완료는 `r2studio_bootstrap` DB LOGIN credential을 폐기하지 않는다. 이 role의 auth helper는 existing company ID에 owner membership/token을 만들 수 있어 persistent credential의 tenant scope를 제한·회전·폐기하는 P1 구현 전에는 live candidate writer와 production multi-tenant deployment를 지원하지 않는다. Docker build는 모든 target image의 OCI `org.opencontainers.image.revision` label에 `R2STUDIO_BUILD_REVISION`을 bake한다. API·Worker·Web·trusted runner/runner-stage에는 runtime 환경변수도 bake하지만, disposable `runner-job`은 closed-set sandbox 환경을 보존하기 위해 label만 사용한다.
 
 공개 `/api/health`는 최소 DB 연결만 확인한다. 공개 `/api/ready`는 현재 API artifact가 아는 migration 집합과 DB 적용 집합의 정확한 일치, usable API 인증 주체, 기대 revision과 baked revision의 일치, unverified revision이 아님을 함께 판정한다. API Compose healthcheck와 Web의 `depends_on`은 이 endpoint를 사용한다.
 
@@ -153,7 +158,7 @@ command와 workspace file verifier는 같은 client의 단일 `verification_batc
 
 ## 현재 제약
 
-- API의 OIDC/MFA/token lifecycle, Worker service identity, PostgreSQL RLS/service role 부재
+- API의 OIDC/MFA/token lifecycle, user-to-DB identity, 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path, migration checksum, persistent bootstrap LOGIN credential의 tenant scope 제한/회전/폐기 부재
 - 단일 scheduler와 DB polling
 - Task/Issue 이중 실행 모델
 - 실제 비용 정산, token telemetry, error fingerprint·stagnation 판정, retry backoff 부재

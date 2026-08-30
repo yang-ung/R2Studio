@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type pg from "pg";
-import { COMPANY_ID } from "./db.js";
+import { COMPANY_ID, type DatabaseQueryable } from "./db.js";
 
 export const authPrincipalKinds = ["human", "service"] as const;
 export type AuthPrincipalKind = (typeof authPrincipalKinds)[number];
@@ -66,13 +66,13 @@ export class BootstrapAccessTokenError extends Error {
   }
 }
 
-type Queryable = Pick<pg.Pool, "query">;
-type TransactionalPool = Pick<pg.Pool, "connect">;
-
-interface TokenPrincipalRow extends pg.QueryResultRow {
+interface TokenMembershipRow extends pg.QueryResultRow {
   principalId: string;
   displayName: string;
   principalStatus: PrincipalStatus;
+  companyId: string | null;
+  role: CompanyMembershipRole | null;
+  membershipStatus: MembershipStatus | null;
 }
 
 interface MembershipRow extends pg.QueryResultRow {
@@ -81,17 +81,11 @@ interface MembershipRow extends pg.QueryResultRow {
   status: MembershipStatus;
 }
 
-interface PrincipalRow extends pg.QueryResultRow {
-  id: string;
-  displayName: string;
-  status: PrincipalStatus;
-}
-
-interface TokenRow extends pg.QueryResultRow {
+interface BootstrapResultRow extends pg.QueryResultRow {
   principalId: string;
-  label: string;
-  status: AccessTokenStatus;
-  expiresAt: Date | null;
+  companyId: string;
+  role: CompanyMembershipRole;
+  displayName: string;
 }
 
 const bearerPattern = /^Bearer[ \t]+([^\s]+)$/i;
@@ -115,7 +109,7 @@ export function parseBearerToken(authorizationHeader: string | readonly string[]
 }
 
 export async function authenticateRequest(
-  pool: Queryable,
+  pool: DatabaseQueryable,
   authorizationHeader: string | readonly string[] | undefined,
   companyHeader: string | readonly string[] | undefined
 ): Promise<AuthenticatedRequest> {
@@ -123,14 +117,14 @@ export async function authenticateRequest(
   const requestedCompanyId = parseCompanyHeader(companyHeader);
   const token = parseBearerToken(authorizationHeader);
   const tokenHash = hashAccessToken(token);
-  const tokenResult = await pool.query<TokenPrincipalRow>(
-    `SELECT p.id AS "principalId", p.display_name AS "displayName", p.status AS "principalStatus"
-     FROM api_access_tokens t
-     JOIN auth_principals p ON p.id = t.principal_id
-     WHERE t.token_hash = $1
-       AND t.status = 'active'
-       AND (t.expires_at IS NULL OR t.expires_at > now())
-     LIMIT 1`,
+  const tokenResult = await pool.query<TokenMembershipRow>(
+    `SELECT principal_id AS "principalId",
+            display_name AS "displayName",
+            principal_status AS "principalStatus",
+            company_id AS "companyId",
+            membership_role AS role,
+            membership_status AS "membershipStatus"
+     FROM r2studio_authenticate_access_token($1)`,
     [tokenHash]
   );
   const principal = tokenResult.rows[0];
@@ -138,26 +132,15 @@ export async function authenticateRequest(
   if (principal.principalStatus !== "active") throw new AuthorizationError("비활성화된 주체는 요청할 수 없습니다.");
 
   if (requestedCompanyId) {
-    const membershipResult = await pool.query<MembershipRow>(
-      `SELECT company_id AS "companyId", role, status
-       FROM company_memberships
-       WHERE principal_id = $1 AND company_id = $2
-       LIMIT 1`,
-      [principal.principalId, requestedCompanyId]
-    );
-    const membership = membershipResult.rows[0];
+    const membership = membershipForCompany(tokenResult.rows, requestedCompanyId);
     if (!membership || membership.status !== "active") throw new AuthorizationError();
     return authenticatedRequest(principal, membership);
   }
 
-  const membershipsResult = await pool.query<MembershipRow>(
-    `SELECT company_id AS "companyId", role, status
-     FROM company_memberships
-     WHERE principal_id = $1 AND status = 'active'
-     ORDER BY company_id`,
-    [principal.principalId]
-  );
-  const memberships = membershipsResult.rows;
+  const memberships = tokenResult.rows.flatMap((row) => {
+    const membership = membershipFromTokenRow(row);
+    return membership?.status === "active" ? [membership] : [];
+  });
   if (memberships.length === 0) throw new AuthorizationError();
   if (memberships.length > 1) {
     throw new BadRequestError("여러 회사 멤버십이 있어 회사 식별 헤더가 필요합니다.");
@@ -168,102 +151,41 @@ export async function authenticateRequest(
 }
 
 export async function ensureBootstrapAccessToken(
-  pool: TransactionalPool,
+  pool: DatabaseQueryable,
   options: BootstrapAccessTokenOptions
 ): Promise<AuthenticatedRequest> {
   const normalized = normalizeBootstrapOptions(options);
   const tokenHash = hashAccessToken(normalized.token);
-  const client = await pool.connect();
-  let transactionStarted = false;
-
   try {
-    await client.query("BEGIN");
-    transactionStarted = true;
-    await client.query(
-      `INSERT INTO auth_principals (kind, subject, display_name, status)
-       VALUES ($1, $2, $3, 'active')
-       ON CONFLICT (kind, subject) DO NOTHING`,
-      [normalized.kind, normalized.principalSubject, normalized.displayName]
+    const result = await pool.query<BootstrapResultRow>(
+      `SELECT principal_id AS "principalId",
+              company_id AS "companyId",
+              membership_role AS role,
+              display_name AS "displayName"
+       FROM r2studio_ensure_bootstrap_access_token($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        tokenHash,
+        normalized.companyId,
+        normalized.principalSubject,
+        normalized.displayName,
+        normalized.kind,
+        normalized.role,
+        normalized.tokenLabel
+      ]
     );
-    const principalResult = await client.query<PrincipalRow>(
-      `SELECT id, display_name AS "displayName", status
-       FROM auth_principals
-       WHERE kind = $1 AND subject = $2
-       FOR UPDATE`,
-      [normalized.kind, normalized.principalSubject]
-    );
-    const principal = principalResult.rows[0];
-    if (!principal) throw new Error("bootstrap 주체를 저장하지 못했습니다.");
-    if (principal.status !== "active") {
-      throw new BootstrapAccessTokenError("비활성화된 bootstrap principal은 API 재기동으로 활성화할 수 없습니다.");
+    const bootstrap = result.rows[0];
+    if (!bootstrap || !isCompanyMembershipRole(bootstrap.role)) {
+      throw new Error("bootstrap 인증 결과를 읽지 못했습니다.");
     }
-
-    await client.query(
-      `INSERT INTO company_memberships (principal_id, company_id, role, status)
-       VALUES ($1, $2, $3, 'active')
-       ON CONFLICT (principal_id, company_id) DO NOTHING`,
-      [principal.id, normalized.companyId, normalized.role]
-    );
-    const membershipResult = await client.query<MembershipRow>(
-      `SELECT company_id AS "companyId", role, status
-       FROM company_memberships
-       WHERE principal_id = $1 AND company_id = $2
-       FOR UPDATE`,
-      [principal.id, normalized.companyId]
-    );
-    const membership = membershipResult.rows[0];
-    if (!membership) throw new Error("bootstrap 회사 membership을 저장하지 못했습니다.");
-    if (membership.status !== "active") {
-      throw new BootstrapAccessTokenError("비활성화된 bootstrap membership은 API 재기동으로 활성화할 수 없습니다.");
-    }
-
-    let token = await findBootstrapToken(client, tokenHash);
-    if (!token) {
-      const insertedTokenResult = await client.query<TokenRow>(
-        `INSERT INTO api_access_tokens (principal_id, token_hash, label, status)
-         VALUES ($1, $2, $3, 'active')
-         ON CONFLICT (token_hash) DO NOTHING
-         RETURNING principal_id AS "principalId", label, status, expires_at AS "expiresAt"`,
-        [principal.id, tokenHash, normalized.tokenLabel]
-      );
-      token = insertedTokenResult.rows[0] ?? await findBootstrapToken(client, tokenHash);
-    }
-    if (!token) throw new Error("bootstrap 토큰을 저장하지 못했습니다.");
-    if (token.principalId !== principal.id) {
-      throw new BootstrapAccessTokenError("bootstrap 토큰은 다른 principal에 이미 연결되어 있습니다.");
-    }
-    if (token.label !== normalized.tokenLabel) {
-      throw new BootstrapAccessTokenError("bootstrap 토큰 label이 기존 정책과 달라 자동으로 변경할 수 없습니다.");
-    }
-    if (token.status !== "active" || isExpired(token.expiresAt)) {
-      throw new BootstrapAccessTokenError("revoked 또는 만료된 bootstrap 토큰은 API 재기동으로 활성화할 수 없습니다.");
-    }
-
-    // 새 토큰이 이미 활성 상태임을 확정한 뒤에만 같은 label의 이전 활성 토큰을 폐기한다.
-    await client.query(
-      `UPDATE api_access_tokens
-       SET status = 'revoked',
-           revoked_at = COALESCE(revoked_at, now()),
-           updated_at = now()
-       WHERE principal_id = $1
-         AND label = $2
-         AND token_hash <> $3
-         AND status = 'active'`,
-      [principal.id, normalized.tokenLabel, tokenHash]
-    );
-
-    await client.query("COMMIT");
     return {
-      principalId: principal.id,
-      companyId: membership.companyId,
-      role: membership.role,
-      displayName: principal.displayName
+      principalId: bootstrap.principalId,
+      companyId: bootstrap.companyId,
+      role: bootstrap.role,
+      displayName: bootstrap.displayName
     };
   } catch (error: unknown) {
-    if (transactionStarted) await client.query("ROLLBACK");
+    if (isBootstrapDatabaseError(error)) throw new BootstrapAccessTokenError(error.message.replace(/^R2STUDIO_BOOTSTRAP:\s*/u, ""));
     throw error;
-  } finally {
-    client.release();
   }
 }
 
@@ -276,22 +198,7 @@ export function parseCompanyHeader(companyHeader: string | readonly string[] | u
   return companyId.toLowerCase();
 }
 
-async function findBootstrapToken(client: pg.PoolClient, tokenHash: string): Promise<TokenRow | undefined> {
-  const tokenResult = await client.query<TokenRow>(
-    `SELECT principal_id AS "principalId", label, status, expires_at AS "expiresAt"
-     FROM api_access_tokens
-     WHERE token_hash = $1
-     FOR UPDATE`,
-    [tokenHash]
-  );
-  return tokenResult.rows[0];
-}
-
-function isExpired(expiresAt: Date | null): boolean {
-  return expiresAt !== null && expiresAt.getTime() <= Date.now();
-}
-
-function authenticatedRequest(principal: TokenPrincipalRow, membership: MembershipRow): AuthenticatedRequest {
+function authenticatedRequest(principal: TokenMembershipRow, membership: MembershipRow): AuthenticatedRequest {
   if (!isCompanyMembershipRole(membership.role)) throw new AuthorizationError();
   return {
     principalId: principal.principalId,
@@ -299,6 +206,23 @@ function authenticatedRequest(principal: TokenPrincipalRow, membership: Membersh
     role: membership.role,
     displayName: principal.displayName
   };
+}
+
+function membershipForCompany(rows: readonly TokenMembershipRow[], companyId: string): MembershipRow | undefined {
+  for (const row of rows) {
+    const membership = membershipFromTokenRow(row);
+    if (membership?.companyId === companyId) return membership;
+  }
+  return undefined;
+}
+
+function membershipFromTokenRow(row: TokenMembershipRow): MembershipRow | undefined {
+  if (!row.companyId || !row.role || !row.membershipStatus) return undefined;
+  return { companyId: row.companyId, role: row.role, status: row.membershipStatus };
+}
+
+function isBootstrapDatabaseError(error: unknown): error is Error {
+  return error instanceof Error && error.message.startsWith("R2STUDIO_BOOTSTRAP:");
 }
 
 function normalizeBootstrapOptions(options: BootstrapAccessTokenOptions): Required<BootstrapAccessTokenOptions> {

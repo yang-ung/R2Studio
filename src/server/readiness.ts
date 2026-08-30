@@ -1,7 +1,6 @@
 import type pg from "pg";
 import type { ApiRuntimeConfig } from "./runtime-config.js";
-
-type Queryable = Pick<pg.Pool, "query">;
+import type { DatabaseQueryable } from "./db.js";
 
 export interface ApiReadinessConfig {
   runtime: ApiRuntimeConfig;
@@ -37,7 +36,7 @@ interface AuthReadinessRow extends pg.QueryResultRow {
  * liveness와 달리 ready는 현재 artifact가 아는 migration 집합과 인증 경계가 실제
  * 요청을 받을 수 있는지만 조회한다. 이 함수는 상태를 보정하거나 bootstrap하지 않는다.
  */
-export async function inspectApiReadiness(pool: Queryable, config: ApiReadinessConfig): Promise<ApiReadiness> {
+export async function inspectApiReadiness(pool: DatabaseQueryable, config: ApiReadinessConfig): Promise<ApiReadiness> {
   const reasons: string[] = [];
   const expectedMigrationNames = [...new Set(config.expectedMigrationNames)].sort();
   let appliedMigrationNames: string[] = [];
@@ -67,20 +66,9 @@ export async function inspectApiReadiness(pool: Queryable, config: ApiReadinessC
     reasons.push("bootstrap_token_binding_missing");
   } else if (migrationReady) {
     try {
-      const bootstrapFilter = bootstrapTokenHash ? "AND token.token_hash = $1" : "";
       const result = await pool.query<AuthReadinessRow>(
-        `SELECT EXISTS (
-           SELECT 1
-           FROM api_access_tokens token
-           JOIN auth_principals principal ON principal.id = token.principal_id
-           JOIN company_memberships membership ON membership.principal_id = principal.id
-           WHERE token.status = 'active'
-             AND (token.expires_at IS NULL OR token.expires_at > now())
-             AND principal.status = 'active'
-             AND membership.status = 'active'
-             ${bootstrapFilter}
-         ) AS "authUsable"`,
-        bootstrapTokenHash ? [bootstrapTokenHash] : []
+        `SELECT r2studio_authentication_ready($1) AS "authUsable"`,
+        [bootstrapTokenHash ?? null]
       );
       authUsable = result.rows[0]?.authUsable === true;
       if (!authUsable) reasons.push("authentication_unusable");

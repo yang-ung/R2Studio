@@ -17,13 +17,13 @@ jobs:
       postgres:
         image: postgres:17-alpine
         env:
-          POSTGRES_USER: r2studio
-          POSTGRES_PASSWORD: r2studio
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: r2studio_admin
           POSTGRES_DB: r2studio
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U r2studio -d r2studio"
+          --health-cmd "pg_isready -U postgres -d r2studio"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
@@ -63,7 +63,12 @@ jobs:
 
       - name: PostgreSQL/API integration
         env:
-          DATABASE_URL: postgresql://r2studio:r2studio@127.0.0.1:5432/r2studio
+          DATABASE_URL: postgresql://postgres:r2studio_admin@127.0.0.1:5432/r2studio
+          R2STUDIO_DATABASE_ADMIN_URL: postgresql://postgres:r2studio_admin@127.0.0.1:5432/r2studio
+          R2STUDIO_API_DATABASE_URL: postgresql://r2studio_api:r2studio_api@127.0.0.1:5432/r2studio
+          R2STUDIO_BOOTSTRAP_DATABASE_URL: postgresql://r2studio_bootstrap:r2studio_bootstrap@127.0.0.1:5432/r2studio
+          R2STUDIO_MIGRATOR_DATABASE_URL: postgresql://r2studio_migrator:r2studio_migrator@127.0.0.1:5432/r2studio
+          R2STUDIO_WORKER_DATABASE_URL: postgresql://r2studio_worker:r2studio_worker@127.0.0.1:5432/r2studio
           R2STUDIO_API_URL: http://127.0.0.1:3001
           PORT: "3001"
           R2STUDIO_AUTH_MODE: preprovisioned
@@ -71,9 +76,12 @@ jobs:
           R2STUDIO_EXPECTED_BUILD_REVISION: ci-host-api
         run: |
           set -euo pipefail
-          npm run db:migrate
-          npm run db:seed
-          npm run api > "$RUNNER_TEMP/r2studio-api.log" 2>&1 &
+          npm run db:bootstrap-roles
+          DATABASE_URL="$R2STUDIO_MIGRATOR_DATABASE_URL" npm run db:initialize
+          DATABASE_URL="$R2STUDIO_MIGRATOR_DATABASE_URL" npm run db:migrate
+          R2STUDIO_TENANT_INTEGRITY_DATABASE_URL="$DATABASE_URL" R2STUDIO_TENANT_INTEGRITY_API_DATABASE_URL="$R2STUDIO_API_DATABASE_URL" npm run test:tenant-reference-integrity
+          DATABASE_URL="$R2STUDIO_BOOTSTRAP_DATABASE_URL" R2STUDIO_AUTH_MODE=bootstrap R2STUDIO_BOOTSTRAP_TOKEN=ci-bootstrap-token-r2studio npm run auth:bootstrap
+          DATABASE_URL="$R2STUDIO_API_DATABASE_URL" npm run api > "$RUNNER_TEMP/r2studio-api.log" 2>&1 &
           api_pid=$!
           cleanup() {
             kill "$api_pid" 2>/dev/null || true

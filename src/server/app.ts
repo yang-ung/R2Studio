@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
 import type pg from "pg";
 import { z } from "zod";
-import { withTransaction } from "./db.js";
+import { contextualDatabasePool, runWithDatabaseContext, withTransaction, type DatabasePool, type DatabaseQueryable } from "./db.js";
 import { authenticateRequest, AuthenticationError, AuthorizationError, BadRequestError, type AuthenticatedRequest, type CompanyMembershipRole } from "./auth.js";
 import { executionContractForResponse, executionContractInputSchema, insertIssueExecutionContract } from "./issue-execution-contract.js";
 import { clearIssueReviewSource, hasCurrentPinnedReviewerVerificationBatch, insertIssueCriteria } from "./issue-verification.js";
@@ -47,13 +47,14 @@ const issueReviewInput = z.object({ decision: z.enum(["approve", "reject"]), exp
 const goalStatusInput = z.object({ status: z.enum(["draft", "active", "paused", "achieved", "cancelled"]), comment: z.string().min(3).max(5_000) });
 
 const requestAuthStorage = new AsyncLocalStorage<AuthenticatedRequest>();
-type Queryable = pg.Pool | pg.PoolClient;
+type Queryable = DatabaseQueryable;
 
 export interface CreateAppOptions {
   readiness?: ApiReadinessConfig;
 }
 
-export function createApp(pool: pg.Pool, options: CreateAppOptions = {}): express.Express {
+export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {}): express.Express {
+  const pool = contextualDatabasePool(poolInput);
   const readinessConfig = options.readiness ?? { runtime: unconfiguredApiRuntimeConfig(), expectedMigrationNames: [] };
   const app = express();
   app.use((request, response, next) => {
@@ -86,7 +87,11 @@ export function createApp(pool: pg.Pool, options: CreateAppOptions = {}): expres
 
   app.use("/api", (request, _response, next) => {
     void authenticateRequest(pool, request.get("authorization"), request.get("x-r2-company-id"))
-      .then((auth) => requestAuthStorage.run(auth, next))
+      .then((auth) => requestAuthStorage.run(auth, () => runWithDatabaseContext({
+        companyId: auth.companyId,
+        principalId: auth.principalId,
+        source: "api"
+      }, next)))
       .catch(next);
   });
 

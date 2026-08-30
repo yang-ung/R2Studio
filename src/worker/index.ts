@@ -1,10 +1,11 @@
-import { createPool } from "../server/db.js";
+import { assertRuntimeDatabaseRole, createPool } from "../server/db.js";
 import { redactValue } from "../shared/redaction.js";
 import { RUNNER_STARTUP_WAIT_MS_ENV, waitForConfiguredRunnerReady } from "./runner-client.js";
 import { WorkerScheduler, workerDurationFromEnvironment } from "./scheduler.js";
 import { CompanyWorker } from "./worker.js";
 
 const pool = createPool();
+await assertRuntimeDatabaseRole(pool, "r2studio_worker");
 const worker = new CompanyWorker(pool);
 const intervalMs = workerDurationFromEnvironment(process.env.WORKER_TICK_MS, 30_000, "WORKER_TICK_MS");
 const shutdownTimeoutMs = workerDurationFromEnvironment(process.env.WORKER_SHUTDOWN_TIMEOUT_MS, 90_000, "WORKER_SHUTDOWN_TIMEOUT_MS");

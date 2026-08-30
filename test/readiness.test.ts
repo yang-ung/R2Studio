@@ -15,7 +15,7 @@ class FakeReadinessPool {
       if (this.failMigrations) throw new Error("migration table unavailable");
       return { rows: this.migrationNames.map((name) => ({ name })) as unknown as T[] } as pg.QueryResult<T>;
     }
-    if (sql.includes("api_access_tokens")) {
+    if (sql.includes("r2studio_authentication_ready")) {
       return { rows: [{ authUsable: this.authUsable }] as unknown as T[] } as pg.QueryResult<T>;
     }
     throw new Error(`unexpected readiness SQL: ${sql}`);

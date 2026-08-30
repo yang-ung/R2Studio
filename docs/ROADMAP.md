@@ -15,19 +15,21 @@
 
 - API Bearer token의 SHA-256 저장, active principal/membership 검사, 다중 membership company 선택, endpoint role 검사, human actor principal audit가 구현되어 있다.
 - API resource query는 선택된 company ID로 application-level filter를 적용한다.
+- `r2studio_schema_owner`/`r2studio_auth_owner` NOLOGIN owner, one-shot migrator/bootstrap, distinct API/Worker login, auth Security Definer function, tenant/derived-table RLS, tenant-qualified composite FK와 company ID 없는 파생 테이블의 tenant-reference trigger가 구현되어 있다. 기존 volume은 `db:bootstrap-roles`·`016` preflight 및 API/Worker/bootstrap startup assertion으로 membership/direct ACL, global·public default ACL, extension member를 포함한 public-schema Security Definer drift를 fail-closed한다. 새 `016`은 auth owner가 세 known auth helper의 `PUBLIC EXECUTE`를 명시적으로 제거하고 exact API/bootstrap grant만 남긴다. `017`은 이미 적용된 초기 `016`의 같은 ACL만 좁게 수복하며 allowlist 밖 function/ACL을 자동 revoke하지 않고 fail-closed한다. `018`은 cross-tenant reference preflight 후 composite FK/derived trigger를 설치한다. `019`은 `016`의 schema-scoped default revoke가 global function `PUBLIC EXECUTE` default를 상쇄하지 못한 결함을 보완해 두 owner의 global·public default ACL에서 owner 외 grant 또는 grant option을 fail-closed한다. init/bootstrap은 신규·암묵 default만 global baseline으로 revoke하고 기존 명시 default-ACL drift는 자동 회수하지 않는다. integration verifier는 runtime role의 non-super/non-owner, context 없는 row read, foreign direct/indirect write, auth table direct access 거부, auth helper ACL의 fresh/upgrade regression, unknown public definer rejection, `016`·`018`·`019` rollback과 runtime default-ACL drift 차단을 확인한다.
 - request ID와 기본 보안 header, response/Worker/verifier excerpt의 best-effort redaction이 구현되어 있다.
 
 추가 구현:
 
-- Worker service identity와 service-to-service 인증
-- PostgreSQL service role/RLS와 DB-level tenant/write 권한 분리
+- user-to-DB identity 또는 claim 검증 proxy로 compromised API credential의 arbitrary context 설정 방지
+- 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path, migration checksum
+- persistent `r2studio_bootstrap` LOGIN credential의 tenant scope 제한·one-shot 회전/폐기. 현재 credential은 arbitrary existing company ID에 owner membership/token을 만들 수 있어 P1이지만 live writer와 production multi-tenant 운영의 blocker
 - OIDC/MFA, token 발급·만료·회전 API, CORS allowlist, rate limit, CSRF/abuse 정책
 
 완료 기준:
 
 - 인증 없는 모든 상태 변경이 거부되고, 회사/역할 matrix의 허용·거부 통합 테스트가 있다.
 - 다른 company 자원 ID가 application-level과 DB-level 모두에서 접근 불가하다.
-- Worker와 API가 서로 다른 최소 권한 DB/service identity를 사용한다.
+- Worker와 API가 서로 다른 최소 권한 DB/service identity를 사용한다. **구현됨**
 
 ### API deployment readiness — 부분 구현
 
@@ -86,7 +88,7 @@
 
 추가 구현:
 
-- PostgreSQL RLS/service role로 보강된 Reviewer 권한과 Worker service identity
+- reviewer membership을 DB claim으로 결속하는 user-to-DB identity, 다중 회사 Worker dispatcher, `FORCE RLS` controlled maintenance path
 - Reviewer verifier의 job별 read-only sandbox와 WORM review artifact
 - Issue별 Approval 레코드, 승인/반려 resume·rollback 경로
 - lease 갱신, stale lease 회수, in-flight crash recovery
@@ -186,6 +188,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 - `FOR UPDATE SKIP LOCKED` 후보 선택, Agent/Issue lease claim, lease 상실 결과의 `superseded` 보존
 - append-only execution contract revision과 revision/digest를 포함한 heartbeat·verifier provenance
 - API business mutation과 audit/activity event의 같은-transaction 기록; event insert 실패 시 business row rollback
+- `018`의 tenant-qualified composite FK, company ID 없는 파생 관계의 tenant-reference trigger, tenant owner 변경 거부 trigger
 
 추가 구현:
 
@@ -194,6 +197,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 - Wiki revision history와 rollback
 - 월 비용 period와 실제 사용량 reconciliation
 - lease renewal, stale lease recovery, 다중 Worker crash recovery
+- persistent bootstrap LOGIN credential의 company 범위 제한·one-shot 회전/폐기와 migration checksum
 
 완료 기준:
 
@@ -280,7 +284,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 ## 권장 구현 순서
 
 1. P0-4b.0/4b.1 candidate seal·strict target, P0-4b.2 consumer/evidence binding, `candidate_required` no-fallback gate와 v1 SHA 호환성의 unit·PostgreSQL/API integration·Compose E2E 검증을 유지
-2. 코드 변경 Issue의 live producer를 열기 전에 P0-4c 운영 승인을 받아 non-root writer, credential/egress broker, revocation·cleanup E2E, 읽기 전용 candidate diff/review bundle의 수락 기준을 확정
+2. 코드 변경 Issue의 live producer를 열기 전에 persistent bootstrap LOGIN credential의 tenant scope 제한·회전·폐기를 해결하고, P0-4c 운영 승인을 받아 non-root writer, credential/egress broker, revocation·cleanup E2E, 읽기 전용 candidate diff/review bundle의 수락 기준을 확정
 3. 인증·권한과 secret/sandbox 통제
 4. Issue Approval·외부 action accounting·scope의 OS 수준 집행
 5. P0-4c 승인 후 실제 Codex candidate writer/provider 경계; source apply는 별도 승인형 단계로 유지

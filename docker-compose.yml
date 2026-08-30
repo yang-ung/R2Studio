@@ -2,20 +2,58 @@ services:
   postgres:
     image: postgres:17-alpine
     environment:
-      POSTGRES_USER: r2studio
-      POSTGRES_PASSWORD: r2studio
+      # postgres는 break-glass admin 전용이다. API/Worker container에는 이 DSN을
+      # 전달하지 않으며, runtime account는 init script가 별도로 만든다.
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${R2STUDIO_POSTGRES_ADMIN_PASSWORD:-r2studio_admin}
       POSTGRES_DB: r2studio
+      R2STUDIO_API_DATABASE_PASSWORD: ${R2STUDIO_API_DATABASE_PASSWORD:-r2studio_api}
+      R2STUDIO_BOOTSTRAP_DATABASE_PASSWORD: ${R2STUDIO_BOOTSTRAP_DATABASE_PASSWORD:-r2studio_bootstrap}
+      R2STUDIO_MIGRATOR_DATABASE_PASSWORD: ${R2STUDIO_MIGRATOR_DATABASE_PASSWORD:-r2studio_migrator}
+      R2STUDIO_WORKER_DATABASE_PASSWORD: ${R2STUDIO_WORKER_DATABASE_PASSWORD:-r2studio_worker}
     ports:
       - "127.0.0.1:${R2STUDIO_POSTGRES_PORT-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./db/migrations/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
-      - ./db/seed.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+      - ./db/init/00_roles.sh:/docker-entrypoint-initdb.d/00_roles.sh:ro
+      - ./db/init/10_initial.sql:/docker-entrypoint-initdb.d/10_initial.sql:ro
+      - ./db/init/20_seed.sql:/docker-entrypoint-initdb.d/20_seed.sql:ro
+      - ./db/migrations/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.source:ro
+      - ./db/seed.sql:/docker-entrypoint-initdb.d/seed.source:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U r2studio -d r2studio"]
+      test: ["CMD-SHELL", "pg_isready -U r2studio_migrator -d r2studio"]
       interval: 5s
       timeout: 3s
       retries: 20
+  migrate:
+    build:
+      context: .
+      target: migrate
+      args:
+        R2STUDIO_BUILD_REVISION: ${R2STUDIO_BUILD_REVISION:-development-unverified}
+    environment:
+      DATABASE_URL: ${R2STUDIO_MIGRATOR_DATABASE_URL:-postgresql://r2studio_migrator:${R2STUDIO_MIGRATOR_DATABASE_PASSWORD:-r2studio_migrator}@postgres:5432/r2studio}
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+  bootstrap:
+    build:
+      context: .
+      target: bootstrap
+      args:
+        R2STUDIO_BUILD_REVISION: ${R2STUDIO_BUILD_REVISION:-development-unverified}
+    environment:
+      DATABASE_URL: ${R2STUDIO_BOOTSTRAP_DATABASE_URL:-postgresql://r2studio_bootstrap:${R2STUDIO_BOOTSTRAP_DATABASE_PASSWORD:-r2studio_bootstrap}@postgres:5432/r2studio}
+      R2STUDIO_AUTH_MODE: ${R2STUDIO_AUTH_MODE:-bootstrap}
+      R2STUDIO_BOOTSTRAP_TOKEN: ${R2STUDIO_BOOTSTRAP_TOKEN:-}
+      R2STUDIO_BOOTSTRAP_COMPANY_ID: ${R2STUDIO_BOOTSTRAP_COMPANY_ID:-}
+      R2STUDIO_BOOTSTRAP_SUBJECT: ${R2STUDIO_BOOTSTRAP_SUBJECT:-local-owner}
+      R2STUDIO_BOOTSTRAP_DISPLAY_NAME: ${R2STUDIO_BOOTSTRAP_DISPLAY_NAME:-Local Owner}
+      R2STUDIO_BUILD_REVISION: ${R2STUDIO_BUILD_REVISION:-development-unverified}
+      R2STUDIO_EXPECTED_BUILD_REVISION: ${R2STUDIO_EXPECTED_BUILD_REVISION:-${R2STUDIO_BUILD_REVISION:-development-unverified}}
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    restart: "no"
   api:
     build:
       context: .
@@ -23,7 +61,7 @@ services:
       args:
         R2STUDIO_BUILD_REVISION: ${R2STUDIO_BUILD_REVISION:-development-unverified}
     environment:
-      DATABASE_URL: postgresql://r2studio:r2studio@postgres:5432/r2studio
+      DATABASE_URL: ${R2STUDIO_API_DATABASE_URL:-postgresql://r2studio_api:${R2STUDIO_API_DATABASE_PASSWORD:-r2studio_api}@postgres:5432/r2studio}
       PORT: 3001
       # 기본은 bootstrap이지만, 이미 활성 인증 주체를 공급한 배포는 preprovisioned를
       # 명시해 새 owner token을 만들지 않는다. 어느 mode든 runtime-config가 fail-closed한다.
@@ -36,7 +74,7 @@ services:
       R2STUDIO_WORKSPACE_ROOTS_JSON: '${R2STUDIO_WORKSPACE_ROOTS_JSON:-{"agents":"/app/runtime/agents","projects":"/app/runtime/projects"}}'
     ports: ["127.0.0.1:${R2STUDIO_API_PORT-3001}:3001"]
     depends_on:
-      postgres: { condition: service_healthy }
+      bootstrap: { condition: service_completed_successfully }
     healthcheck:
       test: ["CMD-SHELL", "node -e 'fetch(\"http://127.0.0.1:3001/api/ready\").then((response) => process.exit(response.status === 200 ? 0 : 1)).catch(() => process.exit(1))'"]
       interval: 5s
@@ -51,7 +89,7 @@ services:
       args:
         R2STUDIO_BUILD_REVISION: ${R2STUDIO_BUILD_REVISION:-development-unverified}
     environment:
-      DATABASE_URL: postgresql://r2studio:r2studio@postgres:5432/r2studio
+      DATABASE_URL: ${R2STUDIO_WORKER_DATABASE_URL:-postgresql://r2studio_worker:${R2STUDIO_WORKER_DATABASE_PASSWORD:-r2studio_worker}@postgres:5432/r2studio}
       WORKER_TICK_MS: 30000
       LLM_RUNTIME_URL: ${LLM_RUNTIME_URL:-}
       LLM_RUNTIME_TOKEN: ${LLM_RUNTIME_TOKEN:-}
@@ -70,7 +108,7 @@ services:
       - default
       - runner_control
     depends_on:
-      postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
     init: true
     restart: unless-stopped
     stop_grace_period: 2m

@@ -10,12 +10,18 @@ RUN npm ci
 COPY . .
 
 FROM base AS api
-CMD ["sh", "-c", "npm run db:migrate && exec npm run api"]
+CMD ["npm", "run", "api"]
 
 FROM base AS worker
 # Worker는 source workspace를 mount하거나 local Codex/verifier를 실행하지 않는다.
 # logical workspace reference와 runner evidence 계약만 처리한다.
-CMD ["sh", "-c", "npm run db:migrate && exec npm run worker"]
+CMD ["npm", "run", "worker"]
+
+FROM base AS migrate
+CMD ["npm", "run", "db:migrate"]
+
+FROM base AS bootstrap
+CMD ["npm", "run", "auth:bootstrap"]
 
 FROM node:25-alpine AS runner-base
 WORKDIR /app

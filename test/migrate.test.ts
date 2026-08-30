@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type pg from "pg";
 import test from "node:test";
-import { applyMigrations, MIGRATION_LOCK_KEY } from "../src/server/migrate.js";
+import { applyMigrations, MIGRATION_LOCK_KEY, MIGRATION_SCHEMA_OWNER_ROLE } from "../src/server/migrate.js";
 
 interface RecordedQuery {
   sql: string;
@@ -46,12 +46,14 @@ test("migration runner는 하나의 client에서 lock, transaction, 기록을 �
 
     assert.deepEqual(applied, ["001_example.sql"]);
     assert.equal(client.released, true);
-    assert.deepEqual(client.queries[0], { sql: "SELECT pg_advisory_lock($1)", values: [MIGRATION_LOCK_KEY] });
+    assert.deepEqual(client.queries[0], { sql: `SET ROLE ${MIGRATION_SCHEMA_OWNER_ROLE}`, values: undefined });
+    assert.deepEqual(client.queries[1], { sql: "SELECT pg_advisory_lock($1)", values: [MIGRATION_LOCK_KEY] });
     assert.equal(client.queries.some((query) => query.sql === "BEGIN"), true);
     assert.equal(client.queries.some((query) => query.sql === "SELECT 42;"), true);
     assert.equal(client.queries.some((query) => query.sql === "INSERT INTO schema_migrations (name) VALUES ($1)" && query.values?.[0] === "001_example.sql"), true);
     assert.equal(client.queries.some((query) => query.sql === "COMMIT"), true);
-    assert.deepEqual(client.queries.at(-1), { sql: "SELECT pg_advisory_unlock($1)", values: [MIGRATION_LOCK_KEY] });
+    assert.deepEqual(client.queries.at(-2), { sql: "SELECT pg_advisory_unlock($1)", values: [MIGRATION_LOCK_KEY] });
+    assert.deepEqual(client.queries.at(-1), { sql: "RESET ROLE", values: undefined });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -69,7 +71,8 @@ test("migration SQL이 실패하면 rollback 후 같은 client의 lock을 해제
     assert.equal(client.queries.some((query) => query.sql === "BEGIN"), true);
     assert.equal(client.queries.some((query) => query.sql === "ROLLBACK"), true);
     assert.equal(client.queries.some((query) => query.sql === "INSERT INTO schema_migrations (name) VALUES ($1)"), false);
-    assert.deepEqual(client.queries.at(-1), { sql: "SELECT pg_advisory_unlock($1)", values: [MIGRATION_LOCK_KEY] });
+    assert.deepEqual(client.queries.at(-2), { sql: "SELECT pg_advisory_unlock($1)", values: [MIGRATION_LOCK_KEY] });
+    assert.deepEqual(client.queries.at(-1), { sql: "RESET ROLE", values: undefined });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

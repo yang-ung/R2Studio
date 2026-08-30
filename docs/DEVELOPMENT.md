@@ -21,7 +21,7 @@ export R2STUDIO_AUTH_MODE=bootstrap
 export R2STUDIO_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
 export R2STUDIO_BUILD_REVISION=local-dev
 export R2STUDIO_EXPECTED_BUILD_REVISION=local-dev
-npm run db:migrate
+DATABASE_URL="$R2STUDIO_MIGRATOR_DATABASE_URL" npm run db:migrate
 npm run dev
 ```
 
@@ -48,7 +48,7 @@ npm run test:e2e:runner
 npm run test:e2e:compose-ready
 ```
 
-DB/API 변경:
+DB/API/Worker 변경:
 
 ```bash
 docker compose up -d postgres api
@@ -74,13 +74,13 @@ npm run test:integration
 - `test/candidate-receipt.test.ts`: sealed candidate receipt의 current parent/binding 재확인과 foreign·tamper fail-closed
 - `test/runtime-config.test.ts`: API bootstrap/preprovisioned startup mode와 build revision 입력 fail-closed
 - `test/readiness.test.ts`: API migration·usable 인증·expected/build revision readiness 및 503 사유
-- `test/integration.test.ts`: 실제 PostgreSQL/API/Builder/Reviewer stage·candidate exact target/image provenance pin 흐름, criterion/실행 계약 revision, legacy in-review fail-closed, CAS·checkout lease 충돌, 계약 preflight fail-closed, evidence gate
+- `test/integration.test.ts`: 실제 PostgreSQL/API/Builder/Reviewer stage·candidate exact target/image provenance pin 흐름, criterion/실행 계약 revision, legacy in-review fail-closed, CAS·checkout lease 충돌, 계약 preflight fail-closed, evidence gate, API/Worker runtime role의 RLS·foreign direct/indirect write·auth table direct access 거부, 여섯 DB role의 exact membership topology/option, 불명 direct ACL·membership startup assertion 거부, 새 pre-`016` DB의 direct-ACL fault injection 뒤 migration marker·`r2studio_worker_service_identities` table rollback, 새 `016`의 auth helper exact ACL, 과거 `016`의 `017` narrow repair, extension member를 포함한 unknown public `SECURITY DEFINER`/ACL fail-closed, `018` cross-tenant composite FK·derived trigger preflight/rollback, `019` global·public default-ACL의 owner 외 grant/grant-option migration rollback과 runtime drift 차단
 
 통합 테스트의 skip은 성공으로 간주하지 않는다. DB 또는 API를 변경했다면 의존 서비스를 기동해 반드시 실행한다.
 
 `test/docker-job-executor.test.ts`의 Docker Engine 호출은 contract double로 격리한다. `npm run test:e2e:runner`는 이를 보완하는 실제 Engine gate다. 고유 Compose project·stage volume·job image·supervisor ID와 임시 candidate를 만들고, runner/runner-stage/runner-job OCI revision label, actual `npm.test.v1` batch의 baseline receipt, runner/anchor/sandbox image binding, 실행 중 job inspect, artifact-only request의 control-profile FAIL, own orphan 회수와 같은 volume·다른 supervisor ID 및 scope-version 없는 legacy orphan 보존, 종료 후 container·volume·image 정리를 확인한다. Docker daemon/API v1.46/seccomp가 없으면 skip하지 않고 실패한다. 사용자 Compose project·volume·workspace를 재사용하거나 삭제하지 않는다.
 
-GitHub Actions의 `quality-and-runner-e2e` job은 `typecheck`, unit test, build, Compose config, `npm run test:e2e:runner`, `npm run test:e2e:compose-ready`를 필수 실행하며, 실패 시 runner E2E의 `.r2studio/runner-e2e`와 readiness E2E의 `.r2studio/compose-readiness-e2e` Compose log·inspect artifact를 각각 업로드한다. readiness E2E는 고유 Compose stack에서 bootstrap API의 `/api/health`·`/api/ready`, Web proxy, API/Worker/Web revision label과 Worker process smoke를 검사한다. 이는 Worker scheduler·runner readiness를 API ready에 포함시키지 않는다. 같은 job은 격리 PostgreSQL service에서 `R2STUDIO_AUTH_MODE=preprovisioned` API를 `npm run db:migrate` → `npm run db:seed` → health probe → `npm run test:integration` 순으로 skip 0 실행하고, integration test가 `/api/ready`를 확인한다. 실패 시 API log를 업로드한다. 로컬 DB/API 변경도 개발자가 같은 integration command를 실행해야 한다.
+GitHub Actions의 `quality-and-runner-e2e` job은 `typecheck`, unit test, build, Compose config, `npm run test:e2e:runner`, `npm run test:e2e:compose-ready`를 필수 실행하며, 실패 시 runner E2E의 `.r2studio/runner-e2e`와 readiness E2E의 `.r2studio/compose-readiness-e2e` Compose log·inspect artifact를 각각 업로드한다. readiness E2E는 고유 Compose stack에서 role 분리 PostgreSQL과 bootstrap API의 `/api/health`·`/api/ready`, Web proxy, API/Worker/Web revision label과 Worker process smoke를 검사한다. 같은 job은 빈 PostgreSQL service에서 `db:bootstrap-roles` → `db:initialize` → `db:migrate` → one-shot `auth:bootstrap` → preprovisioned API → `test:integration` 순으로 skip 0 실행한다. integration은 API/Worker runtime role의 two-tenant RLS, exact role topology/direct ACL startup assertion, 새 `016` auth helper ACL, `017` unknown public `SECURITY DEFINER` guard, `018` tenant-reference preflight/rollback, `019` global·public default-ACL migration rollback/runtime drift guard를 검사한다. 2026-08-31 격리 PostgreSQL/API verifier의 현재 결과는 30/30 pass, skip 0이다. 이 수치는 integration slice 결과이며, 이 설명 자체는 전체 quality/runner E2E gate 완료 선언이 아니다.
 
 ## 문서 동기화 규칙
 
@@ -91,6 +91,7 @@ GitHub Actions의 `quality-and-runner-e2e` job은 `typecheck`, unit test, build,
 | Issue 실행 계약, checkout 예산/lease | `API.md`, `DATA_MODEL.md`, `OPERATIONS.md`, 관련 통합 테스트 |
 | Runtime, runner generation, 환경변수 | `README.md`, `.env.example`, `OPERATIONS.md`, `ARCHITECTURE.md`, TaskContract |
 | Worker 상태 전이·Reviewer provenance pin | `ARCHITECTURE.md`, `LOOP_ENGINEERING.md`, `API.md`, `DATA_MODEL.md`, TaskContract |
+| DB role·Security Definer·default privilege·tenant FK/trigger | `SECURITY.md`, `ARCHITECTURE.md`, `LOOP_ENGINEERING.md`, `ROADMAP.md`, `DATA_MODEL.md`, `OPERATIONS.md`, 관련 격리 migration 테스트 |
 | 권한·외부 도구·job 격리 | `SECURITY.md`, `ROADMAP.md`, 승인 정책 |
 | 신규 기능/부채 | `ROADMAP.md` 상태와 완료 기준 |
 
@@ -107,6 +108,7 @@ GitHub Actions의 `quality-and-runner-e2e` job은 `typecheck`, unit test, build,
 - command verifier 변경은 image-owned harness가 workspace `npm run`/lifecycle script를 호출하지 않는지, 모든 batch의 fixed control-profile baseline/receipt가 exact target·generation·local verifier image ID에 결속되는지, candidate tsconfig/Vite config 및 protected verifier control-plane reference 변조가 negative fixture에서 fail-closed하는지, Docker job의 batch-stable image ID·empty entrypoint·selected read-only volume subpath·network·user·capability·resource limit inspect가 drift에서 fail-closed하는지, timeout 또는 supervisor 종료 뒤 **같은 deployment scope** job container가 남지 않는지를 회귀와 `npm run test:e2e:runner` 실제 Compose에서 확인한다. candidate evidence 변경은 Runtime/checkpoint/일반 API가 pin을 주입하지 못하고 Worker 내부 trusted receipt provider의 binding·scope 검증과 Builder/Reviewer exact target/image equality를 PostgreSQL/API integration으로 확인한다. orphan sweep은 stage volume·candidate volume과 stable supervisor ID로 파생한 v3 scope label이 같은 이전 job만 회수한다. Compose 기본값은 project별 volume/ID를 사용하며, custom volume 또는 Compose 밖 배포는 고유·안정적인 ID를 설정하고 같은 ID의 runner를 동시에 하나만 활성화해야 한다. v2 또는 scope-version 없는 legacy container는 자동 회수하지 않는다. Docker socket은 root supervisor TCB에만 허용하며 job/Worker에는 주지 않는다. local profile과 local image ID는 self-hosted control일 뿐 signed external image provenance나 제품 기능 coverage를 주장하지 않는다. Docker log rotation hash는 retained stream만 증명하므로 WORM/full-output evidence로 서술하지 않는다.
 - 새 Issue API는 `executionContract`를 생략할 수 없고, 계약 변경은 새 revision으로만 기록한다. checkout 구현을 바꾸면 계약 누락·무결성 불일치·고위험·external action·도구 불일치·예산 초과에서 Runtime과 heartbeat run이 생기지 않는지 통합 테스트로 검증한다.
 - 계약의 scope와 `allowedTools`는 현재 prompt/Worker 정책 입력이지 OS 권한 경계가 아니다. API 인증/RBAC와 logical workspace selection은 구현됐지만, filesystem sandbox, external-action idempotency·승인·accounting을 구현하기 전에는 이를 완전한 보안 통제로 주장하지 않는다.
+- `016`~`019` 또는 bootstrap credential을 바꾸면 새 DB와 과거 migration upgrade 양쪽을 검증한다. 새 설치에서는 auth owner가 세 auth helper의 `PUBLIC EXECUTE`를 명시적으로 회수하고 init의 두 owner global default-ACL baseline이 runtime role에 자동 권한을 주지 않는지, upgrade에서는 `017`이 그 세 ACL만 좁게 수복하고 unknown public `SECURITY DEFINER`/ACL을 fail-closed하는지, `018`은 cross-tenant reference를 부분 schema 없이 중단하는지, `019`는 owner 외 grant 또는 grant option default ACL을 marker 없이 rollback하고 startup drift를 차단하는지를 격리 PostgreSQL에서 확인한다. 기존 volume의 명시 default-ACL drift는 자동 회수하지 않는다. `r2studio_bootstrap`은 persistent LOGIN credential이므로 existing tenant owner bootstrap 범위가 남아 있는 동안 live writer·production multi-tenant 기능을 추가하지 않는다.
 - 외부 action tool은 위험 등급, idempotency key, dry-run, 승인, audit를 갖추기 전 추가하지 않는다.
 
 ## PR/Issue 완료 템플릿

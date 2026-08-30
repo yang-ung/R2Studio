@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -8,8 +8,9 @@ import pg from "pg";
 import test, { after, before } from "node:test";
 import { hashAccessToken, type CompanyMembershipRole } from "../src/server/auth.js";
 import { createApp } from "../src/server/app.js";
-import { COMPANY_ID } from "../src/server/db.js";
+import { assertRuntimeDatabaseRole, COMPANY_ID } from "../src/server/db.js";
 import { loadIssueExecutionContract } from "../src/server/issue-execution-contract.js";
+import { applyMigrations } from "../src/server/migrate.js";
 import {
   RunnerUnavailableError,
   UnavailableRunnerClient,
@@ -33,7 +34,19 @@ import { resolveWorkspaceReference } from "../src/worker/workspace-policy.js";
 
 const apiBase = process.env.R2STUDIO_API_URL;
 const databaseUrl = process.env.DATABASE_URL;
+const apiDatabaseUrl = process.env.R2STUDIO_API_DATABASE_URL;
+const bootstrapDatabaseUrl = process.env.R2STUDIO_BOOTSTRAP_DATABASE_URL;
+const migratorDatabaseUrl = process.env.R2STUDIO_MIGRATOR_DATABASE_URL;
+const workerDatabaseUrl = process.env.R2STUDIO_WORKER_DATABASE_URL;
 const integrationSkip = !apiBase || !databaseUrl;
+const runtimeRoleIntegrationSkip = integrationSkip || !apiDatabaseUrl || !workerDatabaseUrl;
+const serviceRoleIntegrationSkip = runtimeRoleIntegrationSkip || !bootstrapDatabaseUrl;
+const securityDefinerIntegrationSkip = !databaseUrl || !apiDatabaseUrl || !bootstrapDatabaseUrl || !migratorDatabaseUrl || !workerDatabaseUrl;
+const initialMigrationSource = join(process.cwd(), "db", "migrations", "001_initial.sql");
+const migrationSourceDirectory = join(process.cwd(), "db", "migrations");
+const baselineSeedSource = join(process.cwd(), "db", "seed.sql");
+const securityDefinerGuardMigrationSource = join(process.cwd(), "db", "migrations", "017_legacy_security_definer_guard.sql");
+const defaultPrivilegeGuardMigrationSource = join(process.cwd(), "db", "migrations", "019_default_privilege_guard.sql");
 const builderAgentId = "00000000-0000-4000-8000-000000000012";
 const reviewerAgentId = "00000000-0000-4000-8000-000000000013";
 const sharedWorkerWorkspaceRelativePath = `r2studio-integration-${randomUUID()}`;
@@ -485,6 +498,579 @@ test("다른 회사 owner는 현재 회사 resource를 404로 관찰한다", { s
   } finally {
     if (goalId) await pool.query("DELETE FROM goals WHERE id = $1", [goalId]);
     await pool.end();
+  }
+});
+
+test("runtime DB role은 RLS context·foreign write·auth table direct access를 함께 차단한다", { skip: runtimeRoleIntegrationSkip }, async () => {
+  if (!databaseUrl || !apiDatabaseUrl || !workerDatabaseUrl) throw new Error("runtime DB role 검증 DSN이 준비되지 않았습니다.");
+  const fixtures = currentAuthenticationFixtures();
+  const adminPool = new pg.Pool({ connectionString: databaseUrl, max: 1 });
+  const apiPool = new pg.Pool({ connectionString: apiDatabaseUrl, max: 1 });
+  const workerPool = new pg.Pool({ connectionString: workerDatabaseUrl, max: 1 });
+  let foreignIssueId: string | undefined;
+
+  try {
+    const foreignIssue = await adminPool.query<{ id: string }>(
+      `INSERT INTO issues (company_id, identifier, title, description, acceptance_criteria)
+       VALUES ($1, $2, $3, $4, '["RLS indirect relation must remain isolated"]'::jsonb)
+       RETURNING id`,
+      [
+        fixtures.otherCompanyId,
+        `RLS-${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+        "RLS foreign issue",
+        "runtime role의 간접 tenant relation 차단을 검증하는 임시 Issue입니다."
+      ]
+    );
+    foreignIssueId = foreignIssue.rows[0]?.id;
+    if (!foreignIssueId) throw new Error("RLS foreign issue를 생성하지 못했습니다.");
+
+    const [roles, rlsRelations] = await Promise.all([
+      adminPool.query<{ roleName: string; dangerous: boolean; ownsRuntimeObject: boolean }>(
+        `SELECT role.rolname AS "roleName",
+                role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb AS dangerous,
+                EXISTS (
+                  SELECT 1
+                  FROM pg_class relation
+                  JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+                  WHERE namespace.nspname = 'public'
+                    AND relation.relkind IN ('r', 'p', 'S')
+                    AND relation.relowner = role.oid
+                ) AS "ownsRuntimeObject"
+         FROM pg_roles role
+         WHERE role.rolname IN ('r2studio_api', 'r2studio_worker')
+         ORDER BY role.rolname`
+      ),
+      adminPool.query<{ relationName: string; rowSecurity: boolean }>(
+        `SELECT relation.relname AS "relationName", relation.relrowsecurity AS "rowSecurity"
+         FROM pg_class relation
+         JOIN pg_namespace namespace ON namespace.oid = relation.relnamespace
+         WHERE namespace.nspname = 'public'
+           AND relation.relname = ANY($1::text[])
+         ORDER BY relation.relname`,
+        [[
+          "activity_events",
+          "agent_execution_locks",
+          "agent_skill_assignments",
+          "agents",
+          "approvals",
+          "audit_events",
+          "companies",
+          "departments",
+          "goals",
+          "heartbeat_runs",
+          "issue_acceptance_criteria",
+          "issue_checkpoints",
+          "issue_comments",
+          "issue_dependencies",
+          "issue_execution_contracts",
+          "issue_verification_results",
+          "issue_verification_runs",
+          "issues",
+          "memory_proposals",
+          "projects",
+          "skills",
+          "task_checkpoints",
+          "tasks",
+          "wiki_pages",
+          "work_products"
+        ]]
+      )
+    ]);
+
+    assert.deepEqual(roles.rows, [
+      { roleName: "r2studio_api", dangerous: false, ownsRuntimeObject: false },
+      { roleName: "r2studio_worker", dangerous: false, ownsRuntimeObject: false }
+    ]);
+    assert.equal(rlsRelations.rowCount, 25);
+    assert.deepEqual(rlsRelations.rows.map((relation) => relation.rowSecurity), Array(25).fill(true));
+
+    await assert.rejects(
+      apiPool.query("SELECT token_hash FROM api_access_tokens LIMIT 1"),
+      isPostgresPermissionDenied
+    );
+    await assert.rejects(
+      workerPool.query("SELECT token_hash FROM api_access_tokens LIMIT 1"),
+      isPostgresPermissionDenied
+    );
+
+    const apiClient = await apiPool.connect();
+    try {
+      const missingContext = await apiClient.query<{ id: string }>("SELECT id FROM companies WHERE id = $1", [COMPANY_ID]);
+      assert.deepEqual(missingContext.rows, []);
+
+      await apiClient.query("BEGIN");
+      try {
+        await setRuntimeTenantContext(apiClient, COMPANY_ID, "api");
+        const ownCompany = await apiClient.query<{ id: string }>("SELECT id FROM companies WHERE id = $1", [COMPANY_ID]);
+        assert.deepEqual(ownCompany.rows, [{ id: COMPANY_ID }]);
+
+        await apiClient.query("SAVEPOINT foreign_direct_write");
+        await assert.rejects(
+          apiClient.query(
+            "INSERT INTO goals (company_id, title, description) VALUES ($1, $2, $3)",
+            [fixtures.otherCompanyId, "RLS foreign goal", "현재 tenant context로 다른 회사 goal을 생성할 수 없어야 합니다."]
+          ),
+          isPostgresPermissionDenied
+        );
+        await apiClient.query("ROLLBACK TO SAVEPOINT foreign_direct_write");
+
+        await apiClient.query("SAVEPOINT foreign_indirect_write");
+        await assert.rejects(
+          apiClient.query(
+            "INSERT INTO issue_comments (issue_id, actor_type, body_markdown) VALUES ($1, 'system', $2)",
+            [foreignIssueId, "현재 tenant context로 다른 회사 Issue에 comment를 남길 수 없어야 합니다."]
+          ),
+          isPostgresPermissionDenied
+        );
+        await apiClient.query("ROLLBACK TO SAVEPOINT foreign_indirect_write");
+        await apiClient.query("COMMIT");
+      } catch (error: unknown) {
+        await apiClient.query("ROLLBACK").catch(() => undefined);
+        throw error;
+      }
+
+      // `set_config(..., true)`가 transaction을 넘어 다음 pooled request에 남지 않아야 한다.
+      const resetAfterCommit = await apiClient.query<{ id: string }>("SELECT id FROM companies WHERE id = $1", [COMPANY_ID]);
+      assert.deepEqual(resetAfterCommit.rows, []);
+    } finally {
+      apiClient.release();
+    }
+
+    const workerClient = await workerPool.connect();
+    try {
+      await workerClient.query("BEGIN");
+      try {
+        await setRuntimeTenantContext(workerClient, fixtures.otherCompanyId, "worker");
+        const foreignWorkerScope = await workerClient.query<{ id: string }>("SELECT id FROM companies WHERE id = $1", [fixtures.otherCompanyId]);
+        assert.deepEqual(foreignWorkerScope.rows, []);
+
+        await setRuntimeTenantContext(workerClient, COMPANY_ID, "worker");
+        const ownWorkerScope = await workerClient.query<{ id: string }>("SELECT id FROM companies WHERE id = $1", [COMPANY_ID]);
+        assert.deepEqual(ownWorkerScope.rows, [{ id: COMPANY_ID }]);
+        await workerClient.query("COMMIT");
+      } catch (error: unknown) {
+        await workerClient.query("ROLLBACK").catch(() => undefined);
+        throw error;
+      }
+    } finally {
+      workerClient.release();
+    }
+  } finally {
+    if (foreignIssueId) await adminPool.query("DELETE FROM issues WHERE id = $1", [foreignIssueId]);
+    await Promise.all([adminPool.end(), apiPool.end(), workerPool.end()]);
+  }
+});
+
+test("service DB role topology와 startup gate는 상속·직접 auth ACL drift를 fail-closed 한다", { skip: serviceRoleIntegrationSkip }, async () => {
+  if (!databaseUrl || !apiDatabaseUrl || !workerDatabaseUrl || !bootstrapDatabaseUrl) {
+    throw new Error("service DB role 검증 DSN이 준비되지 않았습니다.");
+  }
+  const adminPool = new pg.Pool({ connectionString: databaseUrl, max: 1 });
+  const apiPool = new pg.Pool({ connectionString: apiDatabaseUrl, max: 1 });
+  const workerPool = new pg.Pool({ connectionString: workerDatabaseUrl, max: 1 });
+  const bootstrapPool = new pg.Pool({ connectionString: bootstrapDatabaseUrl, max: 1 });
+  const probeRole = `r2studio_integration_${randomUUID().replaceAll("-", "")}`;
+  let probeRoleCreated = false;
+  let probeRoleGranted = false;
+  let authTableGrantAdded = false;
+
+  try {
+    const topology = await adminPool.query<{
+      adminOption: boolean;
+      grantedRoleName: string;
+      inheritOption: boolean;
+      memberRoleName: string;
+      setOption: boolean;
+    }>(
+      `SELECT member_role.rolname AS "memberRoleName",
+              granted_role.rolname AS "grantedRoleName",
+              membership.admin_option AS "adminOption",
+              membership.inherit_option AS "inheritOption",
+              membership.set_option AS "setOption"
+       FROM pg_auth_members membership
+       JOIN pg_roles member_role ON member_role.oid = membership.member
+       JOIN pg_roles granted_role ON granted_role.oid = membership.roleid
+       WHERE member_role.rolname IN ('r2studio_schema_owner', 'r2studio_auth_owner', 'r2studio_migrator', 'r2studio_api', 'r2studio_worker', 'r2studio_bootstrap')
+          OR granted_role.rolname IN ('r2studio_schema_owner', 'r2studio_auth_owner', 'r2studio_migrator', 'r2studio_api', 'r2studio_worker', 'r2studio_bootstrap')
+       ORDER BY "memberRoleName", "grantedRoleName"`
+    );
+    assert.deepEqual(topology.rows, [
+      { memberRoleName: "r2studio_migrator", grantedRoleName: "r2studio_schema_owner", adminOption: false, inheritOption: false, setOption: true },
+      { memberRoleName: "r2studio_schema_owner", grantedRoleName: "r2studio_auth_owner", adminOption: false, inheritOption: false, setOption: true }
+    ]);
+
+    const roles = await adminPool.query<{
+      hasRuntimeMembership: boolean;
+      roleName: string;
+      unsafeAttribute: boolean;
+      unsafeDatabaseOrSchemaPrivilege: boolean;
+    }>(
+      `SELECT role.rolname AS "roleName",
+              role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication OR role.rolinherit AS "unsafeAttribute",
+              EXISTS (
+                SELECT 1
+                FROM pg_auth_members membership
+                WHERE membership.member = role.oid OR membership.roleid = role.oid
+              ) AS "hasRuntimeMembership",
+              EXISTS (
+                SELECT 1
+                FROM pg_namespace namespace
+                WHERE namespace.nspname = 'public'
+                  AND (namespace.nspowner = role.oid OR has_schema_privilege(role.oid, namespace.oid, 'CREATE'))
+              )
+              OR EXISTS (
+                SELECT 1
+                FROM pg_database database
+                WHERE database.datname = current_database()
+                  AND (
+                    database.datdba = role.oid
+                    OR has_database_privilege(role.oid, database.oid, 'CREATE')
+                    OR has_database_privilege(role.oid, database.oid, 'TEMPORARY')
+                  )
+              ) AS "unsafeDatabaseOrSchemaPrivilege"
+       FROM pg_roles role
+       WHERE role.rolname IN ('r2studio_api', 'r2studio_worker', 'r2studio_bootstrap')
+       ORDER BY role.rolname`
+    );
+    assert.deepEqual(roles.rows, [
+      { roleName: "r2studio_api", unsafeAttribute: false, hasRuntimeMembership: false, unsafeDatabaseOrSchemaPrivilege: false },
+      { roleName: "r2studio_bootstrap", unsafeAttribute: false, hasRuntimeMembership: false, unsafeDatabaseOrSchemaPrivilege: false },
+      { roleName: "r2studio_worker", unsafeAttribute: false, hasRuntimeMembership: false, unsafeDatabaseOrSchemaPrivilege: false }
+    ]);
+
+    await Promise.all([
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(apiPool!, "r2studio_api")),
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(workerPool!, "r2studio_worker")),
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(bootstrapPool!, "r2studio_bootstrap"))
+    ]);
+
+    await adminPool.query(`CREATE ROLE ${quotePostgresIdentifier(probeRole)} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT`);
+    probeRoleCreated = true;
+    await adminPool.query(`GRANT ${quotePostgresIdentifier(probeRole)} TO r2studio_api WITH ADMIN FALSE, INHERIT FALSE, SET TRUE`);
+    probeRoleGranted = true;
+    await assert.rejects(
+      assertRuntimeDatabaseRole(apiPool, "r2studio_api"),
+      /membership=true/u
+    );
+    await adminPool.query(`REVOKE ${quotePostgresIdentifier(probeRole)} FROM r2studio_api`);
+    probeRoleGranted = false;
+
+    await adminPool.query("GRANT SELECT ON public.api_access_tokens TO r2studio_api");
+    authTableGrantAdded = true;
+    await assert.rejects(
+      assertRuntimeDatabaseRole(apiPool, "r2studio_api"),
+      /authTablePrivilege=true/u
+    );
+    await adminPool.query("REVOKE SELECT ON public.api_access_tokens FROM r2studio_api");
+    authTableGrantAdded = false;
+    await assert.doesNotReject(() => assertRuntimeDatabaseRole(apiPool, "r2studio_api"));
+  } finally {
+    if (authTableGrantAdded) await adminPool.query("REVOKE SELECT ON public.api_access_tokens FROM r2studio_api").catch(() => undefined);
+    if (probeRoleGranted) await adminPool.query(`REVOKE ${quotePostgresIdentifier(probeRole)} FROM r2studio_api`).catch(() => undefined);
+    if (probeRoleCreated) await adminPool.query(`DROP ROLE ${quotePostgresIdentifier(probeRole)}`).catch(() => undefined);
+    await Promise.all([adminPool.end(), apiPool.end(), workerPool.end(), bootstrapPool.end()]);
+  }
+});
+
+test("016 auth helper ACL과 legacy PUBLIC·NULL ACL SECURITY DEFINER는 isolated PostgreSQL에서 ownership 전환·017·runtime startup을 fail-closed 한다", { skip: securityDefinerIntegrationSkip }, async () => {
+  if (!databaseUrl || !apiDatabaseUrl || !workerDatabaseUrl || !bootstrapDatabaseUrl || !migratorDatabaseUrl) {
+    throw new Error("Security Definer guard 검증 DSN이 준비되지 않았습니다.");
+  }
+  const suffix = randomUUID().replaceAll("-", "");
+  const isolatedDatabaseName = `r2studio_secdef_${suffix}`;
+  const isolatedAdminDatabaseUrl = databaseUrlForDatabase(databaseUrl, isolatedDatabaseName);
+  const isolatedApiDatabaseUrl = databaseUrlForDatabase(apiDatabaseUrl, isolatedDatabaseName);
+  const isolatedBootstrapDatabaseUrl = databaseUrlForDatabase(bootstrapDatabaseUrl, isolatedDatabaseName);
+  const isolatedMigratorDatabaseUrl = databaseUrlForDatabase(migratorDatabaseUrl, isolatedDatabaseName);
+  const isolatedWorkerDatabaseUrl = databaseUrlForDatabase(workerDatabaseUrl, isolatedDatabaseName);
+  const maintenancePool = new pg.Pool({ connectionString: databaseUrlForDatabase(databaseUrl, "postgres"), max: 1 });
+  const foreignCompanyId = randomUUID();
+  const defaultAclFunctionName = `r2sd_def_default_${suffix}`;
+  const explicitPublicAclFunctionName = `r2sd_def_public_${suffix}`;
+  const authRepairMigrationName = `999_security_definer_auth_acl_repair_${suffix}.sql`;
+  const guardMigrationName = `999_security_definer_guard_${suffix}.sql`;
+  let adminPool: pg.Pool | undefined;
+  let apiPool: pg.Pool | undefined;
+  let bootstrapPool: pg.Pool | undefined;
+  let migratorPool: pg.Pool | undefined;
+  let workerPool: pg.Pool | undefined;
+  let migrationDirectory: string | undefined;
+  let isolatedDatabaseCreated = false;
+  let authPublicExecuteGranted = false;
+  let defaultFunctionCreated = false;
+  let explicitFunctionCreated = false;
+
+  try {
+    await maintenancePool.query(`CREATE DATABASE ${quotePostgresIdentifier(isolatedDatabaseName)}`);
+    isolatedDatabaseCreated = true;
+    await runBootstrapDatabaseRoles({
+      adminDatabaseUrl: isolatedAdminDatabaseUrl,
+      apiDatabaseUrl: isolatedApiDatabaseUrl,
+      bootstrapDatabaseUrl: isolatedBootstrapDatabaseUrl,
+      migratorDatabaseUrl: isolatedMigratorDatabaseUrl,
+      workerDatabaseUrl: isolatedWorkerDatabaseUrl
+    });
+    adminPool = new pg.Pool({ connectionString: isolatedAdminDatabaseUrl, max: 1 });
+    apiPool = new pg.Pool({ connectionString: isolatedApiDatabaseUrl, max: 1 });
+    bootstrapPool = new pg.Pool({ connectionString: isolatedBootstrapDatabaseUrl, max: 1 });
+    migratorPool = new pg.Pool({ connectionString: isolatedMigratorDatabaseUrl, max: 1 });
+    workerPool = new pg.Pool({ connectionString: isolatedWorkerDatabaseUrl, max: 1 });
+
+    await initializeSecurityDefinerDatabase(migratorPool);
+    migrationDirectory = await mkdtemp(join(tmpdir(), "r2studio-security-definer-"));
+    await copyMigrationsThrough017(migrationDirectory);
+    await applyMigrations(migratorPool, migrationDirectory, () => undefined);
+
+    // fresh 016은 auth owner helper를 PUBLIC 없이 필요한 runtime role에만 정확히 준다.
+    await assertExactAuthSecurityDefinerAcls(adminPool);
+    await grantPublicExecuteOnAuthSecurityDefiners(adminPool);
+    authPublicExecuteGranted = true;
+
+    // 이미 잘못 적용된 초기 016 volume은 017의 알려진 좁은 repair로만 복구한다.
+    await copyFile(securityDefinerGuardMigrationSource, join(migrationDirectory, authRepairMigrationName));
+    await applyMigrations(migratorPool, migrationDirectory, () => undefined);
+    authPublicExecuteGranted = false;
+    await assertExactAuthSecurityDefinerAcls(adminPool);
+    const authRepairMarker = await adminPool.query<{ count: string }>(
+      "SELECT count(*)::TEXT AS count FROM schema_migrations WHERE name = $1",
+      [authRepairMigrationName]
+    );
+    assert.equal(authRepairMarker.rows[0]?.count, "1");
+
+    await adminPool.query("INSERT INTO public.companies (id, name, mission) VALUES ($1, $2, $3)", [foreignCompanyId, `Security Definer Other Company ${foreignCompanyId}`, "legacy SECURITY DEFINER RLS bypass를 재현한다."]);
+    await createLegacySecurityDefinerFunction(adminPool, defaultAclFunctionName, foreignCompanyId, false);
+    defaultFunctionCreated = true;
+    await createLegacySecurityDefinerFunction(adminPool, explicitPublicAclFunctionName, foreignCompanyId, true);
+    explicitFunctionCreated = true;
+    await assertLegacySecurityDefinerAcls(adminPool, defaultAclFunctionName, explicitPublicAclFunctionName);
+
+    const apiClient = await apiPool.connect();
+    try {
+      await apiClient.query("BEGIN");
+      try {
+        await setRuntimeTenantContext(apiClient, COMPANY_ID, "api");
+        const leaked = await apiClient.query<{ companyId: string }>(
+          `SELECT public.${quotePostgresIdentifier(defaultAclFunctionName)}()::TEXT AS "companyId"`
+        );
+        assert.deepEqual(leaked.rows, [{ companyId: foreignCompanyId }]);
+        await apiClient.query("COMMIT");
+      } catch (error: unknown) {
+        await apiClient.query("ROLLBACK").catch(() => undefined);
+        throw error;
+      }
+    } finally {
+      apiClient.release();
+    }
+
+    await copyFile(securityDefinerGuardMigrationSource, join(migrationDirectory, guardMigrationName));
+    await assert.rejects(
+      applyMigrations(migratorPool, migrationDirectory, () => undefined),
+      /017은 allowlist 밖 public SECURITY DEFINER/u
+    );
+    const markerAfterFailure = await adminPool.query<{ count: string }>(
+      "SELECT count(*)::TEXT AS count FROM schema_migrations WHERE name = $1",
+      [guardMigrationName]
+    );
+    assert.equal(markerAfterFailure.rows[0]?.count, "0");
+
+    await adminPool.query(`DROP FUNCTION public.${quotePostgresIdentifier(defaultAclFunctionName)}()`);
+    defaultFunctionCreated = false;
+    await adminPool.query(`DROP FUNCTION public.${quotePostgresIdentifier(explicitPublicAclFunctionName)}()`);
+    explicitFunctionCreated = false;
+
+    // 018 뒤에는 trigger helper까지 runtime allowlist에 들어가므로 startup/bootstrapping도
+    // 새 unknown definer를 같은 catalog 계약으로 거부해야 한다.
+    await applyMigrations(migratorPool, migrationSourceDirectory, () => undefined);
+    await Promise.all([
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(apiPool!, "r2studio_api")),
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(workerPool!, "r2studio_worker")),
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(bootstrapPool!, "r2studio_bootstrap"))
+    ]);
+
+    await createLegacySecurityDefinerFunction(adminPool, defaultAclFunctionName, foreignCompanyId, false);
+    defaultFunctionCreated = true;
+    await createLegacySecurityDefinerFunction(adminPool, explicitPublicAclFunctionName, foreignCompanyId, true);
+    explicitFunctionCreated = true;
+    await Promise.all([
+      assert.rejects(assertRuntimeDatabaseRole(apiPool!, "r2studio_api"), /SECURITY DEFINER/u),
+      assert.rejects(assertRuntimeDatabaseRole(workerPool!, "r2studio_worker"), /SECURITY DEFINER/u),
+      assert.rejects(assertRuntimeDatabaseRole(bootstrapPool!, "r2studio_bootstrap"), /SECURITY DEFINER/u)
+    ]);
+    await assert.rejects(
+      runBootstrapDatabaseRoles({
+        adminDatabaseUrl: isolatedAdminDatabaseUrl,
+        apiDatabaseUrl: isolatedApiDatabaseUrl,
+        bootstrapDatabaseUrl: isolatedBootstrapDatabaseUrl,
+        migratorDatabaseUrl: isolatedMigratorDatabaseUrl,
+        workerDatabaseUrl: isolatedWorkerDatabaseUrl
+      }),
+      /SECURITY DEFINER/u
+    );
+
+    await adminPool.query(`DROP FUNCTION public.${quotePostgresIdentifier(defaultAclFunctionName)}()`);
+    defaultFunctionCreated = false;
+    await adminPool.query(`DROP FUNCTION public.${quotePostgresIdentifier(explicitPublicAclFunctionName)}()`);
+    explicitFunctionCreated = false;
+    await Promise.all([
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(apiPool!, "r2studio_api")),
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(workerPool!, "r2studio_worker")),
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(bootstrapPool!, "r2studio_bootstrap"))
+    ]);
+  } finally {
+    if (authPublicExecuteGranted && adminPool) await restoreAuthSecurityDefinerAcl(adminPool).catch(() => undefined);
+    if (defaultFunctionCreated && adminPool) {
+      await adminPool.query(`DROP FUNCTION IF EXISTS public.${quotePostgresIdentifier(defaultAclFunctionName)}()`).catch(() => undefined);
+    }
+    if (explicitFunctionCreated && adminPool) {
+      await adminPool.query(`DROP FUNCTION IF EXISTS public.${quotePostgresIdentifier(explicitPublicAclFunctionName)}()`).catch(() => undefined);
+    }
+    if (migrationDirectory) await rm(migrationDirectory, { recursive: true, force: true });
+    if (workerPool) await workerPool.end();
+    if (migratorPool) await migratorPool.end();
+    if (bootstrapPool) await bootstrapPool.end();
+    if (apiPool) await apiPool.end();
+    if (adminPool) await adminPool.end();
+    if (isolatedDatabaseCreated) {
+      await maintenancePool.query(`DROP DATABASE IF EXISTS ${quotePostgresIdentifier(isolatedDatabaseName)}`).catch(() => undefined);
+    }
+    await maintenancePool.end();
+  }
+});
+
+test("019 default privilege guard는 implicit PUBLIC과 runtime default grant를 isolated PostgreSQL에서 fail-closed 한다", { skip: securityDefinerIntegrationSkip }, async () => {
+  if (!databaseUrl || !apiDatabaseUrl || !bootstrapDatabaseUrl || !migratorDatabaseUrl || !workerDatabaseUrl) {
+    throw new Error("default privilege guard 검증 DSN이 준비되지 않았습니다.");
+  }
+  const suffix = randomUUID().replaceAll("-", "");
+  const isolatedDatabaseName = `r2studio_default_acl_${suffix}`;
+  const isolatedAdminDatabaseUrl = databaseUrlForDatabase(databaseUrl, isolatedDatabaseName);
+  const isolatedApiDatabaseUrl = databaseUrlForDatabase(apiDatabaseUrl, isolatedDatabaseName);
+  const isolatedBootstrapDatabaseUrl = databaseUrlForDatabase(bootstrapDatabaseUrl, isolatedDatabaseName);
+  const isolatedMigratorDatabaseUrl = databaseUrlForDatabase(migratorDatabaseUrl, isolatedDatabaseName);
+  const isolatedWorkerDatabaseUrl = databaseUrlForDatabase(workerDatabaseUrl, isolatedDatabaseName);
+  const maintenancePool = new pg.Pool({ connectionString: databaseUrlForDatabase(databaseUrl, "postgres"), max: 1 });
+  const guardMigrationName = `999_default_privilege_guard_${suffix}.sql`;
+  const tableProbeName = `r2default_table_${suffix}`;
+  const functionProbeName = `r2default_function_${suffix}`;
+  let adminPool: pg.Pool | undefined;
+  let apiPool: pg.Pool | undefined;
+  let bootstrapPool: pg.Pool | undefined;
+  let migratorPool: pg.Pool | undefined;
+  let workerPool: pg.Pool | undefined;
+  let migrationDirectory: string | undefined;
+  let isolatedDatabaseCreated = false;
+  let runtimeDefaultGrantAdded = false;
+  let publicFunctionDefaultGranted = false;
+  let tableProbeCreated = false;
+  let functionProbeCreated = false;
+
+  try {
+    await maintenancePool.query(`CREATE DATABASE ${quotePostgresIdentifier(isolatedDatabaseName)}`);
+    isolatedDatabaseCreated = true;
+    await runBootstrapDatabaseRoles({
+      adminDatabaseUrl: isolatedAdminDatabaseUrl,
+      apiDatabaseUrl: isolatedApiDatabaseUrl,
+      bootstrapDatabaseUrl: isolatedBootstrapDatabaseUrl,
+      migratorDatabaseUrl: isolatedMigratorDatabaseUrl,
+      workerDatabaseUrl: isolatedWorkerDatabaseUrl
+    });
+    adminPool = new pg.Pool({ connectionString: isolatedAdminDatabaseUrl, max: 1 });
+    apiPool = new pg.Pool({ connectionString: isolatedApiDatabaseUrl, max: 1 });
+    bootstrapPool = new pg.Pool({ connectionString: isolatedBootstrapDatabaseUrl, max: 1 });
+    migratorPool = new pg.Pool({ connectionString: isolatedMigratorDatabaseUrl, max: 1 });
+    workerPool = new pg.Pool({ connectionString: isolatedWorkerDatabaseUrl, max: 1 });
+
+    await initializeSecurityDefinerDatabase(migratorPool);
+    migrationDirectory = await mkdtemp(join(tmpdir(), "r2studio-default-privilege-"));
+    await copyMigrationsThrough018(migrationDirectory);
+    await applyMigrations(migratorPool, migrationDirectory, () => undefined);
+
+    await adminPool.query("ALTER DEFAULT PRIVILEGES FOR ROLE r2studio_schema_owner IN SCHEMA public GRANT SELECT ON TABLES TO r2studio_api");
+    runtimeDefaultGrantAdded = true;
+    await Promise.all([
+      assert.rejects(assertRuntimeDatabaseRole(apiPool, "r2studio_api"), /default ACL/u),
+      assert.rejects(assertRuntimeDatabaseRole(workerPool, "r2studio_worker"), /default ACL/u),
+      assert.rejects(assertRuntimeDatabaseRole(bootstrapPool, "r2studio_bootstrap"), /default ACL/u)
+    ]);
+    await assert.rejects(
+      runBootstrapDatabaseRoles({
+        adminDatabaseUrl: isolatedAdminDatabaseUrl,
+        apiDatabaseUrl: isolatedApiDatabaseUrl,
+        bootstrapDatabaseUrl: isolatedBootstrapDatabaseUrl,
+        migratorDatabaseUrl: isolatedMigratorDatabaseUrl,
+        workerDatabaseUrl: isolatedWorkerDatabaseUrl
+      }),
+      /default ACL/u
+    );
+
+    await copyFile(defaultPrivilegeGuardMigrationSource, join(migrationDirectory, guardMigrationName));
+    await assert.rejects(
+      applyMigrations(migratorPool, migrationDirectory, () => undefined),
+      /019 default privilege guard/u
+    );
+    const markerAfterRuntimeGrantFailure = await adminPool.query<{ count: string }>(
+      "SELECT count(*)::TEXT AS count FROM schema_migrations WHERE name = $1",
+      [guardMigrationName]
+    );
+    assert.equal(markerAfterRuntimeGrantFailure.rows[0]?.count, "0");
+
+    await adminPool.query("ALTER DEFAULT PRIVILEGES FOR ROLE r2studio_schema_owner IN SCHEMA public REVOKE ALL ON TABLES FROM r2studio_api");
+    runtimeDefaultGrantAdded = false;
+    await applyMigrations(migratorPool, migrationDirectory, () => undefined);
+    await assertOnlyOwnerDefaultPrivileges(adminPool);
+    await Promise.all([
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(apiPool!, "r2studio_api")),
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(workerPool!, "r2studio_worker")),
+      assert.doesNotReject(() => assertRuntimeDatabaseRole(bootstrapPool!, "r2studio_bootstrap"))
+    ]);
+
+    await adminPool.query("SET ROLE r2studio_schema_owner");
+    try {
+      await adminPool.query(`CREATE TABLE public.${quotePostgresIdentifier(tableProbeName)} (id INTEGER PRIMARY KEY)`);
+      tableProbeCreated = true;
+      await adminPool.query(`CREATE FUNCTION public.${quotePostgresIdentifier(functionProbeName)}() RETURNS INTEGER LANGUAGE SQL AS 'SELECT 1'`);
+      functionProbeCreated = true;
+    } finally {
+      await adminPool.query("RESET ROLE");
+    }
+    const noAutomaticRuntimeGrants = await adminPool.query<{ functionExecute: boolean; tableSelect: boolean }>(
+      `SELECT has_table_privilege('r2studio_api', $1::regclass, 'SELECT') AS "tableSelect",
+              has_function_privilege('r2studio_api', $2::regprocedure, 'EXECUTE') AS "functionExecute"`,
+      [`public.${tableProbeName}`, `public.${functionProbeName}()`]
+    );
+    assert.deepEqual(noAutomaticRuntimeGrants.rows, [{ tableSelect: false, functionExecute: false }]);
+
+    // global PUBLIC EXECUTE를 다시 넣으면 explicit pg_default_acl row가 없어져도 effective
+    // ACL query가 `acldefault()`를 통해 drift를 발견해야 한다.
+    await adminPool.query("ALTER DEFAULT PRIVILEGES FOR ROLE r2studio_schema_owner GRANT EXECUTE ON FUNCTIONS TO PUBLIC");
+    publicFunctionDefaultGranted = true;
+    await assert.rejects(assertRuntimeDatabaseRole(apiPool!, "r2studio_api"), /default ACL/u);
+    await adminPool.query("ALTER DEFAULT PRIVILEGES FOR ROLE r2studio_schema_owner REVOKE ALL ON FUNCTIONS FROM PUBLIC");
+    publicFunctionDefaultGranted = false;
+    await assert.doesNotReject(() => assertRuntimeDatabaseRole(apiPool!, "r2studio_api"));
+  } finally {
+    if (publicFunctionDefaultGranted && adminPool) {
+      await adminPool.query("ALTER DEFAULT PRIVILEGES FOR ROLE r2studio_schema_owner REVOKE ALL ON FUNCTIONS FROM PUBLIC").catch(() => undefined);
+    }
+    if (runtimeDefaultGrantAdded && adminPool) {
+      await adminPool.query("ALTER DEFAULT PRIVILEGES FOR ROLE r2studio_schema_owner IN SCHEMA public REVOKE ALL ON TABLES FROM r2studio_api").catch(() => undefined);
+    }
+    if (functionProbeCreated && adminPool) {
+      await adminPool.query(`DROP FUNCTION IF EXISTS public.${quotePostgresIdentifier(functionProbeName)}()`).catch(() => undefined);
+    }
+    if (tableProbeCreated && adminPool) {
+      await adminPool.query(`DROP TABLE IF EXISTS public.${quotePostgresIdentifier(tableProbeName)}`).catch(() => undefined);
+    }
+    if (migrationDirectory) await rm(migrationDirectory, { recursive: true, force: true });
+    if (workerPool) await workerPool.end();
+    if (migratorPool) await migratorPool.end();
+    if (bootstrapPool) await bootstrapPool.end();
+    if (apiPool) await apiPool.end();
+    if (adminPool) await adminPool.end();
+    if (isolatedDatabaseCreated) {
+      await maintenancePool.query(`DROP DATABASE IF EXISTS ${quotePostgresIdentifier(isolatedDatabaseName)}`).catch(() => undefined);
+    }
+    await maintenancePool.end();
   }
 });
 
@@ -2056,6 +2642,303 @@ function authenticatedHeaders(identity = currentAuthenticationFixtures().owner):
     "x-r2-company-id": identity.companyId,
     "content-type": "application/json"
   };
+}
+
+async function setRuntimeTenantContext(client: pg.PoolClient, companyId: string, source: "api" | "worker"): Promise<void> {
+  await client.query(
+    `SELECT set_config('r2studio.company_id', $1, true),
+            set_config('r2studio.principal_id', '', true),
+            set_config('r2studio.context_source', $2, true)`,
+    [companyId, source]
+  );
+}
+
+function isPostgresPermissionDenied(error: unknown): boolean {
+  return typeof error === "object"
+    && error !== null
+    && "code" in error
+    && (error as { code?: unknown }).code === "42501";
+}
+
+function quotePostgresIdentifier(value: string): string {
+  if (!/^[a-z_][a-z0-9_]{0,62}$/u.test(value)) throw new Error("통합 테스트 role identifier가 올바르지 않습니다.");
+  return `"${value}"`;
+}
+
+function databaseUrlForDatabase(connectionString: string, databaseName: string): string {
+  if (!/^[a-z_][a-z0-9_]{0,62}$/u.test(databaseName)) throw new Error("통합 테스트 database identifier가 올바르지 않습니다.");
+  const url = new URL(connectionString);
+  url.pathname = `/${databaseName}`;
+  return url.toString();
+}
+
+async function runBootstrapDatabaseRoles(input: {
+  adminDatabaseUrl: string;
+  apiDatabaseUrl: string;
+  bootstrapDatabaseUrl: string;
+  migratorDatabaseUrl: string;
+  workerDatabaseUrl: string;
+}): Promise<void> {
+  // control-plane candidate fixture는 `scripts/`를 verifier 대상에 복제하지 않는다.
+  // runtime integration에서만 CLI implementation을 불러와 ownership 전 preflight를 검증한다.
+  const specifier = "../scripts/" + "bootstrap-db-roles.js";
+  const module = await import(specifier) as {
+    bootstrapDatabaseRoles: (options: typeof input) => Promise<void>;
+  };
+  await module.bootstrapDatabaseRoles(input);
+}
+
+async function initializeSecurityDefinerDatabase(pool: pg.Pool): Promise<void> {
+  const [initialSql, seedSql] = await Promise.all([
+    readFile(initialMigrationSource, "utf8"),
+    readFile(baselineSeedSource, "utf8")
+  ]);
+  const client = await pool.connect();
+  let transactionOpen = false;
+  let schemaOwnerRoleSet = false;
+  try {
+    await client.query("SET ROLE r2studio_schema_owner");
+    schemaOwnerRoleSet = true;
+    await client.query("BEGIN");
+    transactionOpen = true;
+    await client.query(initialSql);
+    await client.query(seedSql);
+    await client.query("CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())");
+    await client.query("INSERT INTO schema_migrations (name) VALUES ('001_initial.sql')");
+    await client.query("COMMIT");
+    transactionOpen = false;
+  } catch (error: unknown) {
+    if (transactionOpen) await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    if (schemaOwnerRoleSet) await client.query("RESET ROLE");
+    client.release();
+  }
+}
+
+async function copyMigrationsThrough017(targetDirectory: string): Promise<void> {
+  await copyMigrationsThrough(targetDirectory, "017_legacy_security_definer_guard.sql");
+}
+
+async function copyMigrationsThrough018(targetDirectory: string): Promise<void> {
+  await copyMigrationsThrough(targetDirectory, "018_tenant_reference_integrity.sql");
+}
+
+async function copyMigrationsThrough(targetDirectory: string, lastMigrationName: string): Promise<void> {
+  const names = (await readdir(migrationSourceDirectory))
+    .filter((name) => name >= "002_" && name <= lastMigrationName)
+    .sort();
+  await Promise.all(names.map(async (name) => {
+    await copyFile(join(migrationSourceDirectory, name), join(targetDirectory, name));
+  }));
+}
+
+async function assertOnlyOwnerDefaultPrivileges(pool: pg.Pool): Promise<void> {
+  const result = await pool.query<{
+    grantable: boolean;
+    grantee: string;
+    owner: string;
+    privilege: string;
+    scope: string;
+    type: string;
+  }>(
+    `WITH owner_role AS (
+       SELECT role.oid, role.rolname
+       FROM pg_roles role
+       WHERE role.rolname IN ('r2studio_schema_owner', 'r2studio_auth_owner')
+     ),
+     default_kind(kind) AS (
+       VALUES ('r'::"char"), ('S'::"char"), ('f'::"char"), ('T'::"char"), ('n'::"char")
+     ),
+     global_acl AS (
+       SELECT owner_role.oid AS owner_oid,
+              owner_role.rolname AS owner_name,
+              '<global>'::TEXT AS scope_name,
+              default_kind.kind,
+              privilege.grantee,
+              privilege.privilege_type,
+              privilege.is_grantable
+       FROM owner_role
+       CROSS JOIN default_kind
+       LEFT JOIN pg_default_acl default_acl
+         ON default_acl.defaclrole = owner_role.oid
+        AND default_acl.defaclnamespace = 0
+        AND default_acl.defaclobjtype = default_kind.kind
+       CROSS JOIN LATERAL aclexplode(COALESCE(default_acl.defaclacl, acldefault(default_kind.kind, owner_role.oid))) privilege
+     ),
+     public_schema_acl AS (
+       SELECT owner_role.oid AS owner_oid,
+              owner_role.rolname AS owner_name,
+              namespace.nspname AS scope_name,
+              default_acl.defaclobjtype AS kind,
+              privilege.grantee,
+              privilege.privilege_type,
+              privilege.is_grantable
+       FROM pg_default_acl default_acl
+       JOIN owner_role ON owner_role.oid = default_acl.defaclrole
+       JOIN pg_namespace namespace ON namespace.oid = default_acl.defaclnamespace
+       CROSS JOIN LATERAL aclexplode(default_acl.defaclacl) privilege
+       WHERE namespace.nspname = 'public'
+     ),
+     effective_acl AS (
+       SELECT * FROM global_acl
+       UNION ALL
+       SELECT * FROM public_schema_acl
+     )
+     SELECT effective_acl.owner_name AS owner,
+            effective_acl.scope_name AS scope,
+            effective_acl.kind::TEXT AS type,
+            CASE
+              WHEN effective_acl.grantee = 0 THEN 'PUBLIC'
+              ELSE COALESCE(grantee_role.rolname, effective_acl.grantee::TEXT)
+            END AS grantee,
+            effective_acl.privilege_type AS privilege,
+            effective_acl.is_grantable AS grantable
+     FROM effective_acl
+     LEFT JOIN pg_roles grantee_role ON grantee_role.oid = effective_acl.grantee
+     WHERE effective_acl.grantee <> effective_acl.owner_oid
+        OR effective_acl.is_grantable
+     ORDER BY owner, scope, type, privilege`
+  );
+  assert.deepEqual(result.rows, []);
+}
+
+async function createLegacySecurityDefinerFunction(
+  pool: pg.Pool,
+  functionName: string,
+  foreignCompanyId: string,
+  explicitPublicExecute: boolean
+): Promise<void> {
+  const quotedFunctionName = quotePostgresIdentifier(functionName);
+  // schema owner의 altered default privilege는 새 routine의 NULL ACL을 만들지 않는다.
+  // legacy superuser-owned function은 PostgreSQL 기본 PUBLIC EXECUTE와 RLS bypass를 함께
+  // 재현하므로, bootstrap/migration/startup 모두가 막아야 하는 catalog drift를 만든다.
+  await pool.query(
+    `CREATE FUNCTION public.${quotedFunctionName}()
+     RETURNS UUID
+     LANGUAGE SQL
+     STABLE
+     SECURITY DEFINER
+     SET search_path = pg_catalog, public
+     AS $r2studio_legacy_definer$
+       SELECT company.id
+       FROM public.companies company
+       WHERE company.id = ${quoteSqlLiteral(foreignCompanyId)}::UUID
+     $r2studio_legacy_definer$`
+  );
+  if (explicitPublicExecute) {
+    await pool.query(`REVOKE ALL ON FUNCTION public.${quotedFunctionName}() FROM PUBLIC`);
+    await pool.query(`GRANT EXECUTE ON FUNCTION public.${quotedFunctionName}() TO PUBLIC`);
+  }
+}
+
+async function assertLegacySecurityDefinerAcls(
+  pool: pg.Pool,
+  defaultAclFunctionName: string,
+  explicitPublicAclFunctionName: string
+): Promise<void> {
+  const result = await pool.query<{
+    aclIsNull: boolean;
+    functionName: string;
+    publicExecute: boolean;
+  }>(
+    `SELECT routine.proname AS "functionName",
+            routine.proacl IS NULL AS "aclIsNull",
+            EXISTS (
+              SELECT 1
+              FROM aclexplode(COALESCE(routine.proacl, acldefault('f'::"char", routine.proowner))) privilege
+              WHERE privilege.grantee = 0
+                AND privilege.privilege_type = 'EXECUTE'
+            ) AS "publicExecute"
+     FROM pg_proc routine
+     JOIN pg_namespace namespace ON namespace.oid = routine.pronamespace
+     WHERE namespace.nspname = 'public'
+       AND routine.proname = ANY($1::name[])
+     ORDER BY "functionName"`,
+    [[defaultAclFunctionName, explicitPublicAclFunctionName]]
+  );
+  assert.deepEqual(result.rows, [
+    { functionName: defaultAclFunctionName, aclIsNull: true, publicExecute: true },
+    { functionName: explicitPublicAclFunctionName, aclIsNull: false, publicExecute: true }
+  ].sort((left, right) => left.functionName.localeCompare(right.functionName)));
+}
+
+async function assertExactAuthSecurityDefinerAcls(pool: pg.Pool): Promise<void> {
+  const result = await pool.query<{
+    aclIsNull: boolean;
+    executeGrantees: string[];
+    hasGrantOption: boolean;
+    identity: string;
+  }>(
+    `SELECT format('public.%s', routine.oid::regprocedure) AS identity,
+            routine.proacl IS NULL AS "aclIsNull",
+            COALESCE(
+              jsonb_agg(
+                CASE
+                  WHEN privilege.grantee = 0 THEN 'PUBLIC'
+                  ELSE COALESCE(grantee_role.rolname, privilege.grantee::TEXT)
+                END
+                ORDER BY CASE
+                  WHEN privilege.grantee = 0 THEN 'PUBLIC'
+                  ELSE COALESCE(grantee_role.rolname, privilege.grantee::TEXT)
+                END
+              ) FILTER (WHERE privilege.privilege_type = 'EXECUTE'),
+              '[]'::JSONB
+            ) AS "executeGrantees",
+            COALESCE(bool_or(privilege.is_grantable) FILTER (WHERE privilege.privilege_type = 'EXECUTE'), false) AS "hasGrantOption"
+     FROM pg_proc routine
+     JOIN pg_namespace namespace ON namespace.oid = routine.pronamespace
+     LEFT JOIN LATERAL aclexplode(COALESCE(routine.proacl, acldefault('f'::"char", routine.proowner))) privilege ON true
+     LEFT JOIN pg_roles grantee_role ON grantee_role.oid = privilege.grantee
+     WHERE namespace.nspname = 'public'
+       AND routine.oid = ANY(ARRAY[
+         to_regprocedure('public.r2studio_authenticate_access_token(text)'),
+         to_regprocedure('public.r2studio_authentication_ready(text)'),
+         to_regprocedure('public.r2studio_ensure_bootstrap_access_token(text,uuid,text,text,text,text,text)')
+       ])
+     GROUP BY routine.oid, routine.proacl
+     ORDER BY identity`
+  );
+  assert.deepEqual(result.rows, [
+    {
+      identity: "public.r2studio_authenticate_access_token(text)",
+      aclIsNull: false,
+      executeGrantees: ["r2studio_api", "r2studio_auth_owner"],
+      hasGrantOption: false
+    },
+    {
+      identity: "public.r2studio_authentication_ready(text)",
+      aclIsNull: false,
+      executeGrantees: ["r2studio_api", "r2studio_auth_owner"],
+      hasGrantOption: false
+    },
+    {
+      identity: "public.r2studio_ensure_bootstrap_access_token(text,uuid,text,text,text,text,text)",
+      aclIsNull: false,
+      executeGrantees: ["r2studio_auth_owner", "r2studio_bootstrap"],
+      hasGrantOption: false
+    }
+  ]);
+}
+
+async function grantPublicExecuteOnAuthSecurityDefiners(pool: pg.Pool): Promise<void> {
+  await pool.query("SET ROLE r2studio_auth_owner");
+  try {
+    await pool.query("GRANT EXECUTE ON FUNCTION public.r2studio_authenticate_access_token(TEXT), public.r2studio_authentication_ready(TEXT), public.r2studio_ensure_bootstrap_access_token(TEXT, UUID, TEXT, TEXT, TEXT, TEXT, TEXT) TO PUBLIC");
+  } finally {
+    await pool.query("RESET ROLE");
+  }
+}
+
+async function restoreAuthSecurityDefinerAcl(pool: pg.Pool): Promise<void> {
+  await pool.query("SET ROLE r2studio_auth_owner");
+  try {
+    await pool.query("REVOKE ALL ON FUNCTION public.r2studio_authenticate_access_token(TEXT), public.r2studio_authentication_ready(TEXT), public.r2studio_ensure_bootstrap_access_token(TEXT, UUID, TEXT, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC");
+    await pool.query("GRANT EXECUTE ON FUNCTION public.r2studio_authenticate_access_token(TEXT), public.r2studio_authentication_ready(TEXT) TO r2studio_api");
+    await pool.query("GRANT EXECUTE ON FUNCTION public.r2studio_ensure_bootstrap_access_token(TEXT, UUID, TEXT, TEXT, TEXT, TEXT, TEXT) TO r2studio_bootstrap");
+  } finally {
+    await pool.query("RESET ROLE");
+  }
 }
 
 async function createIntegrationIdentity(

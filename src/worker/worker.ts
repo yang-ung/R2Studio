@@ -1,9 +1,9 @@
 import type pg from "pg";
-import { COMPANY_ID, withTransaction } from "../server/db.js";
+import { COMPANY_ID, contextualDatabasePool, runWithDatabaseContext, withTransaction, type DatabasePool } from "../server/db.js";
 import { loadIssueExecutionContract, type ExecutionContract, type StoredExecutionContract } from "../server/issue-execution-contract.js";
 import { clearIssueReviewSource, loadIssueCriteria, loadPinnedReviewSource, persistVerificationBatch, pinIssueReviewSource, type PinnedReviewSource } from "../server/issue-verification.js";
 import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
-import { compilePrompt, selectWiki, type CheckpointContext, type WikiContext } from "./prompt.js";
+import { compilePrompt, selectWiki, type CheckpointContext, type SkillContext, type WikiContext } from "./prompt.js";
 import { createRunnerClientFromEnvironment, type IsolatedRunnerOperation, type RunnerClient } from "./runner-client.js";
 import { runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
 import { VERIFIER_REGISTRY_DIGEST, evaluateVerificationBatch, getVerifierDefinition, hasResolvedVerificationTarget, hasVerificationGeneration, isCompletePassingBatch, sameResolvedVerificationTarget, type IssueCriterionContract, type VerificationBatch } from "./verifiers.js";
@@ -141,14 +141,22 @@ class IssueLeaseLostError extends Error {
 }
 
 export class CompanyWorker {
+  private readonly pool: DatabasePool;
+
   public constructor(
-    private readonly pool: pg.Pool,
+    pool: DatabasePool,
     private readonly fallbackRuntime?: LlmRuntime,
     private readonly runnerClient: RunnerClient = createRunnerClientFromEnvironment(),
     private readonly trustedCandidateReceiptProvider?: TrustedCandidateReceiptProvider
-  ) {}
+  ) {
+    this.pool = contextualDatabasePool(pool);
+  }
 
   public async tick(): Promise<number> {
+    return runWithDatabaseContext({ companyId: COMPANY_ID, source: "worker" }, () => this.tickForCompany());
+  }
+
+  private async tickForCompany(): Promise<number> {
     const due = await this.pool.query<AgentRow>(
       `SELECT a.id, a.slug, a.name, a.role, a.system_prompt, a.allowed_actions, a.runtime_type AS "runtimeType", a.model,
               a.workspace_path AS "workspacePath", a.workspace_root_key AS "workspaceRootKey", a.workspace_relative_path AS "workspaceRelativePath", a.codex_home_path AS "codexHomePath", a.max_runtime_seconds AS "maxRuntimeSeconds",
@@ -787,7 +795,7 @@ export class CompanyWorker {
       this.pool.query<{ mission: string }>("SELECT mission FROM companies WHERE id = $1", [COMPANY_ID]),
       this.pool.query<WikiContext>("SELECT path, title, body_markdown AS \"bodyMarkdown\", scope, scope_ref AS \"scopeRef\", tags, authority, expires_at AS \"expiresAt\", updated_at AS \"updatedAt\" FROM wiki_pages WHERE company_id = $1 AND status = 'approved'", [COMPANY_ID]),
       this.pool.query<CheckpointContext>(checkpointKind === "issue" ? "SELECT summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1" : "SELECT summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM task_checkpoints WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1", [checkpointId]),
-      this.pool.query("SELECT s.slug, s.title, s.description, s.content_markdown AS \"contentMarkdown\" FROM skills s JOIN agent_skill_assignments asa ON asa.skill_id = s.id WHERE asa.agent_id = $1 AND asa.enabled = true AND s.status = 'approved' ORDER BY asa.required DESC, s.updated_at DESC", [agent.id])
+      this.pool.query<SkillContext>("SELECT s.slug, s.title, s.description, s.content_markdown AS \"contentMarkdown\" FROM skills s JOIN agent_skill_assignments asa ON asa.skill_id = s.id WHERE asa.agent_id = $1 AND asa.enabled = true AND s.status = 'approved' ORDER BY asa.required DESC, s.updated_at DESC", [agent.id])
     ]);
     const selectedWiki = selectWiki(wiki.rows, { departmentSlug: agent.department_slug, agentSlug: agent.slug, projectSlug: work.project_slug, taskText: [work.title, work.objective, work.next_action].join(" ") });
     const prompt = redactText(compilePrompt({ companyMission: company.rows[0]?.mission ?? "", agent: { name: agent.name, role: agent.role, systemPrompt: agent.system_prompt, departmentPolicy: agent.department_policy, allowedActions: agent.allowed_actions, allowedTools: executionAgent.allowedTools }, task: { title: work.title, objective: work.objective, nextAction: work.next_action, status: work.status }, checkpoint: checkpoint.rows[0], wiki: selectedWiki, skills: skills.rows }));

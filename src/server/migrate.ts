@@ -6,6 +6,7 @@ import { createPool } from "./db.js";
 
 const migrationsDirectory = fileURLToPath(new URL("../../db/migrations/", import.meta.url));
 export const MIGRATION_LOCK_KEY = 7_342_671;
+export const MIGRATION_SCHEMA_OWNER_ROLE = "r2studio_schema_owner";
 
 type MigrationLogger = (message: string) => void;
 type MigrationPool = Pick<pg.Pool, "connect">;
@@ -17,8 +18,17 @@ export async function applyMigrations(
 ): Promise<string[]> {
   const client = await pool.connect();
   let lockHeld = false;
+  let schemaOwnerRoleSet = false;
 
   try {
+    try {
+      // migrator login 자체는 object owner가 아니다. migration 동안에만 NOLOGIN schema
+      // owner를 명시적으로 assume해 runtime DSN과 DDL 권한을 분리한다.
+      await client.query(`SET ROLE ${MIGRATION_SCHEMA_OWNER_ROLE}`);
+      schemaOwnerRoleSet = true;
+    } catch (error: unknown) {
+      throw new Error("r2studio_schema_owner role을 assume하지 못했습니다. 기존 volume이면 먼저 npm run db:bootstrap-roles를 관리자 DSN으로 실행해야 합니다.", { cause: error });
+    }
     // Session advisory lock과 transaction은 반드시 같은 connection을 써야 동시 기동을 직렬화할 수 있다.
     await client.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_KEY]);
     lockHeld = true;
@@ -46,6 +56,7 @@ export async function applyMigrations(
     return applied;
   } finally {
     if (lockHeld) await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]);
+    if (schemaOwnerRoleSet) await client.query("RESET ROLE");
     client.release();
   }
 }

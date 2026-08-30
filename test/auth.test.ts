@@ -29,8 +29,19 @@ class FakeAuthenticationPool {
 
   public async query<T extends pg.QueryResultRow>(sql: string, values?: readonly unknown[]): Promise<pg.QueryResult<T>> {
     this.queries.push({ sql, values });
-    if (sql.includes("FROM api_access_tokens t")) return { rows: this.tokenRow ? [this.tokenRow as T] : [], rowCount: this.tokenRow ? 1 : 0, command: "SELECT", oid: 0, fields: [] };
-    if (sql.includes("FROM company_memberships")) return { rows: this.membershipRows as T[], rowCount: this.membershipRows.length, command: "SELECT", oid: 0, fields: [] };
+    if (sql.includes("r2studio_authenticate_access_token")) {
+      const rows = this.tokenRow
+        ? (this.membershipRows.length > 0
+          ? this.membershipRows.map((membership) => ({
+            ...this.tokenRow,
+            companyId: membership.companyId,
+            role: membership.role,
+            membershipStatus: membership.status
+          }))
+          : [{ ...this.tokenRow, companyId: null, role: null, membershipStatus: null }])
+        : [];
+      return { rows: rows as unknown as T[], rowCount: rows.length, command: "SELECT", oid: 0, fields: [] };
+    }
     throw new Error(`예상하지 못한 query: ${sql}`);
   }
 }
@@ -43,49 +54,35 @@ interface BootstrapFixture {
 
 class FakeBootstrapClient {
   public readonly queries: RecordedQuery[] = [];
-  public released = false;
 
   public constructor(private readonly fixture: BootstrapFixture = {}) {}
 
   public async query<T extends pg.QueryResultRow>(sql: string, values?: readonly unknown[]): Promise<pg.QueryResult<T>> {
     this.queries.push({ sql, values });
-    if (sql.includes("INSERT INTO auth_principals") || sql.includes("INSERT INTO company_memberships")) {
-      return { rows: [], rowCount: 1, command: "INSERT", oid: 0, fields: [] };
-    }
-    if (sql.includes("FROM auth_principals")) {
+    if (sql.includes("r2studio_ensure_bootstrap_access_token")) {
       const principal = this.fixture.principal ?? { id: "principal-1", displayName: "Bootstrap", status: "active" as const };
-      return { rows: [principal as unknown as T], rowCount: 1, command: "SELECT", oid: 0, fields: [] };
-    }
-    if (sql.includes("FROM company_memberships")) {
       const membership = this.fixture.membership ?? { companyId: "00000000-0000-4000-8000-000000000001", role: "owner" as const, status: "active" as const };
-      return { rows: [membership as unknown as T], rowCount: 1, command: "SELECT", oid: 0, fields: [] };
-    }
-    if (sql.includes("FROM api_access_tokens")) {
-      const token = this.fixture.token;
-      return { rows: token ? [token as unknown as T] : [], rowCount: token ? 1 : 0, command: "SELECT", oid: 0, fields: [] };
-    }
-    if (sql.includes("INSERT INTO api_access_tokens")) {
+      const token = this.fixture.token ?? { principalId: "principal-1", label: "bootstrap", status: "active" as const, expiresAt: null };
+      if (principal.status !== "active") throw new Error("R2STUDIO_BOOTSTRAP: 비활성화된 bootstrap principal은 자동으로 활성화할 수 없습니다.");
+      if (membership.status !== "active") throw new Error("R2STUDIO_BOOTSTRAP: 비활성화된 bootstrap membership은 자동으로 활성화할 수 없습니다.");
+      if (token.status !== "active") throw new Error("R2STUDIO_BOOTSTRAP: revoked 또는 만료된 bootstrap token은 자동으로 활성화할 수 없습니다.");
       return {
-        rows: [{ principalId: "principal-1", label: values?.[2], status: "active", expiresAt: null } as unknown as T],
+        rows: [{ principalId: principal.id, companyId: membership.companyId, role: membership.role, displayName: principal.displayName } as unknown as T],
         rowCount: 1,
-        command: "INSERT",
+        command: "SELECT",
         oid: 0,
         fields: []
       };
     }
-    return { rows: [], rowCount: 1, command: "UPDATE", oid: 0, fields: [] };
-  }
-
-  public release(): void {
-    this.released = true;
+    throw new Error(`예상하지 못한 query: ${sql}`);
   }
 }
 
 class FakeBootstrapPool {
   public constructor(public readonly client: FakeBootstrapClient) {}
 
-  public async connect(): Promise<pg.PoolClient> {
-    return this.client as unknown as pg.PoolClient;
+  public async query<T extends pg.QueryResultRow>(sql: string, values?: readonly unknown[]): Promise<pg.QueryResult<T>> {
+    return this.client.query<T>(sql, values);
   }
 }
 
@@ -129,7 +126,7 @@ test("인증은 활성 principal의 단일 활성 membership을 회사 헤더 �
   const authenticated = await authenticateRequest(asAuthenticationPool(pool), "Bearer test-token", undefined);
 
   assert.deepEqual(authenticated, { principalId: "principal-1", companyId: "company-1", role: "operator", displayName: "Ada" });
-  assert.equal(pool.queries.length, 2);
+  assert.equal(pool.queries.length, 1);
   assert.equal(pool.queries[0]?.values?.[0], hashAccessToken("test-token"));
   assert.equal(pool.queries.some((query) => query.values?.includes("test-token")), false);
 });
@@ -174,7 +171,7 @@ test("인증은 선택 회사의 disabled membership을 403으로 거부하고 �
   );
 });
 
-test("bootstrap token upsert는 token 원문 대신 SHA-256만 SQL에 전달하고 transaction을 정리한다", async () => {
+test("bootstrap은 제한된 DB 함수를 호출하며 token 원문 대신 SHA-256만 전달한다", async () => {
   const client = new FakeBootstrapClient();
   const pool = new FakeBootstrapPool(client);
   const options: BootstrapAccessTokenOptions = {
@@ -190,14 +187,10 @@ test("bootstrap token upsert는 token 원문 대신 SHA-256만 SQL에 전달하�
   const result = await ensureBootstrapAccessToken(pool, options);
 
   assert.deepEqual(result, { principalId: "principal-1", companyId: "00000000-0000-4000-8000-000000000001", role: "owner", displayName: "Bootstrap" });
-  assert.equal(client.released, true);
-  assert.equal(client.queries[0]?.sql, "BEGIN");
-  assert.equal(client.queries.at(-1)?.sql, "COMMIT");
+  assert.equal(client.queries.length, 1);
+  assert.match(client.queries[0]?.sql ?? "", /r2studio_ensure_bootstrap_access_token/u);
   assert.equal(client.queries.some((query) => query.values?.includes(options.token)), false);
   assert.equal(client.queries.some((query) => query.values?.includes(hashAccessToken(options.token))), true);
-  const tokenInsert = client.queries.findIndex((query) => query.sql.includes("INSERT INTO api_access_tokens"));
-  const tokenRotation = client.queries.findIndex((query) => query.sql.includes("UPDATE api_access_tokens"));
-  assert.ok(tokenInsert >= 0 && tokenRotation > tokenInsert);
 });
 
 test("bootstrap은 disabled principal 또는 membership을 재기동으로 활성화하지 않는다", async () => {
@@ -218,9 +211,8 @@ test("bootstrap은 disabled principal 또는 membership을 재기동으로 활�
     ensureBootstrapAccessToken(new FakeBootstrapPool(disabledPrincipalClient), options),
     (error: unknown) => error instanceof BootstrapAccessTokenError
   );
-  assert.equal(disabledPrincipalClient.queries.at(-1)?.sql, "ROLLBACK");
-  assert.equal(disabledPrincipalClient.queries.some((query) => query.sql.includes("SET status = 'active'")), false);
-  assert.equal(disabledPrincipalClient.queries.some((query) => query.sql.includes("company_memberships")), false);
+  assert.equal(disabledPrincipalClient.queries.length, 1);
+  assert.match(disabledPrincipalClient.queries[0]?.sql ?? "", /r2studio_ensure_bootstrap_access_token/u);
 
   const disabledMembershipClient = new FakeBootstrapClient({
     membership: { companyId: "00000000-0000-4000-8000-000000000001", role: "owner", status: "disabled" }
@@ -229,9 +221,8 @@ test("bootstrap은 disabled principal 또는 membership을 재기동으로 활�
     ensureBootstrapAccessToken(new FakeBootstrapPool(disabledMembershipClient), options),
     (error: unknown) => error instanceof BootstrapAccessTokenError
   );
-  assert.equal(disabledMembershipClient.queries.at(-1)?.sql, "ROLLBACK");
-  assert.equal(disabledMembershipClient.queries.some((query) => query.sql.includes("SET status = 'active'")), false);
-  assert.equal(disabledMembershipClient.queries.some((query) => query.sql.includes("api_access_tokens")), false);
+  assert.equal(disabledMembershipClient.queries.length, 1);
+  assert.match(disabledMembershipClient.queries[0]?.sql ?? "", /r2studio_ensure_bootstrap_access_token/u);
 });
 
 test("bootstrap은 revoked token을 재활성화하지 않고 활성 token만 rotation한다", async () => {
@@ -252,7 +243,6 @@ test("bootstrap은 revoked token을 재활성화하지 않고 활성 token만 ro
     ensureBootstrapAccessToken(new FakeBootstrapPool(revokedTokenClient), options),
     (error: unknown) => error instanceof BootstrapAccessTokenError
   );
-  assert.equal(revokedTokenClient.queries.at(-1)?.sql, "ROLLBACK");
-  assert.equal(revokedTokenClient.queries.some((query) => query.sql.includes("SET status = 'active'")), false);
-  assert.equal(revokedTokenClient.queries.some((query) => query.sql.includes("UPDATE api_access_tokens")), false);
+  assert.equal(revokedTokenClient.queries.length, 1);
+  assert.match(revokedTokenClient.queries[0]?.sql ?? "", /r2studio_ensure_bootstrap_access_token/u);
 });

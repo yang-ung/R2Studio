@@ -2,9 +2,9 @@
 
 ## 운영 전제
 
-현재 버전은 내부 운영 프로토타입이다. `/api/health`, `/api/ready`를 제외한 API는 Bearer token과 선택된 회사 membership을 요구하지만, 이 검사는 API process의 application level 경계다. command verifier Docker job baseline과 `candidate_required` no-fallback completion gate는 있어도 Worker service identity, PostgreSQL service role/RLS, OIDC, CORS/rate limit, live candidate producer/provider, candidate diff/review UI, source apply, 모든 적대적 Runtime의 physical runner isolation은 아직 없다. API와 PostgreSQL을 공용 인터넷에 노출하지 않는다. 실제 업무 전 [보안 모델](SECURITY.md)의 현재 제약을 확인한다.
+현재 버전은 내부 운영 프로토타입이다. API와 Worker는 서로 다른 non-owner PostgreSQL login role을 사용하며, tenant table에는 RLS와 tenant-qualified FK/derived-reference trigger가 적용된다. schema/auth owner의 global·public default ACL은 owner 외 grant 또는 grant option을 허용하지 않는다. API request는 인증된 company ID를 transaction-local context로 설정하고, Worker는 `session_user`에 매핑된 기본 회사만 접근한다. auth table은 runtime role에 직접 노출하지 않고 Security Definer 함수로만 읽거나 bootstrap한다. 그러나 API DB credential을 탈취한 주체가 임의 company context를 설정하는 것까지 막는 user-to-DB identity, 다중 회사 Worker dispatcher, OIDC, CORS/rate limit, live candidate producer/provider, 모든 적대적 Runtime의 physical isolation은 아직 없다. API와 PostgreSQL을 공용 인터넷에 노출하지 않는다. 실제 업무 전 [보안 모델](SECURITY.md)의 현재 제약을 확인한다.
 
-개발 Compose는 `R2STUDIO_POSTGRES_PORT`, `R2STUDIO_API_PORT`, `R2STUDIO_WEB_PORT`가 unset이면 PostgreSQL과 API를 각각 `127.0.0.1:5432`, `127.0.0.1:3001`에, Web을 `127.0.0.1:5174`에만 바인딩한다. 이 변수를 명시적으로 빈 값으로 설정하면 Docker가 해당 service의 임시 loopback host port를 배정한다. 이는 병렬 E2E/일회성 stack에 유용하지만 고정 URL을 잃으므로 `docker compose port <service> <container-port>`로 실제 endpoint를 확인해야 한다. 이는 원격 호스트의 직접 접속만 막는다. Compose 내부 서비스와 host의 local process는 여전히 PostgreSQL에 연결할 수 있고, 현재 `r2studio` DSN은 API/Worker와 공유되며 RLS가 없다. 따라서 직접 DB 접속은 company filter와 API RBAC를 우회할 수 있다.
+개발 Compose는 `R2STUDIO_POSTGRES_PORT`, `R2STUDIO_API_PORT`, `R2STUDIO_WEB_PORT`가 unset이면 PostgreSQL과 API를 각각 `127.0.0.1:5432`, `127.0.0.1:3001`에, Web을 `127.0.0.1:5174`에만 바인딩한다. 이 변수를 명시적으로 빈 값으로 설정하면 Docker가 해당 service의 임시 loopback host port를 배정한다. 이는 병렬 E2E/일회성 stack에 유용하지만 고정 URL을 잃으므로 `docker compose port <service> <container-port>`로 실제 endpoint를 확인해야 한다. `postgres` admin DSN은 Compose 내부 API/Worker에 전달하지 않는다. host의 admin 접속은 RLS를 우회할 수 있으므로 role provisioning·backup·복구에만 사용한다.
 
 ## 최초 기동
 
@@ -30,6 +30,8 @@ curl --fail http://127.0.0.1:5174
 
 Compose는 `R2STUDIO_AUTH_MODE`가 없을 때 `bootstrap` mode를 기본으로 쓴다. 이 mode에서 `R2STUDIO_BOOTSTRAP_TOKEN`은 필수이며 API 시작 시 존재하지 않는 local owner principal, membership, token만 만든다. 활성 bootstrap identity에서 값이 바뀌면 같은 bootstrap label의 이전 **활성** token만 revoke된다. `disabled` principal/membership, `revoked` 또는 만료된 현재 bootstrap token을 발견하면 재기동으로 복구하지 않고 API 시작을 중단한다. 이 상태는 권한 있는 DB 운영자가 incident 절차에 따라 명시적으로 처리해야 하며, 단순 재기동이나 환경변수 재적용은 복구 수단이 아니다. Web 대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 요청에 전송한다. owner는 Agent 정책에서 logical workspace를 지정하거나 기본 workspace로 전환할 수 있고, owner/operator는 Project 생성 때 logical workspace를 설정할 수 있다. 브라우저 session storage는 운영 token lifecycle이나 SSO를 대체하지 않는다.
 
+새 Compose volume의 순서는 `postgres(role/init) → migrate(r2studio_migrator) → bootstrap(r2studio_bootstrap) → api(r2studio_api)`이며, Worker는 migration 완료 뒤 `r2studio_worker`로 시작한다. API/Worker image는 DDL을 실행하지 않는다. `bootstrap`은 one-shot job이고 preprovisioned mode에서는 auth write 없이 종료한다.
+
 ## API readiness와 release revision
 
 직접 API process는 `R2STUDIO_AUTH_MODE=bootstrap | preprovisioned`가 없거나 유효하지 않으면 시작하지 않는다. Compose는 이 값이 없을 때 `bootstrap`을 주입하고, `R2STUDIO_AUTH_MODE=preprovisioned` override도 지원한다. `bootstrap`은 비어 있지 않은 단일 opaque `R2STUDIO_BOOTSTRAP_TOKEN`을 요구한다. `preprovisioned`는 bootstrap token을 비우거나 unset해야 하며, DB에 미리 만든 active access token·principal·membership을 사용한다. preprovisioned API는 시작할 수 있어도 usable 인증 주체가 없으면 `/api/ready`가 `503`이다.
@@ -53,7 +55,12 @@ Docker build의 `R2STUDIO_BUILD_REVISION`은 API·Worker·Web·trusted runner/ru
 
 | 변수 | 대상 | 기본/필수 | 설명 |
 |---|---|---|---|
-| `DATABASE_URL` | API/Worker/migrate | 필수 | PostgreSQL connection string |
+| `DATABASE_URL` | 각 실행 process | process별 필수 | 실제 접속 DSN. npm script는 아래 전용 DSN을 우선 선택한다. admin DSN을 API/Worker에 넣지 않는다. |
+| `R2STUDIO_DATABASE_ADMIN_URL` | `db:bootstrap-roles` | 기존 volume 전환 시 필수 | break-glass superuser DSN. role 생성·public application object ownership 전환·복구에만 사용하며 runtime container에 주입하지 않는다. 불명 membership/direct ACL과 명시 default-ACL drift는 자동 회수하지 않고 bootstrap·016·019·startup assertion이 fail-closed하므로, 운영자 승인된 명시적 권한 회수에만 사용한다. |
+| `R2STUDIO_MIGRATOR_DATABASE_URL` | `db:initialize`, `db:migrate`, `db:seed`, Compose migrate | 필수 | `r2studio_migrator` login DSN. migration 동안에만 `r2studio_schema_owner`를 `SET ROLE`한다. |
+| `R2STUDIO_API_DATABASE_URL` | API, integration verifier | 필수 | `r2studio_api` login DSN. table owner, superuser, BYPASSRLS, auth table direct grant가 아니어야 한다. |
+| `R2STUDIO_WORKER_DATABASE_URL` | Worker, integration verifier | 필수 | `r2studio_worker` login DSN. service identity mapping이 허용한 기본 회사만 RLS로 접근한다. |
+| `R2STUDIO_BOOTSTRAP_DATABASE_URL` | `auth:bootstrap`, Compose bootstrap | bootstrap mode에서 필수 | `r2studio_bootstrap` one-shot login DSN. bootstrap Security Definer 함수만 실행한다. |
 | `PORT` | API | `3001` | HTTP port |
 | `R2STUDIO_POSTGRES_PORT` | PostgreSQL Compose host | unset 시 `5432` | loopback host port. 명시적 빈 값이면 Docker가 임시 host port를 배정하므로 고정 DSN 대신 `docker compose port postgres 5432`로 확인한다. |
 | `R2STUDIO_API_PORT` | API Compose host | unset 시 `3001` | loopback host port. 명시적 빈 값이면 Docker가 임시 host port를 배정하므로 `docker compose port api 3001`로 확인한다. |
@@ -146,7 +153,7 @@ P0-4a/4b.0는 runner의 `/runner-candidates` named volume에 pinned stage genera
 
 현재 Docker job은 execution entrypoint와 좁은 control-plane profile을 고정한다. `npm.typecheck.v1`은 candidate `tsconfig` 없이 생성한 compiler config와 baked suite를, `npm.build.v1`은 candidate Vite config 없이 image-owned config·고정 entry와 baked suite를 사용한다. `npm.test.v1`은 suite 뒤 candidate test corpus를 실행하므로 lifecycle script는 우회할 수 없지만 후보 assertion의 강도·기능 coverage는 독립 보증하지 않는다. profile은 필수 파일·source root·허용 확장자, HTML shell 및 현재 verifier registry/Worker verifier reference만 좁게 보장한다. same-repository Compose build는 `self_hosted_untrusted`이며 signed external image, OCI image digest/attestation, 더 넓은 evaluator suite가 구현되기 전에는 독립 evaluator로 운영하지 않는다.
 
-현재 Compose의 Worker에는 `projects/default`와 `runtime/agents` mount가 없다. raw source는 `runner-stage`만 읽고 runner에는 sanitized read-only generation volume만 전달된다. Builder→Reviewer exact target/generation/fingerprint/local image ID pin과 command verifier의 Docker job baseline은 구현됐지만, VM backend, per-agent volume, immutable/WORM evidence store, source descriptor TOCTOU 방어, RLS, live candidate provider/writer를 대신하지는 않는다.
+현재 Compose의 Worker에는 `projects/default`와 `runtime/agents` mount가 없다. raw source는 `runner-stage`만 읽고 runner에는 sanitized read-only generation volume만 전달된다. Builder→Reviewer exact target/generation/fingerprint/local image ID pin, command verifier Docker job baseline, runtime DB role/RLS는 구현됐지만, VM backend, per-agent volume, immutable/WORM evidence store, source descriptor TOCTOU 방어, user-to-DB identity, live candidate provider/writer를 대신하지는 않는다.
 
 ### Runner actual E2E
 
@@ -160,9 +167,9 @@ npm run test:e2e:runner
 
 ### Compose API readiness E2E
 
-`npm run test:e2e:compose-ready`는 호출자의 `.env`와 credential을 쓰지 않고, 임시 env file·고유 Compose project·임시 loopback port·무작위 bootstrap token·고유 build revision으로 PostgreSQL, API, Worker, Web을 새로 build/recreate한다. `/api/ready`의 migration/auth/revision response, 공개 `/api/health`, Bearer가 필요한 API session, Web proxy의 `/api/ready`, API/Worker/Web OCI revision label, Worker container가 실행 중인지를 검사하고 test-only container/volume/local image cleanup을 수행한다. 성공한 readiness JSON은 `.r2studio/compose-readiness-e2e/`에, 실패 원인과 Compose log는 같은 경로에 남긴다.
+`npm run test:e2e:compose-ready`는 호출자의 `.env`와 credential을 쓰지 않고, 임시 env file·고유 Compose project·임시 loopback port·무작위 bootstrap token·고유 build revision으로 role 분리 PostgreSQL, migrate, bootstrap, API, Worker, Web을 새로 build/recreate한다. `/api/ready`의 migration/auth/revision response, 공개 `/api/health`, Bearer가 필요한 API session, Web proxy의 `/api/ready`, API/Worker/Web OCI revision label, Worker container가 실행 중인지를 검사하고 test-only container/volume/local image cleanup을 수행한다. 성공한 readiness JSON은 `.r2studio/compose-readiness-e2e/`에, 실패 원인과 Compose log는 같은 경로에 남긴다.
 
-이 E2E의 Worker 확인은 process가 실행 중인 smoke일 뿐 scheduler progress·Runtime·runner health를 검증하지 않는다. runner profile은 시작하지 않으며 API `/api/ready`의 조건에도 포함되지 않는다. GitHub Actions `quality-and-runner-e2e`는 runner E2E 다음에 이 readiness E2E를 필수 실행하고, 실패 시 `.r2studio/compose-readiness-e2e/`를 별도 artifact로 업로드한다. 이어 별도 PostgreSQL service에서 preprovisioned API의 migrate→seed→health→integration 순서를 실행한다.
+이 E2E의 Worker 확인은 process가 실행 중인 smoke일 뿐 scheduler progress·Runtime·runner health를 검증하지 않는다. runner profile은 시작하지 않으며 API `/api/ready`의 조건에도 포함되지 않는다. GitHub Actions `quality-and-runner-e2e`는 runner E2E 다음에 이 readiness E2E를 필수 실행하고, 실패 시 `.r2studio/compose-readiness-e2e/`를 별도 artifact로 업로드한다. 이어 빈 PostgreSQL service에서 role bootstrap→fresh initialize→migrate→tenant reference live regression→one-shot auth bootstrap→preprovisioned API→two-tenant RLS integration을 실행한다.
 
 ### HTTP JSON
 
@@ -202,23 +209,53 @@ DB migration, scheduler, 상태 저장 흐름 확인 전용이다. 실제 산출
 - 새 Wiki 지식과 Skill: 사람 승인
 - 외부 메시지, 배포, 결제, 삭제: 사람 승인
 - Runtime의 완료 요청: 최대 `in_review`
-- Issue `done`: Builder PASS batch와 source run pin → Builder original logical workspace·generation·workspace fingerprint의 Reviewer 재실행 PASS batch → 같은 회사의 인증된 `owner` 또는 `reviewer` review action 순서로 확정. legacy/무효 pin이면 Reviewer는 `review_generation_pin_missing`으로 `blocked`, approve는 `409`이다. 이 권한 검사는 application level이며 DB service role/RLS가 아니다.
+- Issue `done`: Builder PASS batch와 source run pin → Builder original logical workspace·generation·workspace fingerprint의 Reviewer 재실행 PASS batch → 같은 회사의 인증된 `owner` 또는 `reviewer` review action 순서로 확정. legacy/무효 pin이면 Reviewer는 `review_generation_pin_missing`으로 `blocked`, approve는 `409`이다. endpoint role 검사는 application level이고, DB tenant row boundary와 direct auth-table 차단은 별도 role/RLS 경계가 적용된다.
 - Goal `achieved`: 모든 Issue `done`과 work product 존재 필요
 - confidence 0.8 미만 또는 evidence 없는 기억: 자동 폐기
 
 ## 배포와 마이그레이션
 
-API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migration은 하나의 DB session에서 advisory lock을 유지하고 파일별 transaction으로 순차 적용된다. `009_issue_verifier_registry.sql`은 기존 Issue의 `acceptance_criteria`가 문자열 배열인지 preflight한다. 비문자 JSON 원소가 있으면 자동 변환하지 않고 migration을 중단하므로, 배포 전에 해당 legacy Issue를 명시적으로 정리해야 한다. `010_issue_execution_contract.sql`은 기존 Issue에 계약을 추측해 backfill하지 않는다. `011_auth_identity.sql`은 principal·membership·token hash와 human actor audit column을 추가한다. `012_workspace_references.sql`은 Agent/Project에 logical workspace 열을 추가한다. `013_verification_generation_pin.sql`은 verification run generation·original logical workspace provenance와 Issue review-source pointer를 추가하지만 기존 run/`in_review`에 값을 추측해 채우지 않는다. 따라서 legacy `in_review`는 Reviewer checkout에서 fail-closed로 `blocked`되며 Builder를 새로 실행해야 한다. `015_execution_contract_delivery_mode.sql`은 nullable `delivery_mode`를 추가하고 기존 v1 row의 SHA-256·heartbeat·verification evidence를 다시 쓰지 않는다. `NULL` row는 loader가 field 없는 v1 canonical form으로 검증하며 API/UI는 후보 요구 미기록으로 표시한다. raw legacy `workspace_path`만 남은 row는 Runtime에서 fail-closed지만, owner는 `PATCH /api/agents/:id/policy` 또는 대시보드 Agent 정책에서 logical reference나 기본 workspace로 전환할 수 있다. P0-3b에서 migrator/API/Worker DB role을 분리하면 이 start-time migration topology도 one-shot migration service로 바꿔야 한다.
+API와 Worker image는 migration을 실행하지 않는다. `r2studio_migrator`만 one-shot `npm run db:migrate`로 `r2studio_schema_owner`를 일시 assume하고, advisory lock과 파일별 transaction으로 순차 적용한다. `016_runtime_roles_rls.sql`은 role 존재·least-privilege 속성·정확한 membership topology와 public application object direct ACL을 먼저 preflight하고, auth helper owner 전환 뒤에는 auth owner로 `PUBLIC EXECUTE`를 회수해 정확한 API/bootstrap grant만 준다. `017_legacy_security_definer_guard.sql`은 초기 `016`이 남긴 세 auth helper ACL만 같은 방식으로 수복한 뒤 `proacl IS NULL`의 기본 `PUBLIC EXECUTE`를 포함해 extension member를 포함한 allowlist 밖 public-schema `SECURITY DEFINER` routine, expected function의 owner·누락/과다 EXECUTE ACL drift를 중단한다. `018_tenant_reference_integrity.sql`은 tenant-scoped FK 전반의 현재 company 불일치를 먼저 검사한 뒤 direct relation을 `(company_id, id)` FK로 바꾸고, `company_id` 없는 derived relation에는 same-company trigger를 설치한다. 불일치가 하나라도 있으면 018은 marker나 constraint/trigger를 남기지 않으며 자동 수리하지 않는다. 이 preflight들은 알려진 017 auth ACL repair를 제외하고 기존 grant/function/data를 자동 revoke·rewrite하지 않는다. schema owner는 RLS bypass가 가능한 maintenance owner이므로 runtime DSN으로 쓰면 안 된다. `FORCE ROW LEVEL SECURITY`는 future maintenance/backfill 절차를 설계하기 전까지 의도적으로 적용하지 않았다.
+
+`019_default_privilege_guard.sql`은 `016`의 `IN SCHEMA public` default revoke가 global function `PUBLIC EXECUTE` default를 상쇄하지 못한 문제를 보완한다. schema/auth owner의 global·public default ACL에 owner 외 grant 또는 grant option이 있으면 migration은 marker를 남기지 않고 rollback한다. `019`은 기존 명시 default-ACL drift를 추정해 revoke하지 않는다. 운영자는 API/Worker를 멈추고 backup 복구 가능성을 확인한 뒤 오류에 나온 `ALTER DEFAULT PRIVILEGES` grant를 명시적으로 회수해야 한다. fresh init과 `db:bootstrap-roles`는 신규·암묵 PostgreSQL 기본값에 대해서만 두 owner의 global PUBLIC default를 revoke하며, API·Worker·bootstrap startup assertion은 effective default ACL drift를 다시 차단한다.
+
+`018`은 unique/FK 검증과 기존 FK 교체 동안 관련 table lock을 취한다. 기존 volume에는 API/Worker를 멈추고 backup 복구를 확인한 maintenance window에서 적용한다. preflight 오류가 나면 오류에 나온 child/parent reference를 운영자가 명시적으로 같은 company로 수리하거나 관계를 제거한 뒤 다시 실행한다. `company_id`는 migration 뒤 일반 update로 이동할 수 없으며, tenant 이동은 승인된 export/import 또는 break-glass 데이터 수리 절차로 별도 설계해야 한다. 실제 PostgreSQL regression은 admin/API DSN을 명시한 아래 명령으로 실행한다.
+
+```bash
+export R2STUDIO_TENANT_INTEGRITY_DATABASE_URL='postgresql://<admin>:<password>@<host>:5432/r2studio'
+export R2STUDIO_TENANT_INTEGRITY_API_DATABASE_URL='postgresql://r2studio_api:<password>@<host>:5432/r2studio'
+npm run test:tenant-reference-integrity
+```
+
+fresh DB는 `npm run db:initialize`로 `001_initial.sql`과 baseline seed를 하나의 transaction으로 설치한 뒤 `npm run db:migrate`를 실행한다. historical `002` migration이 seed 회사와 Agent를 전제하므로 fresh DB에서 migrate만 먼저 실행하면 안 된다. Compose init은 같은 순서를 init script로 수행한다. 기존 DB에서는 `db:initialize`를 실행하지 않는다.
+
+## PostgreSQL role 전환
+
+기존 shared `r2studio` volume을 전환하는 작업은 배포 중 실행하지 않는다. API와 Worker를 중지하고, 복구를 실제로 확인한 backup을 만든 maintenance window에서 아래 절차를 수행한다. 이 전환은 자동 권한 정리 기능이 아니라 fail-closed preflight와 운영자 승인 remediation의 조합이다.
+
+```bash
+export R2STUDIO_DATABASE_ADMIN_URL='postgresql://<break-glass-admin>:<password>@<host>:5432/r2studio'
+export R2STUDIO_MIGRATOR_DATABASE_URL='postgresql://r2studio_migrator:<password>@<host>:5432/r2studio'
+export R2STUDIO_API_DATABASE_URL='postgresql://r2studio_api:<password>@<host>:5432/r2studio'
+export R2STUDIO_WORKER_DATABASE_URL='postgresql://r2studio_worker:<password>@<host>:5432/r2studio'
+export R2STUDIO_BOOTSTRAP_DATABASE_URL='postgresql://r2studio_bootstrap:<password>@<host>:5432/r2studio'
+npm run db:bootstrap-roles
+DATABASE_URL="$R2STUDIO_MIGRATOR_DATABASE_URL" npm run db:migrate
+DATABASE_URL="$R2STUDIO_BOOTSTRAP_DATABASE_URL" R2STUDIO_AUTH_MODE=bootstrap R2STUDIO_BOOTSTRAP_TOKEN='<new token>' npm run auth:bootstrap
+```
+
+`db:bootstrap-roles`는 ownership 변경 전에 여섯 R2Studio role의 속성, 허용 role membership topology, runtime direct ACL, global·public default ACL과 extension member를 포함한 allowlist 밖 public-schema `SECURITY DEFINER` routine을 검사하고 불명 edge/grant/function/default privilege이면 중단한다. 필요한 topology는 `r2studio_auth_owner → r2studio_schema_owner → r2studio_migrator` 두 edge뿐이며, 각각 `admin=false`, `inherit=false`, `set=true`여야 한다. bootstrap은 새 owner의 암묵 global PostgreSQL default만 표준 owner-only baseline으로 바꾸며, 명시 default ACL은 ownership 변경 전에 fail-closed한다. `016`은 migration 직전에 public application object의 direct ACL을, `017`은 알려진 초기 auth helper PUBLIC ACL만 수복한 뒤 expected Security Definer owner·누락/과다 EXECUTE ACL과 legacy/custom definer를 다시 검사한다. `019`은 migration 시 global·public default ACL을 같은 owner-only 규약으로 다시 검사한다. 이 단계들은 그 알려진 repair 외 불명 membership/direct ACL/function/default privilege를 자동 revoke·rewrite하지 않는다. bootstrap은 public application schema의 table/sequence/type/non-extension function ownership만 `r2studio_schema_owner`로 옮기며 PostgreSQL catalog 또는 extension member를 `REASSIGN OWNED`하지 않는다. 기존 bootstrap superuser를 API/Worker DSN으로 재사용하지 말고, 더 이상 쓰지 않는 legacy login은 조직의 break-glass 정책에 맞춰 폐기·회전·격리한다. rollback은 backup restore와 이전 image/DSN 복구이며, role ownership을 부분적으로 되돌리는 자동 명령은 제공하지 않는다.
 
 운영 절차:
 
-1. DB backup과 복구 가능 여부를 확인한다.
-2. 새 image의 migration SQL과 lock 영향을 검토한다.
-3. staging에서 migration 및 통합 테스트를 실행한다.
-4. Worker를 중지해 새 실행 유입을 막는다.
-5. API/Worker를 배포하고 `/api/health`와 `/api/ready`를 각각 확인한다. API ready는 Worker readiness가 아니므로 Worker run/lease 및 runner preflight는 별도로 점검한다.
-6. 대표 Issue를 deterministic 또는 제한된 실제 Runtime으로 실행한다.
-7. 오류율, lock, 비용 예약, checkpoint를 확인한다.
+1. API와 Worker를 중지하고 DB backup과 복구 가능 여부를 확인한다.
+2. 새 image의 migration SQL·lock 영향과 기존 role/membership/direct ACL/Security Definer inventory를 검토한다.
+3. break-glass DSN으로 `db:bootstrap-roles`를 실행한다. topology, ACL, default privilege 또는 Security Definer 오류가 나면 재시도하거나 자동 revoke를 기대하지 말고, 해당 edge/grant/function/default의 소유·영향을 검토한 뒤 승인된 maintenance action으로 명시 회수하거나 legacy function을 `SECURITY INVOKER`로 전환·제거한다.
+4. migrator DSN으로 현재 migration 집합까지 적용한다. 새 pre-`016` 상태에서 `016` direct-ACL preflight가 실패하면 파일 단위 transaction이 rollback되므로 `016_runtime_roles_rls.sql` marker와 `r2studio_worker_service_identities` table이 남지 않아야 한다. `017`은 알려진 초기 auth helper PUBLIC ACL만 수복하고, unknown definer 또는 그 밖의 expected function ACL drift가 있으면 자신의 marker를 남기지 않는다. `019`은 owner 외 grant 또는 grant option default ACL이 있으면 marker 없이 rollback하며, 운영자가 해당 `ALTER DEFAULT PRIVILEGES` grant를 명시적으로 회수한 뒤에만 재시도한다. 승인된 remediation 뒤에만 다시 실행한다.
+5. legacy shared/superuser credential이 API/Worker/runtime DSN에 남지 않았는지 확인하고, 폐기·회전·격리 또는 남은 break-glass 예외를 승인·기록한다. break-glass identity는 RLS runtime 경계 밖이다.
+6. staging에서 migration 및 통합 테스트를 실행한다.
+7. API/Worker를 전용 runtime DSN으로 배포하고 `/api/health`와 `/api/ready`를 각각 확인한다. API ready는 Worker readiness가 아니므로 Worker run/lease 및 runner preflight는 별도로 점검한다.
+8. 대표 Issue를 deterministic 또는 제한된 실제 Runtime으로 실행한 뒤 오류율, lock, 비용 예약, checkpoint를 확인한다.
 
 자동 down migration은 없다. destructive migration은 별도의 수동 rollback SQL과 복구 시점을 반드시 갖는다.
 
@@ -227,7 +264,7 @@ API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migratio
 현재 자동 backup은 제공하지 않는다. 개발 DB의 수동 예시:
 
 ```bash
-docker compose exec -T postgres pg_dump -U r2studio -d r2studio -Fc > r2studio.dump
+docker compose exec -T postgres pg_dump -U postgres -d r2studio -Fc > r2studio.dump
 ```
 
 복구는 빈 DB에서 수행하고 기존 데이터를 덮어쓰지 않는다. 운영에서는 암호화, 외부 저장소, PITR, 보존 기간, 정기 restore test를 별도로 구성해야 한다.
@@ -280,7 +317,7 @@ preflight blocker는 heartbeat run과 Runtime 비용을 만들지 않는다. 같
 ### DB 연결 실패
 
 - `docker compose ps`와 PostgreSQL healthcheck를 확인한다.
-- `DATABASE_URL`, DNS, credential, connection 수를 확인한다.
+- 해당 process의 `DATABASE_URL`과 `R2STUDIO_*_DATABASE_URL`, DNS, credential, connection 수를 확인한다. API는 `r2studio_api`, Worker는 `r2studio_worker`, migration은 `r2studio_migrator`여야 한다.
 - Worker는 유휴 PostgreSQL connection의 error event를 기록하고 다음 single-flight tick에서 pool이 만든 새 connection으로 재시도한다. Compose Worker는 `unless-stopped` restart policy를 사용한다. 실제 DB restart 뒤 `worker`가 계속 `Up`인지 확인한다.
 - 현재 Worker readiness endpoint, durable Worker instance record, Runtime abort, stale lease recovery는 없다. DB 장기 장애나 shutdown timeout 뒤에는 Issue lease/run을 사람이 점검하고 P1 recovery 절차를 적용한다.
 - 실패한 Runtime 결과로 업무 상태를 수동 완료 처리하지 않는다.
@@ -299,8 +336,8 @@ npm run test:e2e:compose-ready
 npm run test:integration
 ```
 
-통합 테스트 skip은 검증 완료가 아니다. 결과와 알려진 제한을 Issue checkpoint에 남긴다.
+통합 테스트 skip은 검증 완료가 아니다. 결과와 알려진 제한을 Issue checkpoint에 남긴다. 2026-08-31 P0-3b DB role hardening slice의 isolated PostgreSQL/API `npm run test:integration`은 30/30 pass, skip 0으로 topology/direct ACL negative case, 새 pre-`016` DB의 `016` marker·service identity table rollback, auth helper ACL fresh/upgrade regression, unknown public `SECURITY DEFINER` rejection, `018` tenant-reference integrity, `019` default-ACL migration rollback·runtime drift 차단을 확인했다. 이 수치는 integration slice 결과이며 전체 quality/runner E2E gate 완료를 뜻하지 않는다.
 
-GitHub Actions는 개발 DB를 재사용하지 않는다. PostgreSQL service를 기동한 뒤 preprovisioned API로 `npm run db:migrate`, `npm run db:seed`, API health probe와 `/api/ready` 통합 assertion, `npm run test:integration`을 순서대로 실행하고, 실패 시 API log를 artifact로 보존한다. `db:seed`는 `db/seed.sql`을 하나의 transaction으로 적용하므로 CI의 빈 database에서만 사용한다.
+GitHub Actions는 개발 DB를 재사용하지 않는다. 빈 PostgreSQL service에서 `db:bootstrap-roles`, `db:initialize`, `db:migrate`, admin/API DSN을 명시한 `test:tenant-reference-integrity`, one-shot `auth:bootstrap`, preprovisioned API health/`/api/ready`, `test:integration`을 순서대로 실행하고 실패 시 API log를 artifact로 보존한다. `test:integration`에는 `019` default-ACL drift/rollback 회귀도 포함된다. `db:initialize`는 fresh database 전용이고, 기존 volume에는 실행하지 않는다. CI fresh DB 경로는 legacy volume의 권한 회수를 대행하지 않으므로 기존 volume은 위 maintenance 절차와 승인 기록이 별도로 필요하다.
 
 장기 자율 실행의 정지 조건과 운영 지표는 [루프 엔지니어링](LOOP_ENGINEERING.md)을 따른다.
