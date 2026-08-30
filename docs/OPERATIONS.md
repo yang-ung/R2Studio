@@ -398,7 +398,7 @@ npm run test:e2e:compose-ready
 npm run test:integration
 ```
 
-통합 테스트 skip은 검증 완료가 아니다. 결과와 알려진 제한을 Issue checkpoint에 남긴다. 2026-08-31 isolated PostgreSQL/API `npm run test:integration`은 31/31 pass, skip 0으로 topology/direct ACL negative case, 새 pre-`016` DB의 marker rollback, auth helper ACL fresh/upgrade regression, unknown public `SECURITY DEFINER` rejection, `018` tenant-reference integrity, `019` default-ACL drift, `020` checksum transition과 `021` foreign bootstrap binding 거부를 확인했다. 이 수치는 integration slice 결과이며 전체 quality/runner E2E gate 완료를 뜻하지 않는다.
+통합 테스트 skip은 검증 완료가 아니다. 결과와 알려진 제한을 Issue checkpoint에 남긴다. 2026-08-31 isolated PostgreSQL/API `npm run test:integration`은 33/33 pass, skip 0으로 topology/direct ACL negative case, 새 pre-`016` DB의 marker rollback, auth helper ACL fresh/upgrade regression, unknown public `SECURITY DEFINER` rejection, `018` tenant-reference integrity, `019` default-ACL drift, `020` checksum transition, `021` foreign bootstrap binding 거부, 만료 `started` run recovery, dependency cycle·동시 반대 edge 및 `in_review`/`done` dependency 거부를 확인했다. 이 수치는 integration slice 결과이며 전체 quality/runner E2E gate 완료를 뜻하지 않는다.
 
 GitHub Actions는 개발 DB를 재사용하지 않는다. 빈 PostgreSQL service에서 `db:bootstrap-roles`, `db:initialize`, `db:migrate`, admin/API DSN을 명시한 `test:tenant-reference-integrity`, one-shot `auth:bootstrap`, preprovisioned API health/`/api/ready`, `test:integration`을 순서대로 실행하고 실패 시 API log를 artifact로 보존한다. `test:integration`에는 `019` default-ACL drift/rollback, `020` checksum transition/rollback, `021` binding의 foreign bootstrap 거부 회귀가 포함된다. `db:initialize`는 fresh database 전용이고, 기존 volume에는 실행하지 않는다. CI fresh DB 경로는 legacy volume의 권한 회수를 대행하지 않으므로 기존 volume은 위 maintenance 절차와 승인 기록이 별도로 필요하다.
 

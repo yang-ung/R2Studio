@@ -316,7 +316,7 @@ rollback:
 - `WorkerScheduler`는 같은 process의 heartbeat tick을 단일 in-flight로 직렬화하고, transient tick 오류가 다음 interval을 멈추게 하지 않는다.
 - PostgreSQL pool의 유휴 연결 오류를 process-level listener에서 redaction과 함께 기록한다. Compose Worker는 `init`, `restart: unless-stopped`, 2분 stop grace를 사용하고 SIGTERM/SIGINT에서 새 tick을 중단한 뒤 현재 tick을 bounded drain한다.
 - API의 business mutation과 audit/activity event를 하나의 DB transaction으로 묶었다. 강제 audit/activity insert 실패 시 Goal, Issue/criteria/contract, Approval 상태 변경이 함께 rollback되는 회귀 테스트를 추가했다.
-- signal-safe shutdown의 Runtime abort 경계, stale lease 회수, durable readiness/healthcheck, error fingerprint/backoff/dead-letter/pause/resume/cancel은 아직 구현하지 않는다.
+- signal-safe shutdown의 Runtime abort 경계, durable instance recovery, fingerprint 기반 automatic backoff/dead-letter/pause/resume/cancel은 아직 구현하지 않는다. 반면 만료·대체된 `started` run의 stale lease recovery, scheduler-aware Worker `/ready`, 오류 class/fingerprint 저장은 구현·통합 검증했다.
 - Issue별 iteration/failure/error fingerprint/backoff/dead-letter/pause/resume/cancel을 추가한다.
 - Legacy Task를 Issue로 migrate하고 memory proposal에 Issue provenance를 기록한다.
 - GitHub Actions의 PostgreSQL service/API를 사용한 격리 integration slice를 유지하고, 별도 test Compose project/database가 필요해지면 확장한다.
@@ -333,6 +333,8 @@ rollback:
 - `test/worker-scheduler.test.ts`는 overlap 억제, drain 성공·timeout, transient failure 뒤 다음 tick, env 값 검증, pool error listener 등록을 확인한다.
 - running Worker에서 PostgreSQL을 재시작했을 때 `57P01` idle-client 오류가 기록됐고 다음 scheduler 주기 뒤 Worker container가 실행 상태를 유지했다. 검증 중 Agent를 일시 pause하고 종료 뒤 원래 state/timestamp로 복원했다.
 - `npm run test:integration`은 activity/audit insert를 강제로 실패시키는 DB trigger에서 business row가 rollback되는 세 경로를 포함한다.
+- Worker startup tick은 lease가 없거나 만료된 `started` run만 `superseded`와 `lease_expired_recovered` fingerprint로 전환하고, 유효한 실행 lease·Runtime에는 개입하지 않는 PostgreSQL 통합 회귀를 통과했다. `/ready`는 runner preflight·scheduler 시작·마지막 tick 성공 후에만 `200`을 반환하며 실패 뒤 다음 성공 전까지 내려간다.
+- dependency writer는 회사 단위 transaction lock과 재귀 reachability 검사로 cycle을 차단한다. PostgreSQL/API 회귀는 A→B→C 뒤 C→A 거부, 동시에 요청한 A→B/B→A 중 정확히 하나만 저장, `in_review`·`done` 대상의 신규 blocker 거부를 확인한다.
 - 검증 종료 뒤 실제 Codex 작업이 재개되지 않도록 Worker container는 의도적으로 정지했다. 이는 Worker의 readiness 또는 runtime abort 보장이 아니다.
 
 ### P2 — 관측성, benchmark, 운영 확장
