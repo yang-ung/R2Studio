@@ -9,6 +9,7 @@ import test, { after, before } from "node:test";
 import { hashAccessToken, type CompanyMembershipRole } from "../src/server/auth.js";
 import { createApp } from "../src/server/app.js";
 import { revokeBootstrapAccessTokens, rotateBootstrapAccessToken } from "../src/server/bootstrap-binding.js";
+import { manageBootstrapLogin } from "../src/server/bootstrap-login.js";
 import { assertRuntimeDatabaseRole, COMPANY_ID } from "../src/server/db.js";
 import { loadIssueExecutionContract } from "../src/server/issue-execution-contract.js";
 import { applyMigrations, listMigrationManifest } from "../src/server/migrate.js";
@@ -2586,6 +2587,33 @@ test("로컬 createApp은 audit/activity insert 실패 시 생성과 복합 muta
     await pool.query("DELETE FROM companies WHERE id = $1", [companyId]);
     if (principalId) await pool.query("DELETE FROM auth_principals WHERE id = $1", [principalId]);
     await pool.end();
+  }
+});
+
+test("bootstrap LOGIN lifecycle은 usable token handoff 뒤 NOLOGIN으로 폐기하고 새 비밀번호로만 재활성화한다", { skip: runtimeRoleIntegrationSkip }, async () => {
+  if (!databaseUrl) {
+    throw new Error("bootstrap LOGIN lifecycle 검증 DSN이 준비되지 않았습니다.");
+  }
+  const adminPool = new pg.Pool({ connectionString: databaseUrl, max: 1 });
+  const replacementPassword = `bootstrap-login-${randomUUID().replaceAll("-", "")}`;
+  try {
+    const before = await adminPool.query<{ canLogin: boolean }>("SELECT rolcanlogin AS \"canLogin\" FROM pg_roles WHERE rolname = 'r2studio_bootstrap'");
+    assert.equal(before.rows[0]?.canLogin, true);
+    assert.deepEqual(await manageBootstrapLogin(adminPool, { action: "disable" }), { action: "disable", priorLoginEnabled: true });
+    const disabled = await adminPool.query<{ canLogin: boolean }>("SELECT rolcanlogin AS \"canLogin\" FROM pg_roles WHERE rolname = 'r2studio_bootstrap'");
+    assert.equal(disabled.rows[0]?.canLogin, false);
+    assert.deepEqual(await manageBootstrapLogin(adminPool, { action: "enable", password: replacementPassword }), { action: "enable", priorLoginEnabled: false });
+    const enabled = await adminPool.query<{ canLogin: boolean; dangerous: boolean; canInherit: boolean; connectionLimit: number }>(
+      `SELECT rolcanlogin AS "canLogin",
+              rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication AS dangerous,
+              rolinherit AS "canInherit",
+              rolconnlimit AS "connectionLimit"
+         FROM pg_roles
+        WHERE rolname = 'r2studio_bootstrap'`
+    );
+    assert.deepEqual(enabled.rows, [{ canLogin: true, dangerous: false, canInherit: false, connectionLimit: 1 }]);
+  } finally {
+    await adminPool.end();
   }
 });
 

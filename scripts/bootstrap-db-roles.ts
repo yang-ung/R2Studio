@@ -79,6 +79,7 @@ export async function bootstrapDatabaseRoles(input: {
   ];
   const credentials = loginRoles.map((role) => ({ ...role, credentials: parseRoleCredentials(role.databaseUrl, role.name) }));
   const adminPool = new pg.Pool({ connectionString: input.adminDatabaseUrl, max: 1 });
+  let bootstrapLoginEnabled = true;
 
   try {
     const admin = await assertPrivilegedAdministrator(adminPool);
@@ -97,7 +98,7 @@ export async function bootstrapDatabaseRoles(input: {
       if (role.credentials.databaseName !== admin.databaseName) {
         throw new Error(`${role.name} DSN의 database가 관리자 연결의 database와 다릅니다.`);
       }
-      await ensureLoginRole(adminPool, role.name, role.credentials.password, role.connectionLimit);
+      await ensureLoginRole(adminPool, role.name, role.credentials.password, role.connectionLimit, role.name === databaseRoleNames.bootstrap);
     }
 
     await grantRequiredRoleMemberships(adminPool);
@@ -131,11 +132,22 @@ export async function bootstrapDatabaseRoles(input: {
         databaseRoleNames.worker
       ].map(quoteIdentifier).join(", ")}`
     );
+    bootstrapLoginEnabled = await isRoleLoginEnabled(adminPool, databaseRoleNames.bootstrap);
   } finally {
     await adminPool.end();
   }
 
-  for (const role of credentials) await assertServiceConnection(role.databaseUrl, role.name);
+  for (const role of credentials) {
+    if (role.name === databaseRoleNames.bootstrap && !bootstrapLoginEnabled) continue;
+    await assertServiceConnection(role.databaseUrl, role.name);
+  }
+}
+
+async function isRoleLoginEnabled(pool: pg.Pool, roleName: string): Promise<boolean> {
+  const result = await pool.query<{ canLogin: boolean }>("SELECT rolcanlogin AS \"canLogin\" FROM pg_roles WHERE rolname = $1", [roleName]);
+  const canLogin = result.rows[0]?.canLogin;
+  if (canLogin === undefined) throw new Error(`${roleName} role을 찾을 수 없습니다.`);
+  return canLogin;
 }
 
 async function hardenApplicationDefaultPrivileges(pool: pg.Pool): Promise<void> {
@@ -179,7 +191,7 @@ async function ensureNoLoginRole(pool: pg.Pool, roleName: string): Promise<void>
   await pool.query(`CREATE ROLE ${quoteIdentifier(roleName)} NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT`);
 }
 
-async function ensureLoginRole(pool: pg.Pool, roleName: string, password: string, connectionLimit: number): Promise<void> {
+async function ensureLoginRole(pool: pg.Pool, roleName: string, password: string, connectionLimit: number, allowDisabledExistingRole = false): Promise<void> {
   const result = await pool.query<ExistingRoleRow>(
     `SELECT rolname AS "roleName",
             rolcanlogin AS "canLogin",
@@ -191,7 +203,7 @@ async function ensureLoginRole(pool: pg.Pool, roleName: string, password: string
   );
   const existing = result.rows[0];
   if (existing) {
-    assertRoleAttributes(existing, true);
+    assertRoleAttributes(existing, allowDisabledExistingRole ? undefined : true);
     return;
   }
   await pool.query(
@@ -210,16 +222,17 @@ async function assertExistingRoleAttributes(pool: pg.Pool): Promise<void> {
     [topologyRoleNames]
   );
   for (const role of result.rows) {
-    const expectedLogin = role.roleName === databaseRoleNames.migrator
+    const expectedLogin = role.roleName === databaseRoleNames.bootstrap
+      ? undefined
+      : role.roleName === databaseRoleNames.migrator
       || role.roleName === databaseRoleNames.api
-      || role.roleName === databaseRoleNames.worker
-      || role.roleName === databaseRoleNames.bootstrap;
+      || role.roleName === databaseRoleNames.worker;
     assertRoleAttributes(role, expectedLogin);
   }
 }
 
-function assertRoleAttributes(role: ExistingRoleRow, expectedLogin: boolean): void {
-  if (role.canLogin !== expectedLogin || role.canInherit || role.dangerous) {
+function assertRoleAttributes(role: ExistingRoleRow, expectedLogin: boolean | undefined): void {
+  if ((expectedLogin !== undefined && role.canLogin !== expectedLogin) || role.canInherit || role.dangerous) {
     throw new Error(`${role.roleName} role의 LOGIN, NOINHERIT 또는 least-privilege 속성을 자동으로 변경할 수 없습니다.`);
   }
 }

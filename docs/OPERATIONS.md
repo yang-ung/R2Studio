@@ -256,7 +256,26 @@ unset R2STUDIO_BOOTSTRAP_TOKEN
 npm run db:manage-bootstrap-token
 ```
 
-두 명령 모두 binding과 활성 principal/membership을 transaction으로 잠그며, runtime/migrator/bootstrap credential은 실행할 수 없다. LOGIN role 자체의 `NOLOGIN` 전환·credential 폐기는 별도 승인된 maintenance 절차다.
+두 명령 모두 binding과 활성 principal/membership을 transaction으로 잠그며, runtime/migrator/bootstrap credential은 실행할 수 없다.
+
+### bootstrap LOGIN one-shot 폐기와 재활성화
+
+bootstrap service가 성공해 active token을 만든 직후, API/Worker를 `preprovisioned` mode로 유지한 상태에서 PostgreSQL superuser만 다음 명령을 실행한다. 명령은 singleton binding과 일치하는 만료되지 않은 active token, 종료된 bootstrap session을 transaction에서 다시 확인한 뒤 `r2studio_bootstrap`을 `NOLOGIN`으로 바꾼다. 조건이 하나라도 없으면 권한을 바꾸지 않는다.
+
+```bash
+R2STUDIO_DATABASE_ADMIN_URL='postgresql://postgres:<admin-password>@<host>:5432/r2studio' \
+R2STUDIO_BOOTSTRAP_LOGIN_ACTION=disable \
+npm run db:manage-bootstrap-login
+```
+
+이후 기본 Compose `bootstrap` mode로 재기동하면 의도적으로 실패한다. 배포는 `R2STUDIO_AUTH_MODE=preprovisioned`와 이미 검증한 active token을 사용한다. 다시 bootstrap이 꼭 필요할 때만 maintenance window에서 새 32자 이상 비밀번호를 지정해 명시적으로 재활성화하고, bootstrap을 마친 뒤 다시 `disable`한다. 기존 bootstrap 비밀번호 재사용은 지원하지 않는다.
+
+```bash
+R2STUDIO_DATABASE_ADMIN_URL='postgresql://postgres:<admin-password>@<host>:5432/r2studio' \
+R2STUDIO_BOOTSTRAP_LOGIN_ACTION=enable \
+R2STUDIO_BOOTSTRAP_LOGIN_PASSWORD="$(openssl rand -hex 32)" \
+npm run db:manage-bootstrap-login
+```
 
 `018`은 unique/FK 검증과 기존 FK 교체 동안 관련 table lock을 취한다. 기존 volume에는 API/Worker를 멈추고 backup 복구를 확인한 maintenance window에서 적용한다. preflight 오류가 나면 오류에 나온 child/parent reference를 운영자가 명시적으로 같은 company로 수리하거나 관계를 제거한 뒤 다시 실행한다. `company_id`는 migration 뒤 일반 update로 이동할 수 없으며, tenant 이동은 승인된 export/import 또는 break-glass 데이터 수리 절차로 별도 설계해야 한다. 실제 PostgreSQL regression은 admin/API DSN을 명시한 아래 명령으로 실행한다.
 
