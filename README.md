@@ -64,7 +64,17 @@ curl --fail \
 
 대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 API 요청에 전송한다. owner는 Agent 정책에서 기본 또는 명시적 logical workspace를 설정할 수 있고, operator/owner는 Project 생성 때 `{ rootKey, relativePath }`를 지정할 수 있다. Compose 기본값은 현재 저장소를 Worker의 `projects/default`로 mount하므로, Project에는 `rootKey: "projects"`, `relativePath: "default"`를 사용할 수 있다. 다른 trusted source를 연결하려면 `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH`를 그 디렉터리로 설정한다.
 
-`codex_cli`와 `npm.*.v1` verifier는 Worker 내부에서 실행되지 않는다. trusted runner의 `R2STUDIO_RUNNER_URL`과 `R2STUDIO_RUNNER_TOKEN`이 모두 없으면 해당 Issue/Legacy Task는 비용 예약과 heartbeat run 생성 전에 `isolated_runner_unavailable`으로 차단된다. 현재 Compose workspace mount는 logical path 검증과 `workspace.file.v1` evidence의 임시 개발 편의용으로 남아 있으며, physical runner isolation은 아직 완료되지 않았다. `sessionStorage` 보관은 운영 secret manager나 SSO를 대체하지 않는다.
+`codex_cli`와 `npm.*.v1` verifier는 Worker 내부에서 실행되지 않는다. `runner` Compose profile은 기본 비활성이며, 현재는 authenticated health/capability probe와 `npm.typecheck.v1`·`npm.test.v1`·`npm.build.v1`의 고정 command verifier만 제공한다. raw Agent/Project source는 network 없는 trusted `runner-stage`만 읽고, runner에는 exclusion 규칙에 정의된 credential·생성물 경로를 제외한 named-volume stage만 read-only로 전달된다. verifier 요청은 Worker가 계산한 sanitized tree content SHA-256을 포함하며 stage가 다른 revision이면 child를 시작하지 않는다. 시작하려면 32 byte 이상 token과 Worker URL을 함께 명시한다.
+
+```bash
+export R2STUDIO_RUNNER_TOKEN="$(openssl rand -hex 32)"
+export R2STUDIO_RUNNER_URL=http://runner:3002
+docker compose --profile runner up --build
+```
+
+runner가 `ready=false`, 도달 불가, 인증 실패, registry digest 불일치이거나 필요한 capability를 광고하지 않으면 Worker는 heartbeat run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단한다. URL과 token을 모두 설정한 Worker는 기동 race를 피하려고 최대 `R2STUDIO_RUNNER_STARTUP_WAIT_MS` 동안 ready health만 기다리며, timeout이면 Issue를 임의로 blocked로 만들지 않고 non-zero 종료한다. 이 checkpoint에는 Codex capability가 없으므로 `codex_cli` Agent는 의도적으로 차단된다.
+
+stage는 자동 동기화되지 않는다. 포함된 sanitized tree를 바꾼 뒤 command verifier를 실행하려면 Worker와 runner를 멈춘 상태에서 `runner-stage`를 강제 재생성해야 한다. excluded file 변경은 fingerprint 대상이 아니며, stale stage는 PASS가 아니라 fingerprint 오류가 된다. 현재 exclusion 목록은 secret scanner가 아니므로, 알려지지 않은 이름의 비밀을 workspace에 두면 안 된다. Codex credential/egress broker, job 단위 격리, immutable evidence, `workspace.file.v1` 이관이 완료되기 전에는 physical runner isolation이나 무인 Builder→verifier 파이프라인을 주장하지 않는다. `sessionStorage` 보관은 운영 secret manager나 SSO를 대체하지 않는다.
 
 로컬 개발:
 
@@ -119,7 +129,8 @@ docs/                설계·운영·개발 문서
 runtime/             직원별 workspace 예시와 실행 상태
 schemas/             Runtime JSON Schema
 src/server/          Express API, DB 연결, 마이그레이션 실행기
-src/worker/          scheduler, runtime adapter, prompt, source-controlled verifier registry
+src/worker/          scheduler, runtime adapter, prompt, workspace policy
+src/shared/          source-controlled verifier registry와 runner 공용 계약
 test/                단위·통합 테스트
 web/                 React/Vite 운영 대시보드
 ```

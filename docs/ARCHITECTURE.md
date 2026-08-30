@@ -43,7 +43,7 @@ Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migra
 
 1. Worker가 `active`이고 wake interval이 지난 직원을 조회한다.
 2. Builder 또는 Reviewer는 후보 Issue를 transaction 안에서 `FOR UPDATE SKIP LOCKED`로 선택한다. Builder는 `todo`·`in_progress`, Reviewer는 아직 현재 revision evidence가 없는 `in_review` Issue만 고른다.
-3. 현재 실행 계약 revision과 SHA-256 snapshot을 읽고 checkout preflight를 수행한다. Builder는 계약 누락·무결성 실패, Agent 도구 불일치, 고위험, `web` 도구, 외부 action 예산, Issue 반복·실패·예약 비용 상한, Agent 월 예산 부족, Codex 또는 command verifier가 필요할 때 runner endpoint/token 부재를 Runtime 전에 `blocked` checkpoint/activity로 남긴다. Reviewer는 계약 누락·무결성 실패·고위험·`web`/외부 action 계약과 command verifier runner 부재를 verifier 시작 전에 차단한다.
+3. 현재 실행 계약 revision과 SHA-256 snapshot을 읽고 checkout preflight를 수행한다. Builder는 계약 누락·무결성 실패, Agent 도구 불일치, 고위험, `web` 도구, 외부 action 예산, Issue 반복·실패·예약 비용 상한, Agent 월 예산 부족, Codex 또는 command verifier가 필요할 때 runner URL/token·인증된 `/v1/health`의 `ready`/capability를 Runtime 전에 확인한다. 하나라도 맞지 않으면 heartbeat run·lease·비용 예약 없이 `blocked` checkpoint/activity를 남긴다. Reviewer도 command verifier capability를 verifier 시작 전에 확인한다.
 4. 통과한 경우 heartbeat run을 만들고 Agent lease와 Issue lease를 run ID에 묶어 claim한다. Builder는 비용 예약까지 성공해야 Runtime으로 진행한다.
 5. Issue가 Project logical workspace에 연결되어 있으면 그것을, 아니면 Issue 담당 Agent의 logical workspace(없으면 `agents/<slug>/workspace`)를 사용한다. Worker는 configured root의 `realpath` 안에 있는 directory만 해석하며, raw legacy `workspace_path`, symlink escape, 미등록 root는 checkout을 `blocked`로 만든다. Agent 기본 workspace만 containment 검사 뒤 생성할 수 있고 Reviewer는 같은 canonical workspace를 재사용한다.
 6. Builder Runtime의 유효 도구 집합은 실행 계약 `allowedTools`로 축소하고, timeout은 `min(Agent maxRuntimeSeconds, contract maxRuntimeSeconds)`로 축소한다. 실행 계약의 scope·stop condition·rollback·escalation은 prompt와 checkpoint 지침으로 함께 전달된다.
@@ -95,9 +95,9 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 
 ### Codex CLI
 
-`codex_cli` 선택은 `RunnerCodexRuntime`으로 연결된다. Worker는 Codex binary를 설치하거나 `spawn`하지 않고, logical workspace·축소된 Agent 정책·redacted prompt만 `RunnerClient`의 trusted runner job API로 전달한다. `R2STUDIO_RUNNER_URL` 또는 `R2STUDIO_RUNNER_TOKEN`이 없으면 Builder와 Legacy Task는 heartbeat run, lease, 비용 예약 전에 `isolated_runner_unavailable`으로 `blocked`된다. `task`, Wiki, Skill의 별도 객체와 raw canonical workspace path, Codex home, DB/API credential은 runner payload에 포함하지 않는다.
+`codex_cli` 선택은 `RunnerCodexRuntime`으로 연결된다. Worker는 Codex binary를 설치하거나 `spawn`하지 않고, logical workspace·축소된 Agent 정책·redacted prompt만 `RunnerClient`의 trusted runner job API로 전달한다. `R2STUDIO_RUNNER_URL`/token, 인증된 `GET /v1/health`의 `ready=true`, `codex` capability가 모두 필요하며 하나라도 없으면 Builder와 Legacy Task는 heartbeat run, lease, 비용 예약 전에 `isolated_runner_unavailable`으로 `blocked`된다. 현재 bundled `runner` profile은 `codex` capability를 제공하지 않는다. `task`, Wiki, Skill의 별도 객체와 raw canonical workspace path, Codex home, DB/API credential은 runner payload에 포함하지 않는다.
 
-command verifier도 같은 client를 사용하며 remote result의 `pass=exit 0`, `fail=nonzero exit`, `timeout/error=null exit` 불변식을 HTTP transport와 evidence 소비 지점에서 모두 검증한다. Worker image는 Codex와 build-context의 runtime workspace를 포함하지 않지만, Compose의 trusted local workspace mount는 아직 logical path 검증과 `workspace.file.v1` evidence capture 때문에 남아 있다. workspace resolution·artifact capture를 runner로 옮기고 mount를 제거하기 전까지는 physical runner isolation이 아니다.
+command verifier도 같은 client를 사용하며 remote result의 `pass=exit 0`, `fail=nonzero exit`, `timeout/error=null exit` 불변식을 HTTP transport와 evidence 소비 지점에서 모두 검증한다. health는 registry digest도 제공하고 Worker가 이를 확인한다. bundled runner는 request command/argv/env를 받지 않고 registry key/digest/exact timeout·sanitized workspace content fingerprint를 자체 상태와 대조한 뒤 `npm.*`만 실행한다. raw source는 network 없는 `runner-stage`가 exclusion 규칙에 정의된 credential·생성물 경로와 symbolic link를 제외해 named volume에 복사하며 runner는 그 stage만 read-only로 받는다. Worker의 포함된 sanitized tree fingerprint와 stage fingerprint가 다르면 child를 시작하지 않으며, Worker도 batch 전후 같은 fingerprint를 비교해 PASS를 무효화한다. runner는 stage를 tmpfs snapshot으로 복사하고 image의 고정 의존성을 연결한다. 이 snapshot은 원본 변경 방지용일 뿐 job별 container, network-none, credential broker, immutable evidence는 아니다. stage는 자동 갱신되지 않아 포함된 sanitized tree 변경 뒤에는 operator가 Worker/runner를 멈추고 새 stage를 publish해야 한다. Worker Compose의 raw workspace mount는 `workspace.file.v1`과 staging의 trusted input으로 남아 있다.
 
 ### HTTP JSON
 
@@ -124,7 +124,7 @@ command verifier도 같은 client를 사용하며 remote result의 `pass=exit 0`
 - request/response, Worker 오류, verifier excerpt, 저장 payload에는 best-effort redaction을 적용한다.
 - workspace root allowlist는 raw host path를 API/DB 입력으로 받지 않고 logical reference를 canonical directory로 해석한다.
 - filesystem verifier artifact는 유효 실행 workspace 안의 일반 파일이어야 하며, DB에는 host 절대 경로 대신 상대 경로·hash·크기·media type·resolved path hash만 남긴다.
-- verifier registry는 source code에 고정되어 있고 criterion Runtime/API 입력은 command, argv, 환경을 제공할 수 없다. command cwd는 Worker가 검증한 logical workspace다.
+- verifier registry는 source code에 고정되어 있고 criterion Runtime/API 입력은 command, argv, 환경을 제공할 수 없다. command는 Worker가 검증한 logical workspace reference의 runner stage snapshot에서 실행된다.
 - 승인되지 않은 Wiki와 Skill은 컨텍스트에 포함하지 않는다.
 - 외부 발송, 배포, 결제, 삭제는 현재 도구로 제공하지 않는다.
 - Issue Builder Runtime의 `allowedTools`는 계약 값으로 축소되고 timeout도 계약 상한으로 축소된다. 그러나 `allowedTools`는 외부 행동 adapter·OS 권한 allowlist 전체를 대체하지 않는다.
@@ -141,8 +141,8 @@ command verifier도 같은 client를 사용하며 remote result의 `pass=exit 0`
 - 실제 비용 정산, token telemetry, error fingerprint·stagnation 판정, retry backoff 부재
 - OpenAPI, pagination, API versioning 부재
 - 자동 backup, retention, distributed tracing 부재
-- registry command가 Agent write workspace의 package script를 실행하므로 read-only verifier image/evidence store 부재
-- workspace fingerprint가 파일 내용 snapshot이 아니며 redaction은 artifact·arbitrary encoding을 완전하게 덮지 못함
+- registry command가 Agent가 변경 가능한 source의 package script를 runner snapshot에서 실행하므로 per-job read-only verifier image/evidence store 부재
+- npm command batch의 sanitized source content fingerprint는 stage/source 불일치를 차단하지만 immutable evidence snapshot은 아니며, workspace-file-only batch는 path fingerprint를 유지함
 - physical runner isolation, per-agent volume, network egress firewall, DNS rebinding 방어 부재
 - 실행 계약 scope의 OS 수준 집행, 외부 action accounting·승인 resume, lease 갱신/복구 부재
 - benchmark suite 부재

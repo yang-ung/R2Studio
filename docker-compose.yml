@@ -46,15 +46,78 @@ services:
       R2STUDIO_API_URL: http://api:3001
       R2STUDIO_RUNNER_URL: ${R2STUDIO_RUNNER_URL:-}
       R2STUDIO_RUNNER_TOKEN: ${R2STUDIO_RUNNER_TOKEN:-}
+      R2STUDIO_RUNNER_TOKEN_FILE: ${R2STUDIO_RUNNER_TOKEN_FILE:-}
+      R2STUDIO_RUNNER_STARTUP_WAIT_MS: ${R2STUDIO_RUNNER_STARTUP_WAIT_MS:-30000}
       WORKER_SHUTDOWN_TIMEOUT_MS: ${WORKER_SHUTDOWN_TIMEOUT_MS:-90000}
     volumes:
       - ./runtime/agents:/app/runtime/agents
       - ${R2STUDIO_PROJECT_WORKSPACE_HOST_PATH:-.}:/app/runtime/projects/default:rw
+    networks:
+      - default
+      - runner_control
     depends_on:
       postgres: { condition: service_healthy }
     init: true
     restart: unless-stopped
     stop_grace_period: 2m
+  runner:
+    profiles: ["runner"]
+    build:
+      context: .
+      target: runner
+    environment:
+      R2STUDIO_RUNNER_PORT: 3002
+      R2STUDIO_RUNNER_TOKEN: ${R2STUDIO_RUNNER_TOKEN:-}
+      R2STUDIO_RUNNER_TOKEN_FILE: ${R2STUDIO_RUNNER_TOKEN_FILE:-}
+      R2STUDIO_RUNNER_WORKSPACE_ROOTS_JSON: '{"agents":"/runner-workspaces/agents","projects":"/runner-workspaces/projects"}'
+      R2STUDIO_RUNNER_JOB_ROOT: /app/.runner-jobs
+      R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS: ${R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS:-1}
+      R2STUDIO_RUNNER_MAX_TIMEOUT_MS: ${R2STUDIO_RUNNER_MAX_TIMEOUT_MS:-120000}
+    volumes:
+      - runner_workspace_stage:/runner-workspaces:ro
+    networks:
+      - runner_control
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+      - /app/.runner-jobs:rw,noexec,nosuid,nodev,size=256m,uid=10001,gid=10001,mode=0700
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1.0
+    depends_on:
+      runner-stage: { condition: service_completed_successfully }
+  runner-stage:
+    profiles: ["runner"]
+    build:
+      context: .
+      target: runner-stage
+    environment:
+      R2STUDIO_RUNNER_STAGE_AGENT_SOURCE: /source/agents
+      R2STUDIO_RUNNER_STAGE_PROJECT_SOURCE: /source/project
+      R2STUDIO_RUNNER_STAGE_ROOT: /runner-stage
+    volumes:
+      - ./runtime/agents:/source/agents:ro
+      - ${R2STUDIO_PROJECT_WORKSPACE_HOST_PATH:-.}:/source/project:ro
+      - runner_workspace_stage:/runner-stage
+    network_mode: "none"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 0.5
+    restart: "no"
   web:
     build:
       context: .
@@ -66,3 +129,8 @@ services:
     restart: unless-stopped
 volumes:
   postgres_data:
+  runner_workspace_stage:
+
+networks:
+  runner_control:
+    internal: true

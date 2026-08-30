@@ -1,5 +1,6 @@
 import { createPool } from "../server/db.js";
 import { redactValue } from "../shared/redaction.js";
+import { RUNNER_STARTUP_WAIT_MS_ENV, waitForConfiguredRunnerReady } from "./runner-client.js";
 import { WorkerScheduler, workerDurationFromEnvironment } from "./scheduler.js";
 import { CompanyWorker } from "./worker.js";
 
@@ -7,6 +8,7 @@ const pool = createPool();
 const worker = new CompanyWorker(pool);
 const intervalMs = workerDurationFromEnvironment(process.env.WORKER_TICK_MS, 30_000, "WORKER_TICK_MS");
 const shutdownTimeoutMs = workerDurationFromEnvironment(process.env.WORKER_SHUTDOWN_TIMEOUT_MS, 90_000, "WORKER_SHUTDOWN_TIMEOUT_MS");
+const runnerStartupWaitMs = workerDurationFromEnvironment(process.env[RUNNER_STARTUP_WAIT_MS_ENV], 30_000, RUNNER_STARTUP_WAIT_MS_ENV);
 const scheduler = new WorkerScheduler(worker, {
   intervalMs,
   onTickCompleted: (count) => {
@@ -17,9 +19,21 @@ const scheduler = new WorkerScheduler(worker, {
   }
 });
 
-scheduler.start();
-
 let shutdown: Promise<void> | undefined;
+
+async function start(): Promise<void> {
+  try {
+    // profile로 runner와 Worker를 함께 올릴 때 첫 tick이 기동 race를 영구 blocked로
+    // 기록하지 않도록, configured runner의 transport-ready만 scheduler보다 앞서 기다린다.
+    await waitForConfiguredRunnerReady(process.env, { maxWaitMs: runnerStartupWaitMs });
+    if (shutdown) return;
+    scheduler.start();
+  } catch (error: unknown) {
+    process.exitCode = 1;
+    console.error("worker runner startup preflight 실패", redactValue(error));
+    await stop("SIGTERM");
+  }
+}
 
 function stop(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   if (shutdown) return shutdown;
@@ -41,3 +55,5 @@ function stop(signal: "SIGINT" | "SIGTERM"): Promise<void> {
 
 process.once("SIGINT", () => void stop("SIGINT"));
 process.once("SIGTERM", () => void stop("SIGTERM"));
+
+void start();

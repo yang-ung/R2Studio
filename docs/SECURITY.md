@@ -42,7 +42,7 @@ Worker (직접 DB 연결, 별도 service identity 없음)
 - Project/Agent workspace는 raw absolute path가 아니라 `{ rootKey, relativePath }`다. `R2STUDIO_WORKSPACE_ROOTS_JSON`은 key→절대 root JSON map만 받는다.
 - Worker는 절대 경로, `..`, 역슬래시, 빈/`.` segment, 미등록 root, 비디렉터리를 거부하고 `realpath` containment로 symlink escape를 막는다. Agent 기본 workspace는 `agents/<slug>/workspace`이며 생성 전에도 각 경로 segment를 검사한다.
 - legacy `workspace_path`만 가진 Runtime은 실행하지 않고 checkout을 `blocked`로 남긴다. owner는 Agent policy에서 logical reference 또는 기본 workspace로 전환할 수 있다.
-- `codex_cli`와 `npm.*.v1` verifier는 Worker가 직접 process로 실행하지 않는다. `R2STUDIO_RUNNER_URL`과 `R2STUDIO_RUNNER_TOKEN`이 없으면 Builder·Reviewer·Legacy Task는 heartbeat run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단되며 local fallback은 없다. runner 요청에는 logical workspace와 축소된 정책·prompt만 포함한다.
+- `codex_cli`와 `npm.*.v1` verifier는 Worker가 직접 process로 실행하지 않는다. `R2STUDIO_RUNNER_URL`과 token, 인증된 `/v1/health`의 `ready=true`, 필요한 capability, command registry digest가 없으면 Builder·Reviewer·Legacy Task는 heartbeat run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단되며 local fallback은 없다. command request에는 logical workspace와 포함된 sanitized tree content fingerprint만 포함한다.
 - HTTP Runtime은 `R2STUDIO_HTTP_RUNTIME_ORIGINS`의 canonical exact HTTPS origin만 호출한다. userinfo, fragment, 모든 IP literal, loopback host, allowlist 밖 origin과 redirect를 거부한다.
 
 HTTP allowlist는 fetch 직전 URL 검증일 뿐 DNS pinning, hostname 재해석 방지, egress proxy/firewall, 다른 Runtime의 network 정책을 제공하지 않는다. logical workspace containment도 Runtime process의 open/write syscall을 강제하는 물리적 sandbox가 아니다.
@@ -53,7 +53,8 @@ HTTP allowlist는 fetch 직전 URL 검증일 뿐 DNS pinning, hostname 재해석
 - 실행 시간과 월 예산 예약 상한, Agent/Issue lease, `FOR UPDATE SKIP LOCKED`, lease 상실 결과의 `superseded` 보존
 - append-only 실행 계약 revision/SHA-256 snapshot과 계약·도구·예산·고위험 preflight fail-closed
 - `workspace.file.v1`의 일반 파일, symlink 거부, 크기 상한, SHA-256 artifact manifest
-- source-controlled verifier registry와 runner로 전달하는 immutable verifier key/digest/timeout
+- source-controlled verifier registry와 runner로 전달하는 immutable verifier key/digest/exact timeout, staged sanitized tree content fingerprint와 image lockfile digest
+- 기본 비활성 Compose `runner` profile: raw source는 network 없는 `runner-stage`만 read-only로 읽고 runner는 exclusion 규칙에 정의된 credential·생성물 경로를 제외한 sanitized named volume만 받는다. runner는 non-root UID 10001, read-only root, tmpfs job snapshot, `cap_drop: ALL`, `no-new-privileges`, init, PID/CPU/memory 한도, published port 없음, Worker와만 internal control network를 공유한다.
 - Builder/Reviewer의 분리된 verifier batch, 현재 revision/digest 검사, 인증된 `owner`/`reviewer` review action
 - API mutation의 업무 row와 audit/activity event를 하나의 transaction으로 기록해 event insert 실패 시 업무 변경도 rollback
 - 유휴 PostgreSQL 연결 오류 listener, 단일 in-flight Worker scheduler, SIGTERM drain, Compose restart 정책
@@ -64,7 +65,8 @@ redaction은 환경 변수 이름/알려진 token·URI 패턴/민감 object key 
 
 ## 아직 남은 위험
 
-- trusted runner supervisor 자체, runner capability/health preflight, 읽기 전용 verifier image, immutable evidence copy, content snapshot, registry 변경 RBAC가 없다. endpoint/token 형식은 checkout 전에 확인하지만 HTTP 오류나 응답 계약 위반은 실제 runner job 요청 뒤에 실패하며 local fallback을 만들지 않는다.
+- bundled local runner는 authenticated health/capability/registry preflight와 `command_verifier` fixed registry를 제공하지만 `codex` capability는 제공하지 않는다. trusted stager는 exclusion 규칙에 정의된 credential·생성물 경로와 symbolic link를 제외한 raw source를 volume에 복사하고, Worker의 포함된 sanitized tree batch 전후 fingerprint·stage fingerprint·image lockfile digest가 다르면 child를 시작하거나 PASS evidence를 저장하지 않는다. 제외 목록은 secret scanner가 아니며, static stage는 포함된 sanitized tree 변경마다 operator 재publish가 필요하다. snapshot은 job별 container, network-none, egress broker, credential isolation, immutable evidence copy가 아니다. request child는 runner process와 같은 container boundary에 있으므로 hostile workspace를 안전하게 격리했다고 주장할 수 없다.
+- Compose runner는 host `~/.codex`, `OPENAI_API_KEY`, DB/API/bootstrap token, Docker socket을 mount하지 않고 child에는 scrubbed 환경만 직접 전달한다. 그러나 child와 runner는 같은 container·UID·PID namespace를 공유하므로 이 조치가 credential isolation을 제공하지는 않는다. `.dockerignore`와 stage filter는 `.env`, `.env.*`, `.envrc`, `.direnv`, `.r2studio-codex-home`을 포함한 npm/cloud/Codex credential 경로, key/certificate·log 파일, `coverage`/정의된 build output을 제외하지만 알려지지 않은 이름의 비밀은 보호하지 못한다. inline runner token 자체는 현재 개발 Compose environment이며 secret manager·rotation·job-scoped credential을 대체하지 않는다.
 - Worker image에는 Codex와 build-context의 runtime workspace가 없지만, Worker Compose는 아직 전체 `runtime/agents`와 개발자가 지정한 host Project를 `/app/runtime/projects/default`에 read-write mount한다. 이는 logical workspace 검증과 `workspace.file.v1` evidence의 로컬 개발 편의용이며 tenant 또는 hostile Runtime 경계가 아니다.
 - 이번 raw path 미전송 보장은 Codex/command runner 경로에만 적용된다. allowlisted HTTP Runtime은 아직 `RuntimeInvocation` 전체를 받으므로 canonical workspace path와 unstructured task/Wiki/Skill DTO 축소가 별도 강화 항목이다.
 - workspace 경로는 `realpath`로 검사하지만 shared writable mount에서 검사와 실제 Runtime/verifier 사용 사이에 다른 process가 directory 또는 symlink를 바꾸는 TOCTOU를 막지 못한다. 안정적인 directory handle, immutable snapshot, per-agent mount가 없는 한 containment 검사는 P0-3b physical runner isolation 전의 논리 검증일 뿐이다.
@@ -85,7 +87,7 @@ redaction은 환경 변수 이름/알려진 token·URI 패턴/민감 object key 
 7. tool/action 위험 등급, dry-run, idempotency key, human approval, action/rollback accounting
 8. prompt injection·악성 Wiki/Skill·symlink/DNS rebinding 회귀 테스트와 공급망 검사
 
-P0-3b의 첫 구현은 Worker에서 Codex·직접 command verifier 실행을 제거하고 `RunnerClient` 설정이 없으면 checkout을 fail-closed하는 것이다. 신뢰된 별도 supervisor가 job마다 non-root, read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`, network 없음, 단일 workspace mount, DB credential 없음, timeout 뒤 container 제거를 보장해야 한다. workspace resolver·artifact capture를 runner로 이전해 Worker mount를 제거하기 전에는 physical isolation을 주장하지 않는다. 이후 migration owner·API·회사별 Worker role을 분리하고 RLS를 적용한다.
+P0-3b의 현재 단계는 Worker direct execution 제거 뒤, local `command_verifier` runner의 health/capability/registry preflight, sanitized static staging, 포함된 sanitized tree의 batch 전후·stage·lockfile digest, source snapshot을 추가한 상태다. staged workspace의 entry count·byte size, snapshot 전체 deadline, stage publish atomicity/GC, per-verification immutable revision은 아직 없다. 다음 supervisor는 job마다 별도 non-root container, read-only verifier snapshot, network none, Docker socket/DB credential 없음, timeout 뒤 강제 제거와 immutable evidence를 실제로 보장해야 한다. workspace resolver·artifact capture를 runner로 이전해 Worker mount를 제거하기 전에는 physical isolation이나 autonomous mutable-workspace workflow를 주장하지 않는다. Codex는 provider credential을 job 밖 broker에만 보관하는 egress 설계가 승인될 때까지 capability를 열지 않는다.
 
 ## 비밀 관리
 

@@ -16,9 +16,9 @@
 | 항목 | 결과 | 한계 |
 |---|---|---|
 | `npm run typecheck` | 통과 | TypeScript 정적 검증만 수행 |
-| `npm test` | 47개 통과, integration 18개 skip | DB/API URL을 주입하지 않으면 실제 흐름을 검증하지 않음 |
+| `npm test` | 70개 통과, integration 19개 skip | DB/API URL을 주입하지 않으면 실제 흐름을 검증하지 않음 |
 | `docker compose up -d --build postgres api web` | PostgreSQL healthy, API health 200, Web 200 | Worker는 실제 Codex 실행을 막기 위해 검증 뒤 의도적으로 정지 |
-| `npm run test:integration` | 18개 통과, skip 0 | 현재 개발 DB를 사용하므로 테스트 격리가 필요 |
+| `npm run test:integration` | 19개 통과, skip 0 | 현재 개발 DB를 사용하므로 테스트 격리가 필요 |
 
 ## 확인된 약점과 처리 상태
 
@@ -84,14 +84,14 @@ rollback:
 
 - `009_issue_verifier_registry.sql`은 기존 문자열 배열을 `ac-001` legacy criterion으로 additive backfill한다. 새 API는 구조화 criterion과 `criteriaRevision`을 저장하고, legacy Issue는 자동 완료에서 fail-closed 한다.
 - source-controlled registry는 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`의 고정 key/argv만 허용한다. criterion Runtime/API 입력은 command, argv, environment를 줄 수 없다. Project/Agent workspace는 logical `{ rootKey, relativePath }`와 configured root의 `realpath` containment를 거쳐 verifier cwd를 정한다.
-- Worker는 checkpoint blocker가 비어 있는 완료 후보에 대해 전체 criterion batch를 실행해 outcome, exit code, duration, stdout/stderr hash, environment/contract/registry fingerprint, canonical workspace 경로 hash, artifact manifest SHA-256을 저장한다. `checkpoint.verification`은 audit 메모로만 남긴다.
+- Worker는 checkpoint blocker가 비어 있는 완료 후보에 대해 전체 criterion batch를 실행해 outcome, exit code, duration, stdout/stderr hash, environment/contract/registry fingerprint, workspace fingerprint, artifact manifest SHA-256을 저장한다. command criterion이 하나라도 있으면 fingerprint는 제외 규칙과 executable bit을 포함한 sanitized source tree content hash이며, `workspace.file.v1`만 있는 batch는 canonical workspace 경로 hash를 유지한다. `checkpoint.verification`은 audit 메모로만 남긴다.
 - Runtime prompt는 criterion ID·설명과 verifier key/config를 받아 필요한 artifact 위치를 알 수 있다. Runtime은 config를 수정하거나 PASS를 선언할 수 없다.
 - Reviewer Worker는 `in_review` Issue의 같은 유효 실행 workspace에서 현재 `criteriaRevision`·`statusVersion`·registry digest용 batch를 별도 heartbeat에서 재실행한다. API `approve`는 해당 review cycle의 Reviewer PASS batch가 없으면 `409`이다.
 - `workspace.file.v1`은 안전한 상대 경로, `lstat`/`realpath`, 일반 파일, 10 MiB 상한, streaming SHA-256을 적용하며 symlink와 HTTPS를 완료 근거로 거부한다.
 
 남은 범위:
 
-- command verifier는 Agent가 쓰기 가능한 workspace의 package script를 실행한다. logical root allowlist와 verifier output excerpt의 best-effort redaction은 적용됐지만, workspace fingerprint는 내용 snapshot이 아니고 artifact immutable copy도 없다. 읽기 전용 verifier image/asset, immutable evidence copy, registry 변경 RBAC, path allowlist, child env/DB network 분리, physical runner isolation이 필요하다.
+- command verifier는 network 없는 `runner-stage`가 raw source에서 exclusion 규칙에 정의된 credential·생성물 경로와 symbolic link를 제외해 만든 static named-volume stage만 읽는다. Worker는 batch 전후 포함된 sanitized tree content fingerprint를, runner는 stage fingerprint와 baked image의 `package-lock.json` digest를 확인해 불일치·batch 중 변경을 PASS로 승격하지 않는다. excluded file 변경과 batch 뒤 변경은 확인 범위 밖이다. stage는 자동 갱신되지 않고 child는 runner와 같은 container/network boundary에 있으며 immutable evidence copy도 없다. per-verification atomic stage publish/GC, 전체 snapshot deadline·entry/byte limit, job별 읽기 전용 verifier image/asset, registry 변경 RBAC, child env/DB network 분리, physical runner isolation이 필요하다.
 - timeout/spawn-error fixture와 artifact 변경 후 Reviewer 재검증 regression은 P1에서 확장한다.
 
 검증 checkpoint (2026-08-30):
@@ -137,10 +137,10 @@ rollback:
 
 남은 범위:
 
-- `scope`는 prompt/checkpoint 정책일 뿐 filesystem syscall sandbox가 아니다. logical workspace path containment는 적용됐지만, read-only verifier image, immutable evidence copy, runner workspace ownership·network/DB credential 분리와 physical runner isolation이 필요하다. production Worker는 Codex child를 만들지 않지만, 이것만으로 configured runner가 hostile Runtime을 격리한다는 뜻은 아니다.
+- `scope`는 prompt/checkpoint 정책일 뿐 filesystem syscall sandbox가 아니다. logical workspace path containment와 local command verifier의 sanitized static stage·read-only root는 적용됐지만, per-job runner image/asset, immutable evidence copy, runner workspace ownership·network/DB credential 분리와 physical runner isolation이 필요하다. production Worker는 Codex child를 만들지 않지만, 이것만으로 configured runner가 hostile Runtime을 격리한다는 뜻은 아니다.
 - allowlisted HTTP Runtime은 아직 full `RuntimeInvocation`을 전송한다. Codex/command runner의 raw path 제거와 별개로 HTTP DTO에서 canonical workspace path와 unstructured task/Wiki/Skill를 제거하는 contract migration이 필요하다.
 - Reviewer caller 인증·RBAC는 적용됐지만, 계약 snapshot DB write 권한 분리(RLS/service role), Worker service identity, 외부 action 승인과 action accounting은 아직 없다. 따라서 `high` 위험도, `web` 도구, 외부 action 한도가 0보다 큰 계약은 현재 안전하게 실행하지 않고 `blocked`한다.
-- Reviewer PASS 뒤 workspace artifact·package script가 변경됐는지 자동 검증하지 않으며, workspace fingerprint는 경로 hash다. 승인 시 재검증 또는 immutable evidence/content snapshot이 필요하다.
+- command batch는 포함된 sanitized tree의 batch 전후 변경과 stale stage를 PASS로 승격하지 않지만, excluded file 변경과 Reviewer PASS가 저장된 뒤 승인 전의 새 source 변경은 자동 재검증하지 않으며 immutable evidence도 없다. `workspace.file.v1`만 있는 batch의 workspace fingerprint는 canonical path hash다. 승인 시 재검증 또는 immutable evidence/content snapshot이 필요하다.
 - 반복 오류 fingerprint, backoff, stagnation 판정, 실제 비용 정산, scope 기반 diff/file 변경 검증은 P1 이후에 추가한다.
 
 수락 조건과 verifier:
@@ -216,27 +216,40 @@ rollback:
 
 ### P0-3b — physical runner·DB·edge 보안 경계
 
-상태: `in_progress` (`P0-3b.0` 부분 구현)
+상태: `in_progress` (`P0-3b.0.5` local command runner 부분 구현)
 
 범위:
 
-1. **P0-3b.0 — fail-closed execution boundary (부분 구현):** `RunnerClient`가 endpoint/token 부재 시 Codex 및 command verifier를 checkout 전에 차단한다. Worker image에서 Codex와 build-context의 `runtime/agents`/`runtime/projects`를 제거했고, runner payload에는 logical workspace와 축소된 Agent 정책·redacted prompt만 보낸다. Compose Worker의 workspace mount는 아직 logical path 검증과 `workspace.file.v1` evidence capture 때문에 유지한다. endpoint health/capability preflight와 실제 trusted runner supervisor는 아직 없다.
-2. **P0-3b.1 — trusted runner supervisor와 workspace 소유권 이전:** Worker와 분리된 trusted supervisor가 job마다 하나의 runner container를 만든다. runner는 non-root, read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`, init, CPU/memory/PID 상한, network 없음, 단일 명시 workspace mount, read-only verifier snapshot, DB credential·API token·Docker socket 없음, timeout 뒤 강제 제거를 보장한다. Runner로 workspace resolution·artifact capture를 옮긴 뒤 Worker의 Agent/Project mount를 제거한다. Worker에는 Docker 권한을 주지 않는다.
-3. **P0-3b.2 — DB role compatibility migration:** no-login schema owner, one-shot migrator, 최소 권한 API role, 회사 범위 Worker role과 private security-definer function을 additive migration으로 만든다. API는 request transaction 안에서 검증된 principal/company context만 설정하고, Worker identity는 환경 변수나 임의 GUC가 아니라 DB `session_user`로 매핑한다.
-4. **P0-3b.3 — RLS enforcement migration:** legacy shared login의 table 권한을 회수하고 tenant table에 RLS/policy를 적용한다. membership 재검증, tenant consistency FK/trigger, append-only evidence/audit grant를 함께 검증한다. migration은 API/Worker 기동과 분리된 one-shot service에서만 실행한다.
-5. OIDC 또는 관리형 identity provider, MFA, token 발급·만료·회전 lifecycle, CORS allowlist, rate limit, abuse/CSRF, TLS/secret manager, 운영 observability, DNS-aware egress proxy/firewall을 위 경계 위에 추가한다.
+1. **P0-3b.0 — fail-closed execution boundary (구현):** `RunnerClient`가 endpoint/token 부재 시 Codex 및 command verifier를 checkout 전에 차단한다. Worker image에서 Codex와 build-context의 `runtime/agents`/`runtime/projects`를 제거했고, runner payload에는 logical workspace와 축소된 Agent 정책·redacted prompt만 보낸다.
+2. **P0-3b.0.5 — local command verifier runner (부분 구현):** 기본 비활성 `runner` Compose profile이 authenticated `/v1/health`와 `command_verifier`만 제공한다. Worker는 health `ready`·capability·registry digest를 run·lease·비용 예약 전에 확인하고 configured runner의 startup race에서는 bounded ready wait 뒤 restart한다. network 없는 trusted `runner-stage`만 raw source를 읽어 exclusion 규칙에 정의된 credential/생성물 path와 symbolic link를 제외한 static volume을 publish하며, runner는 fixed npm key/digest/exact timeout·Worker의 포함된 sanitized tree fingerprint·image package-lock digest가 모두 맞을 때만 tmpfs snapshot에서 실행한다. batch 전후 포함 tree 변경 또는 stale stage는 PASS가 아니라 error가 된다. `codex` capability와 credential 자동 주입은 없다. static stage는 자동 갱신되지 않아 mutable Builder workflow에는 operator 재stage가 필요하고, child는 여전히 같은 runner container에서 실행되므로 physical isolation은 아직 아니다.
+3. **P0-3b.1 — trusted runner supervisor와 workspace 소유권 이전:** Worker와 분리된 trusted supervisor가 job마다 하나의 runner container를 만든다. runner는 per-job network none, 단일 read-only verifier snapshot, DB credential·API token·Docker socket 없음, timeout 뒤 강제 제거, immutable evidence를 보장한다. Runner로 workspace resolution·artifact capture를 옮긴 뒤 Worker의 Agent/Project mount를 제거한다. Worker에는 Docker 권한을 주지 않는다.
+4. **P0-3b.2 — DB role compatibility migration:** no-login schema owner, one-shot migrator, 최소 권한 API role, 회사 범위 Worker role과 private security-definer function을 additive migration으로 만든다. API는 request transaction 안에서 검증된 principal/company context만 설정하고, Worker identity는 환경 변수나 임의 GUC가 아니라 DB `session_user`로 매핑한다.
+5. **P0-3b.3 — RLS enforcement migration:** legacy shared login의 table 권한을 회수하고 tenant table에 RLS/policy를 적용한다. membership 재검증, tenant consistency FK/trigger, append-only evidence/audit grant를 함께 검증한다. migration은 API/Worker 기동과 분리된 one-shot service에서만 실행한다.
+6. OIDC 또는 관리형 identity provider, MFA, token 발급·만료·회전 lifecycle, CORS allowlist, rate limit, abuse/CSRF, TLS/secret manager, 운영 observability, DNS-aware egress proxy/firewall을 위 경계 위에 추가한다.
 
 수락 조건과 verifier:
 
 | 수락 조건 | 실제 verifier |
 |---|---|
 | runner endpoint 없이 Worker가 Codex/command verifier를 직접 실행하지 못한다 | `RunnerClient` fail-closed unit/API checkout regression |
+| dead runner, registry version skew 또는 필요한 capability 없는 runner가 run·lease·비용 예약 전에 차단된다 | authenticated health/capability/registry client regression과 Worker checkout integration |
+| local runner가 request command/raw path/digest/stale-stage/lockfile mismatch에서 child를 시작하지 않는다 | runner HTTP strict-schema·fingerprint·lockfile regression |
+| fixed npm verifier가 source 원본을 쓰지 않고 tmpfs snapshot을 정리하며 포함 tree 변경 PASS를 무효화한다 | runner snapshot mutation·cleanup·Vite temp regression, Worker source-revision race regression, Compose runner 실제 build |
 | hostile Runtime이 다른 Agent workspace, Worker/DB credential, host filesystem에 접근하지 못하고 timeout 뒤 detached child가 남지 않는다 | adversarial runner e2e, `docker inspect` mount/user/capability/network 검사, timeout 뒤 container 목록 assertion |
 | verifier가 immutable read-only snapshot과 SHA-256 evidence를 사용한다 | snapshot mutation regression과 evidence digest integration 테스트 |
 | API/Worker DB role이 다른 회사 row 또는 허용되지 않은 write를 직접 수행하지 못한다 | PostgreSQL role/RLS integration 테스트와 direct SQL deny assertion |
 | Worker가 DB `session_user`에 매핑된 회사 범위 밖 checkout·상태 변경을 수행하지 못한다 | worker role impersonation·RLS integration 테스트 |
 | browser origin·과도 요청·token lifecycle 위반이 edge에서 거부된다 | CORS/rate-limit/OIDC e2e 테스트 |
 | DNS가 private/link-local/multicast address로 재해석돼도 Runtime egress가 차단된다 | controlled DNS/egress proxy regression 테스트 |
+
+검증 checkpoint (2026-08-30):
+
+- artifact: `src/runner/{app,contracts,index,verifier-executor,workspace-stage,stage-workspaces}.ts`, shared runner/verifier-workspace contracts, Worker health/startup preflight, 기본 비활성 `runner`/`runner-stage` Compose profile, source/stage/image lock fingerprint regression을 추가했다.
+- `npm run typecheck`, `npm run build`, `docker compose config --quiet`, `docker compose --profile runner config --quiet`를 통과했고 `npm test`는 70개 통과·19개 환경 미주입 integration skip이었다.
+- `R2STUDIO_RUNNER_TOKEN=<32-byte token> docker compose --profile runner up -d --build --force-recreate runner-stage runner`로 새 named-volume stage와 non-root runner를 기동하고, runner 내부 authenticated `npm.build.v1` 요청이 `pass`를 반환하는 것을 확인했다. 이 확인은 fixed registry·stage/image lock digest·tmpfs snapshot 경로를 함께 실행한다.
+- PostgreSQL/API가 기동된 상태에서 `DATABASE_URL=postgresql://r2studio:r2studio@127.0.0.1:5432/r2studio R2STUDIO_API_URL=http://127.0.0.1:3001 npm run test:integration`은 19개 통과·skip 0이었다. atomicity fixture의 의도된 trigger 오류 로그는 해당 rollback assertion의 관찰값이다.
+- `runner-stage`는 static stage이므로 포함된 sanitized tree 변경 직후 command verifier가 stale fingerprint error를 반환하는 것이 정상이다. operator가 Worker/runner를 멈춘 뒤 stage를 재publish하지 않으면 mutable Builder→verifier 자동 흐름을 제공하지 않는다.
+- blocker/next action: Codex capability·credential/egress broker, per-verification atomic stage publish/GC, snapshot 전체 deadline·entry/byte limit, job별 Docker/VM isolation, runner-side `workspace.file.v1` artifact capture와 Worker source mount 제거, immutable evidence는 아직 없다. 이 조건을 충족하기 전에는 P0-3b.1 또는 production deployment로 승격하지 않는다.
 
 ### P1 — Worker lifecycle, 루프 제어, 단일 실행 모델
 

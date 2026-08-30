@@ -169,7 +169,7 @@ export class CompanyWorker {
   }
 
   private async executeTask(agent: AgentRow, task: TaskRow): Promise<void> {
-    const runnerBlocker = this.runnerPreflightBlocker(agent, [], this.fallbackRuntime === undefined);
+    const runnerBlocker = await this.runnerPreflightBlocker(agent, [], this.fallbackRuntime === undefined);
     if (runnerBlocker) {
       await this.blockTaskForPreflight(agent, task, runnerBlocker, "heartbeat.task.runner_blocked");
       return;
@@ -440,7 +440,7 @@ export class CompanyWorker {
           return { kind: "blocked", issueId: issue.id };
         }
         const criteria = await loadIssueCriteria(client, issue.id, issue.criteriaRevision);
-        const runnerBlocker = this.runnerPreflightBlocker(agent, criteria, false);
+        const runnerBlocker = await this.runnerPreflightBlocker(agent, criteria, false);
         if (runnerBlocker) {
           await this.recordPreflightBlock(client, agent, issue, contract, runnerBlocker);
           return { kind: "blocked", issueId: issue.id };
@@ -514,7 +514,7 @@ export class CompanyWorker {
     if (contractBlocker) return contractBlocker;
     const unavailableTools = contract.contract.allowedTools.filter((tool) => !policy.allowedTools.includes(tool));
     if (unavailableTools.length > 0) return { code: "tool_policy_mismatch", message: `실행 계약이 요구한 도구(${unavailableTools.join(", ")})가 담당 Agent 정책에 없습니다.`, nextAction: "Agent 정책을 확장하거나 실행 계약의 allowedTools를 담당 Agent 권한의 부분집합으로 수정하십시오." };
-    const runnerBlocker = this.runnerPreflightBlocker(agent, criteria, this.fallbackRuntime === undefined);
+    const runnerBlocker = await this.runnerPreflightBlocker(agent, criteria, this.fallbackRuntime === undefined);
     if (runnerBlocker) return runnerBlocker;
     if (policy.monthlySpendCents + policy.estimatedRunCents > policy.maxMonthlyCents) return { code: "agent_monthly_budget_exhausted", message: "담당 Agent의 월 실행 예산이 다음 실행 예약 비용을 감당하지 못합니다.", nextAction: "Agent 월 예산 또는 예약 비용을 조정한 뒤 Issue를 todo로 재개하십시오." };
     const usage = await client.query<{ runCount: number; failureCount: number; reservedCents: number }>(
@@ -538,11 +538,11 @@ export class CompanyWorker {
     return undefined;
   }
 
-  private runnerPreflightBlocker(
+  private async runnerPreflightBlocker(
     agent: Pick<AgentRow, "runtimeType">,
     criteria: readonly IssueCriterionContract[],
     requireCodexRunner: boolean
-  ): CheckoutBlocker | undefined {
+  ): Promise<CheckoutBlocker | undefined> {
     const operations = new Set<IsolatedRunnerOperation>();
     if (requireCodexRunner && agent.runtimeType === "codex_cli") operations.add("codex");
     if (criteria.some((criterion) => criterion.verifierKey !== null && getVerifierDefinition(criterion.verifierKey)?.kind === "command")) {
@@ -550,7 +550,7 @@ export class CompanyWorker {
     }
     for (const operation of operations) {
       try {
-        this.runnerClient.assertAvailable(operation);
+        await this.runnerClient.preflight(operation);
       } catch (error: unknown) {
         const detail = redactText(error instanceof Error ? error.message : String(error));
         const operationLabel = operation === "codex" ? "Codex 실행" : "command verifier 실행";

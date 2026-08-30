@@ -1,5 +1,8 @@
 node_modules/
+.runner-jobs/
+runtime/runner-workspaces/
 .r2studio/
+.r2studio-codex-home/
 dist/
 .env
 .env.*

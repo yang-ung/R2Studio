@@ -57,6 +57,9 @@ npm run test:integration
 - `test/issue-state.test.ts`: 역할별 Issue 상태 전이표와 terminal 상태 봉쇄
 - `test/openai-runtime.test.ts`: OpenAI adapter
 - `test/codex-runtime.test.ts`: Codex CLI 격리와 schema 호출
+- `test/runner-client.test.ts`: runner health/capability preflight, local fallback 차단, source revision race
+- `test/runner-service.test.ts`: authenticated fixed command registry, stage/lockfile mismatch, snapshot cleanup
+- `test/runner-workspace-stage.test.ts`: credential·생성물 exclusion, symbolic link 거부, executable bit fingerprint
 - `test/integration.test.ts`: 실제 PostgreSQL/API/Worker/Reviewer batch 흐름, criterion/실행 계약 revision, legacy upgrade, CAS·checkout lease 충돌, 계약 preflight fail-closed, evidence gate
 
 통합 테스트의 skip은 성공으로 간주하지 않는다. DB 또는 API를 변경했다면 의존 서비스를 기동해 반드시 실행한다.

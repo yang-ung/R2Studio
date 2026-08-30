@@ -144,7 +144,7 @@ export class RunnerCodexRuntime implements LlmRuntime {
   public constructor(private readonly runnerClient: RunnerClient) {}
 
   public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
-    this.runnerClient.assertAvailable("codex");
+    await this.runnerClient.preflight("codex");
     const result = await this.runnerClient.runCodex({
       agent: {
         id: input.agent.id,

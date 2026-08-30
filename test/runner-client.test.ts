@@ -9,6 +9,7 @@ import {
   HttpRunnerClient,
   RunnerUnavailableError,
   UnavailableRunnerClient,
+  waitForConfiguredRunnerReady,
   type RunnerClient,
   type RunnerCodexRequest,
   type RunnerCommandVerifierRequest,
@@ -17,6 +18,8 @@ import {
 import { RunnerCodexRuntime, type RuntimeAgent } from "../src/worker/runtime.js";
 import { criteriaFromInput, evaluateVerificationBatch } from "../src/worker/verifiers.js";
 import { ensureWorkspaceReference } from "../src/worker/workspace-policy.js";
+import { VERIFIER_REGISTRY_DIGEST } from "../src/shared/verifier-registry.js";
+import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 
 const emptyHash = createHash("sha256").update("").digest("hex");
 
@@ -26,6 +29,14 @@ class RecordingRunnerClient implements RunnerClient {
 
   public assertAvailable(): void {
     // Test double은 모든 capability를 명시적으로 허용한다.
+  }
+
+  public async preflight(): Promise<void> {
+    // Test double은 health/capability를 모두 준비된 것으로 표현한다.
+  }
+
+  public async preflightReadiness(): Promise<void> {
+    // scheduler 기동 대기는 test double의 ready 상태를 그대로 사용한다.
   }
 
   public async runCodex(input: RunnerCodexRequest): Promise<unknown> {
@@ -96,17 +107,66 @@ test("runner HTTP 응답의 verifier outcome과 exit code가 모순되면 fail-c
       }
     }), { status: 200, headers: { "content-type": "application/json" } });
   }) as unknown as typeof fetch;
-  const runner = new HttpRunnerClient("https://runner.example.test", "test-token", fetchImplementation);
+  const runner = new HttpRunnerClient("https://runner.example.test", "0123456789abcdef0123456789abcdef", fetchImplementation);
   await assert.rejects(
     () => runner.runCommandVerifier({
       verifierKey: "npm.test.v1",
       verifierDefinitionDigest: "0".repeat(64),
       timeoutMs: 1_000,
+      workspaceFingerprint: "0".repeat(64),
       workspace: { rootKey: "projects", relativePath: "r2studio" }
     }),
     RunnerUnavailableError
   );
   assert.equal(requestInit?.redirect, "error");
+});
+
+test("runner health capability가 없으면 checkout 전 preflight가 fail-closed 한다", async () => {
+  let healthRequests = 0;
+  const fetchImplementation = (async (input: RequestInfo | URL): Promise<Response> => {
+    const url = new URL(String(input));
+    assert.equal(url.pathname, "/v1/health");
+    healthRequests += 1;
+    return new Response(JSON.stringify({
+      version: 1,
+      ready: true,
+      capabilities: ["command_verifier"],
+      verifierRegistryDigest: VERIFIER_REGISTRY_DIGEST,
+      limits: { maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
+  const runner = new HttpRunnerClient("https://runner.example.test", "0123456789abcdef0123456789abcdef", fetchImplementation);
+  await runner.preflight("command_verifier");
+  await assert.rejects(() => runner.preflight("codex"), (error: unknown) => error instanceof RunnerUnavailableError && error.operation === "codex");
+  assert.equal(healthRequests, 1);
+});
+
+test("command verifier registry digest 불일치와 runner 기동 race는 lease 전 preflight에서 차단한다", async () => {
+  let healthRequests = 0;
+  const fetchImplementation = (async (): Promise<Response> => {
+    healthRequests += 1;
+    return new Response(JSON.stringify({
+      version: 1,
+      ready: healthRequests >= 2,
+      capabilities: ["command_verifier"],
+      verifierRegistryDigest: "0".repeat(64),
+      limits: { maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
+  const environment = {
+    R2STUDIO_RUNNER_URL: "https://runner.example.test",
+    R2STUDIO_RUNNER_TOKEN: "0123456789abcdef0123456789abcdef"
+  };
+  await waitForConfiguredRunnerReady(environment, {
+    maxWaitMs: 100,
+    initialDelayMs: 1,
+    maxDelayMs: 1,
+    fetchImplementation,
+    sleep: async () => undefined
+  });
+  const runner = new HttpRunnerClient("https://runner.example.test", environment.R2STUDIO_RUNNER_TOKEN, fetchImplementation);
+  await assert.rejects(() => runner.preflight("command_verifier"), RunnerUnavailableError);
+  assert.ok(healthRequests >= 3);
 });
 
 test("Codex runner 요청에는 logical workspace와 prompt만 포함하고 raw 경로를 보내지 않는다", async () => {
@@ -146,12 +206,52 @@ test("command verifier는 local npm을 실행하지 않고 runner의 logical wor
   }
 });
 
+test("verifier 실행 중 source revision이 바뀌면 원격 PASS를 완료 근거로 승격하지 않는다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-source-race-"));
+  const workspace = await ensureWorkspaceReference({ rootKey: "test", relativePath: "workspace" }, { test: root });
+  const mutatingRunner: RunnerClient = {
+    assertAvailable(): void {
+      // test double은 transport/capability preflight를 통과한다.
+    },
+    async preflightReadiness(): Promise<void> {
+      // 이 test는 verifier 결과와 source revision 결합만 검증한다.
+    },
+    async preflight(): Promise<void> {
+      // 이 test는 verifier 결과와 source revision 결합만 검증한다.
+    },
+    async runCodex(): Promise<unknown> {
+      return { summary: "unused" };
+    },
+    async runCommandVerifier(): Promise<RunnerCommandVerifierResult> {
+      await writeFile(join(workspace.path, "changed-during-verification.txt"), "changed", "utf8");
+      return { outcome: "pass", exitCode: 0, durationMs: 1, stdoutSha256: emptyHash, stderrSha256: emptyHash, outputExcerpt: "remote pass" };
+    }
+  };
+  try {
+    await writeFile(join(workspace.path, "package.json"), "{}", "utf8");
+    const sourceBefore = await fingerprintVerifierWorkspace(workspace.path);
+    const criteria = criteriaFromInput([{ id: "npm-test", description: "source revision race를 검증한다.", verifierKey: "npm.test.v1", verifierConfig: {} }]);
+    const batch = await evaluateVerificationBatch({ criteria, workspace, runnerClient: mutatingRunner });
+    assert.equal(batch.workspaceFingerprint, sourceBefore);
+    assert.equal(batch.outcome, "error");
+    assert.equal(batch.results[0]?.outcome, "error");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("in-process runner가 모순된 verifier 결과를 반환해도 PASS evidence로 저장하지 않는다", async () => {
   const root = await mkdtemp(join(tmpdir(), "r2studio-runner-invalid-result-"));
   const workspace = await ensureWorkspaceReference({ rootKey: "test", relativePath: "workspace" }, { test: root });
   const malformedRunner: RunnerClient = {
     assertAvailable(): void {
       // transport 검증을 우회한 결과도 소비 지점에서 다시 거부해야 한다.
+    },
+    async preflight(): Promise<void> {
+      // malformed result 검증은 health probe와 독립적으로 소비 지점에서 수행한다.
+    },
+    async preflightReadiness(): Promise<void> {
+      // 테스트는 verifier 결과 소비 경로만 검증한다.
     },
     async runCodex(): Promise<unknown> {
       return { summary: "unused" };

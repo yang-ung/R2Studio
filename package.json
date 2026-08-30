@@ -7,6 +7,8 @@
     "dev": "concurrently -k \"npm:api\" \"npm:worker\" \"npm:web\"",
     "api": "tsx src/server/index.ts",
     "worker": "tsx src/worker/index.ts",
+    "runner": "tsx src/runner/index.ts",
+    "runner:stage": "tsx src/runner/stage-workspaces.ts",
     "db:migrate": "tsx src/server/migrate.ts",
     "web": "vite --config web/vite.config.ts",
     "start": "npm run dev",

@@ -1,37 +1,38 @@
+import { readFileSync } from "node:fs";
 import { z } from "zod";
-import type { WorkspaceReference } from "./workspace-policy.js";
+import {
+  parseRunnerCommandVerifierResult,
+  runnerHealthSchema,
+  type IsolatedRunnerOperation,
+  type RunnerCodexRequest,
+  type RunnerCommandVerifierRequest,
+  type RunnerCommandVerifierResult,
+  type RunnerHealth
+} from "../shared/runner-contract.js";
 import { redactText } from "../shared/redaction.js";
+import { VERIFIER_REGISTRY_DIGEST } from "../shared/verifier-registry.js";
+
+export {
+  parseRunnerCommandVerifierResult,
+  type IsolatedRunnerOperation,
+  type RunnerCodexRequest,
+  type RunnerCommandVerifierRequest,
+  type RunnerCommandVerifierResult,
+  type RunnerHealth
+} from "../shared/runner-contract.js";
 
 export const RUNNER_URL_ENV = "R2STUDIO_RUNNER_URL";
 export const RUNNER_TOKEN_ENV = "R2STUDIO_RUNNER_TOKEN";
+export const RUNNER_TOKEN_FILE_ENV = "R2STUDIO_RUNNER_TOKEN_FILE";
+export const RUNNER_STARTUP_WAIT_MS_ENV = "R2STUDIO_RUNNER_STARTUP_WAIT_MS";
 
-export type IsolatedRunnerOperation = "codex" | "command_verifier";
-
-export interface RunnerCodexRequest {
-  agent: {
-    id: string;
-    slug: string;
-    name: string;
-    role: string;
-    model: string | null;
-    allowedTools: string[];
-    maxRuntimeSeconds: number;
-  };
-  workspace: WorkspaceReference;
-  prompt: string;
-}
-
-export interface RunnerCommandVerifierRequest {
-  verifierKey: string;
-  verifierDefinitionDigest: string;
-  timeoutMs: number;
-  workspace: WorkspaceReference;
-}
-
-export type RunnerCommandVerifierOutcome = "pass" | "fail" | "timeout" | "error";
+const RUNNER_TOKEN_MIN_BYTES = 32;
+const HEALTH_CACHE_TTL_MS = 5_000;
 
 export interface RunnerClient {
   assertAvailable(operation: IsolatedRunnerOperation): void;
+  preflightReadiness(): Promise<void>;
+  preflight(operation: IsolatedRunnerOperation): Promise<void>;
   runCodex(input: RunnerCodexRequest): Promise<unknown>;
   runCommandVerifier(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult>;
 }
@@ -48,30 +49,6 @@ export class RunnerUnavailableError extends Error {
   }
 }
 
-const commandVerifierResultBaseSchema = z.object({
-  durationMs: z.number().int().nonnegative().max(10 * 60 * 1_000),
-  stdoutSha256: z.string().regex(/^[a-f0-9]{64}$/),
-  stderrSha256: z.string().regex(/^[a-f0-9]{64}$/),
-  outputExcerpt: z.string().max(4_096)
-}).strict();
-
-const commandVerifierResultSchema = z.discriminatedUnion("outcome", [
-  commandVerifierResultBaseSchema.extend({ outcome: z.literal("pass"), exitCode: z.literal(0) }),
-  commandVerifierResultBaseSchema.extend({ outcome: z.literal("fail"), exitCode: z.number().int().refine((code) => code !== 0, "fail 결과의 exitCode는 0이 아니어야 합니다.") }),
-  commandVerifierResultBaseSchema.extend({ outcome: z.literal("timeout"), exitCode: z.null() }),
-  commandVerifierResultBaseSchema.extend({ outcome: z.literal("error"), exitCode: z.null() })
-]);
-
-export type RunnerCommandVerifierResult = z.infer<typeof commandVerifierResultSchema>;
-
-/**
- * HTTP adapter 밖의 test double이나 future transport도 동일한 evidence 불변식을
- * 우회하지 못하도록 verifier 결과를 소비 직전에 다시 검증한다.
- */
-export function parseRunnerCommandVerifierResult(value: unknown): RunnerCommandVerifierResult {
-  return commandVerifierResultSchema.parse(value);
-}
-
 const responseEnvelopeSchema = z.object({ result: z.unknown() }).strict();
 
 /**
@@ -83,6 +60,14 @@ export class UnavailableRunnerClient implements RunnerClient {
 
   public assertAvailable(operation: IsolatedRunnerOperation): void {
     throw new RunnerUnavailableError(operation, this.reason);
+  }
+
+  public async preflight(operation: IsolatedRunnerOperation): Promise<void> {
+    this.assertAvailable(operation);
+  }
+
+  public async preflightReadiness(): Promise<void> {
+    this.assertAvailable("command_verifier");
   }
 
   public async runCodex(_input: RunnerCodexRequest): Promise<unknown> {
@@ -97,26 +82,42 @@ export class UnavailableRunnerClient implements RunnerClient {
 export type RunnerFetch = typeof fetch;
 
 /**
- * 신뢰된 runner supervisor의 단일 job API adapter다. 이 client는 host path,
- * DB credential, API token을 전달하지 않고 logical workspace reference만 보낸다.
+ * 신뢰된 runner supervisor의 job/health API adapter다. health 응답은 짧게만
+ * cache해 capability 철회가 checkout 전 차단으로 빠르게 반영되게 한다.
  */
 export class HttpRunnerClient implements RunnerClient {
   private readonly jobsEndpoint: URL;
+  private readonly healthEndpoint: URL;
+  private healthCache: { expiresAt: number; value: RunnerHealth } | undefined;
+  private healthInFlight: Promise<RunnerHealth> | undefined;
 
   public constructor(
     endpoint: string,
     private readonly token: string,
     private readonly fetchImplementation: RunnerFetch = fetch
   ) {
-    this.jobsEndpoint = runnerJobsEndpoint(endpoint);
-    if (!token.trim()) {
-      throw new Error(`${RUNNER_TOKEN_ENV}은 비어 있을 수 없습니다.`);
+    this.jobsEndpoint = runnerEndpoint(endpoint, "v1/jobs");
+    this.healthEndpoint = runnerEndpoint(endpoint, "v1/health");
+    if (Buffer.byteLength(token, "utf8") < RUNNER_TOKEN_MIN_BYTES) {
+      throw new Error(`${RUNNER_TOKEN_ENV}은 최소 ${RUNNER_TOKEN_MIN_BYTES} byte의 무작위 값이어야 합니다.`);
     }
   }
 
   public assertAvailable(_operation: IsolatedRunnerOperation): void {
-    // endpoint와 token은 constructor에서 검증했다. live health는 실제 job 요청의
-    // 결과로 판정해 stale probe가 실행 허용 근거가 되지 않게 한다.
+    // constructor가 URL과 token의 정적 계약을 검증한다. live capability는
+    // checkout 전에 preflight에서 확인해 run/lease/cost 예약보다 앞선다.
+  }
+
+  public async preflight(operation: IsolatedRunnerOperation): Promise<void> {
+    const health = await this.assertReady(operation);
+    if (!health.capabilities.includes(operation)) throw new RunnerUnavailableError(operation, `runner가 ${operation} capability를 광고하지 않습니다.`);
+    if (operation === "command_verifier" && health.verifierRegistryDigest !== VERIFIER_REGISTRY_DIGEST) {
+      throw new RunnerUnavailableError(operation, "runner verifier registry digest가 Worker registry와 일치하지 않습니다.");
+    }
+  }
+
+  public async preflightReadiness(): Promise<void> {
+    await this.assertReady("command_verifier");
   }
 
   public async runCodex(input: RunnerCodexRequest): Promise<unknown> {
@@ -129,6 +130,49 @@ export class HttpRunnerClient implements RunnerClient {
       return parseRunnerCommandVerifierResult(result);
     } catch (error: unknown) {
       throw new RunnerUnavailableError("command_verifier", redactText(`runner command verifier 응답 계약 위반: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
+  private async getHealth(operation: IsolatedRunnerOperation): Promise<RunnerHealth> {
+    const now = Date.now();
+    if (this.healthCache && this.healthCache.expiresAt > now) return this.healthCache.value;
+    if (this.healthInFlight) return this.healthInFlight;
+    const request = this.fetchHealth(operation);
+    this.healthInFlight = request;
+    try {
+      const health = await request;
+      // ready=false는 Compose startup race 동안 즉시 다시 확인해야 하므로 cache하지 않는다.
+      this.healthCache = health.ready ? { value: health, expiresAt: Date.now() + HEALTH_CACHE_TTL_MS } : undefined;
+      return health;
+    } finally {
+      this.healthInFlight = undefined;
+    }
+  }
+
+  private async assertReady(operation: IsolatedRunnerOperation): Promise<RunnerHealth> {
+    this.assertAvailable(operation);
+    const health = await this.getHealth(operation);
+    if (!health.ready) throw new RunnerUnavailableError(operation, "runner health가 ready=false입니다.");
+    return health;
+  }
+
+  private async fetchHealth(operation: IsolatedRunnerOperation): Promise<RunnerHealth> {
+    let response: Response;
+    try {
+      response = await this.fetchImplementation(this.healthEndpoint, {
+        method: "GET",
+        headers: { authorization: `Bearer ${this.token}`, accept: "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(5_000)
+      });
+    } catch (error: unknown) {
+      throw new RunnerUnavailableError(operation, redactText(`runner health 요청 실패: ${error instanceof Error ? error.message : String(error)}`));
+    }
+    if (!response.ok) throw new RunnerUnavailableError(operation, `runner health HTTP ${response.status}`);
+    try {
+      return runnerHealthSchema.parse(await response.json());
+    } catch (error: unknown) {
+      throw new RunnerUnavailableError(operation, redactText(`runner health 응답 계약 위반: ${error instanceof Error ? error.message : String(error)}`));
     }
   }
 
@@ -150,6 +194,7 @@ export class HttpRunnerClient implements RunnerClient {
       throw new RunnerUnavailableError(operation, redactText(`runner 요청 실패: ${error instanceof Error ? error.message : String(error)}`));
     }
     if (!response.ok) {
+      this.healthCache = undefined;
       throw new RunnerUnavailableError(operation, `runner HTTP ${response.status}`);
     }
     let body: unknown;
@@ -171,9 +216,14 @@ export function createRunnerClientFromEnvironment(
   fetchImplementation: RunnerFetch = fetch
 ): RunnerClient {
   const endpoint = environment[RUNNER_URL_ENV]?.trim();
-  const token = environment[RUNNER_TOKEN_ENV]?.trim();
   if (!endpoint) return new UnavailableRunnerClient(`${RUNNER_URL_ENV}이 설정되지 않았습니다.`);
-  if (!token) return new UnavailableRunnerClient(`${RUNNER_TOKEN_ENV}이 설정되지 않았습니다.`);
+  let token: string | undefined;
+  try {
+    token = runnerTokenFromEnvironment(environment);
+  } catch (error: unknown) {
+    return new UnavailableRunnerClient(redactText(error instanceof Error ? error.message : String(error)));
+  }
+  if (!token) return new UnavailableRunnerClient(`${RUNNER_TOKEN_ENV} 또는 ${RUNNER_TOKEN_FILE_ENV}이 설정되지 않았습니다.`);
   try {
     return new HttpRunnerClient(endpoint, token, fetchImplementation);
   } catch (error: unknown) {
@@ -181,7 +231,75 @@ export function createRunnerClientFromEnvironment(
   }
 }
 
-function runnerJobsEndpoint(endpoint: string): URL {
+export interface RunnerStartupWaitOptions {
+  maxWaitMs?: number;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  fetchImplementation?: RunnerFetch;
+  sleep?: (milliseconds: number) => Promise<void>;
+}
+
+/**
+ * Compose가 runner service를 막 기동한 경우에만 scheduler 시작을 잠시 늦춘다.
+ * capability는 Issue별 preflight가 확인하므로 여기서는 authenticated ready만 본다.
+ */
+export async function waitForConfiguredRunnerReady(
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+  options: RunnerStartupWaitOptions = {}
+): Promise<void> {
+  const endpoint = environment[RUNNER_URL_ENV]?.trim();
+  const inlineToken = environment[RUNNER_TOKEN_ENV]?.trim();
+  const tokenFile = environment[RUNNER_TOKEN_FILE_ENV]?.trim();
+  const hasCredential = Boolean(inlineToken || tokenFile);
+  if (!endpoint && !hasCredential) return;
+  if (!endpoint || !hasCredential) {
+    throw new Error(`${RUNNER_URL_ENV}과 ${RUNNER_TOKEN_ENV} 또는 ${RUNNER_TOKEN_FILE_ENV}은 함께 설정해야 합니다.`);
+  }
+  const runner = createRunnerClientFromEnvironment(environment, options.fetchImplementation);
+  if (!(runner instanceof HttpRunnerClient)) {
+    throw new Error("configured runner 설정을 초기화할 수 없습니다.");
+  }
+  const maxWaitMs = boundedStartupWait(options.maxWaitMs ?? 30_000, "maxWaitMs");
+  let delayMs = boundedStartupWait(options.initialDelayMs ?? 250, "initialDelayMs");
+  const maxDelayMs = boundedStartupWait(options.maxDelayMs ?? 2_000, "maxDelayMs");
+  const sleep = options.sleep ?? ((milliseconds: number) => new Promise<void>((resolveSleep) => setTimeout(resolveSleep, milliseconds)));
+  const deadline = Date.now() + maxWaitMs;
+  let lastError: unknown;
+  while (true) {
+    try {
+      await runner.preflightReadiness();
+      return;
+    } catch (error: unknown) {
+      lastError = error;
+    }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      const detail = redactText(lastError instanceof Error ? lastError.message : String(lastError));
+      throw new Error(`configured runner가 ${maxWaitMs}ms 안에 ready 상태가 되지 않았습니다: ${detail}`);
+    }
+    await sleep(Math.min(delayMs, remainingMs));
+    delayMs = Math.min(delayMs * 2, maxDelayMs);
+  }
+}
+
+function runnerTokenFromEnvironment(environment: Readonly<Record<string, string | undefined>>): string | undefined {
+  const inlineToken = environment[RUNNER_TOKEN_ENV]?.trim();
+  const tokenFile = environment[RUNNER_TOKEN_FILE_ENV]?.trim();
+  if (inlineToken && tokenFile) throw new Error(`${RUNNER_TOKEN_ENV}과 ${RUNNER_TOKEN_FILE_ENV}은 함께 설정할 수 없습니다.`);
+  if (!tokenFile) return inlineToken;
+  try {
+    return readFileSync(tokenFile, "utf8").trim();
+  } catch {
+    throw new Error(`${RUNNER_TOKEN_FILE_ENV}을 읽을 수 없습니다.`);
+  }
+}
+
+function boundedStartupWait(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 1 || value > 120_000) throw new Error(`${name}은 1 이상 120000 이하의 정수여야 합니다.`);
+  return value;
+}
+
+function runnerEndpoint(endpoint: string, path: string): URL {
   let base: URL;
   try {
     base = new URL(endpoint);
@@ -192,5 +310,5 @@ function runnerJobsEndpoint(endpoint: string): URL {
     throw new Error(`${RUNNER_URL_ENV}은 credential, query, fragment 없는 HTTP(S) base URL이어야 합니다.`);
   }
   base.pathname = base.pathname.endsWith("/") ? base.pathname : `${base.pathname}/`;
-  return new URL("v1/jobs", base);
+  return new URL(path, base);
 }

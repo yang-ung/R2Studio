@@ -1,0 +1,71 @@
+import { createHash } from "node:crypto";
+
+export const verifierKeys = ["workspace.file.v1", "npm.typecheck.v1", "npm.test.v1", "npm.build.v1"] as const;
+export type VerifierKey = (typeof verifierKeys)[number];
+
+export interface WorkspaceFileVerifierDefinition {
+  key: "workspace.file.v1";
+  kind: "workspace_file";
+  description: string;
+}
+
+export interface CommandVerifierDefinition {
+  key: Exclude<VerifierKey, "workspace.file.v1">;
+  kind: "command";
+  description: string;
+  command: string;
+  args: readonly string[];
+  timeoutMs: number;
+}
+
+export type VerifierDefinition = WorkspaceFileVerifierDefinition | CommandVerifierDefinition;
+
+const verifierRegistry: Readonly<Record<VerifierKey, VerifierDefinition>> = Object.freeze({
+  "workspace.file.v1": { key: "workspace.file.v1", kind: "workspace_file", description: "등록된 workspace 상대 경로의 일반 파일과 SHA-256을 확인한다." },
+  "npm.typecheck.v1": { key: "npm.typecheck.v1", kind: "command", description: "고정 argv `npm run typecheck`를 실행한다.", command: "npm", args: ["run", "typecheck"], timeoutMs: 120_000 },
+  "npm.test.v1": { key: "npm.test.v1", kind: "command", description: "고정 argv `npm test`를 실행한다.", command: "npm", args: ["test"], timeoutMs: 120_000 },
+  "npm.build.v1": { key: "npm.build.v1", kind: "command", description: "고정 argv `npm run build`를 실행한다.", command: "npm", args: ["run", "build"], timeoutMs: 120_000 }
+});
+
+const registryDigestPayload = Object.values(verifierRegistry)
+  .map((definition) => ({ ...definition, args: definition.kind === "command" ? [...definition.args] : [] }))
+  .sort((left, right) => left.key.localeCompare(right.key));
+
+export const VERIFIER_REGISTRY_DIGEST = sha256(stableJson(registryDigestPayload));
+const verifierDefinitionDigests = new Map<VerifierKey, string>(verifierKeys.map((key) => [key, sha256(stableJson(verifierRegistry[key]))]));
+export const MAX_COMMAND_VERIFIER_TIMEOUT_MS = Math.max(...Object.values(verifierRegistry).flatMap((definition) => definition.kind === "command" ? [definition.timeoutMs] : []));
+
+export interface VerifierCatalogItem {
+  key: VerifierKey;
+  description: string;
+  requiresArtifactPath: boolean;
+}
+
+export function listVerifierCatalog(): VerifierCatalogItem[] {
+  return verifierKeys.map((key) => {
+    const definition = verifierRegistry[key];
+    return { key, description: definition.description, requiresArtifactPath: definition.kind === "workspace_file" };
+  });
+}
+
+export function getVerifierDefinition(key: string): VerifierDefinition | undefined {
+  return (verifierRegistry as Readonly<Record<string, VerifierDefinition | undefined>>)[key];
+}
+
+export function verifierDefinitionDigest(key: string): string | undefined {
+  return verifierDefinitionDigests.get(key as VerifierKey);
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value === "boolean" || typeof value === "number" || typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(",")}]`;
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(",")}}`;
+  }
+  throw new Error("verifier 계약에는 JSON 호환 값만 사용할 수 있습니다.");
+}

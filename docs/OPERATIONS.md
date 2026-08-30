@@ -50,8 +50,15 @@ curl --fail http://127.0.0.1:5174
 | `R2STUDIO_BOOTSTRAP_DISPLAY_NAME` | API | `Local Owner` | bootstrap principal 표시 이름 |
 | `R2STUDIO_WORKSPACE_ROOTS_JSON` | API/Worker | 개발 기본 `{"agents":"<cwd>/runtime/agents"}` | logical `rootKey`→절대 root JSON map. Compose 기본값은 `{"agents":"/app/runtime/agents","projects":"/app/runtime/projects"}`이다. |
 | `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH` | Worker Compose | `.` | trusted host source를 Worker의 `/app/runtime/projects/default`로 mount한다. 기본 root `projects`에서는 `relativePath: "default"`를 사용한다. home directory나 여러 프로젝트를 한 번에 mount하지 않는다. |
-| `R2STUDIO_RUNNER_URL` | Worker | 비어 있음 | trusted runner의 credential/query/fragment 없는 HTTP(S) base URL. `codex_cli` 또는 `npm.*.v1` verifier가 필요한 checkout에서 비어 있으면 fail-closed 한다. |
-| `R2STUDIO_RUNNER_TOKEN` | Worker | 비어 있음 | trusted runner job API의 bearer token. URL과 함께 있어야 한다. |
+| `R2STUDIO_RUNNER_URL` | Worker | 비어 있음 | runner의 credential/query/fragment 없는 HTTP(S) base URL. `codex_cli` 또는 `npm.*.v1` verifier가 필요한 checkout에서 비어 있으면 fail-closed 한다. |
+| `R2STUDIO_RUNNER_TOKEN` | Worker/runner | 비어 있음 | 최소 32 byte bearer token. `R2STUDIO_RUNNER_TOKEN_FILE`과 함께 설정할 수 없다. |
+| `R2STUDIO_RUNNER_TOKEN_FILE` | Worker/runner | 비어 있음 | 외부 secret injection이 제공한 token 파일. inline token과 상호 배타적이다. Compose는 값을 전달하지만 file volume/secret mount는 deployment override로 Worker와 runner 모두에 별도 제공해야 한다. |
+| `R2STUDIO_RUNNER_STARTUP_WAIT_MS` | Worker | `30000` | URL과 token이 모두 설정된 경우 scheduler 시작 전 authenticated `ready` health를 기다리는 1~120000ms 상한. timeout이면 Worker가 non-zero 종료해 restart 정책에 맡긴다. |
+| `R2STUDIO_RUNNER_WORKSPACE_ROOTS_JSON` | runner | Compose 고정값 | runner 전용 logical root→read-only sanitized staging volume mapping. raw source를 직접 가리키지 않는다. |
+| `R2STUDIO_RUNNER_JOB_ROOT` | runner | `/app/.runner-jobs` | verifier source snapshot·npm cache·tmp를 담는 writable job root. Compose에서는 tmpfs다. verifier workspace 밖의 절대 경로여야 한다. |
+| `R2STUDIO_RUNNER_PORT` | runner | `3002` | runner 내부 listener port. Compose는 host port를 publish하지 않는다. |
+| `R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS` | runner | `1` | 동시에 실행할 fixed command verifier 수. 1~16 정수다. |
+| `R2STUDIO_RUNNER_MAX_TIMEOUT_MS` | runner | `120000` | runner가 수락할 fixed command verifier timeout 상한. 현재 registry 최대 timeout 이상인 120000~600000ms 정수다. |
 | `OPENAI_API_KEY` | OpenAI Runtime | 해당 Runtime 사용 시 필수 | API key |
 | `LLM_RUNTIME_URL` | HTTP Runtime | 해당 Runtime 사용 시 필수 | HTTPS JSON endpoint. origin이 allowlist에 정확히 일치해야 한다. |
 | `LLM_RUNTIME_TOKEN` | HTTP Runtime | 선택 | bearer token |
@@ -71,13 +78,26 @@ curl --fail http://127.0.0.1:5174
 2. 직원의 `runtimeType`을 `openai_responses`, `model`을 실제 사용 모델로 설정한다.
 3. 작은 검증 Issue로 schema 응답과 예산 차감을 확인한다.
 
-### Codex와 command verifier runner
+### Command verifier runner
 
 1. 직원의 logical workspace `{ rootKey, relativePath }`가 허용 root를 가리키는지 확인한다. Project workspace가 있으면 우선하며, 없으면 담당 Agent workspace(없으면 `agents/<slug>/workspace`)를 사용한다. legacy raw workspace는 실행 전 차단된다.
-2. Worker에는 Codex binary를 설치하지 않는다. `codex_cli` Runtime과 `npm.typecheck.v1`/`npm.test.v1`/`npm.build.v1` verifier는 `R2STUDIO_RUNNER_URL`의 `POST /v1/jobs`로만 요청하고 redirect를 따르지 않는다. 요청은 version, operation(`codex` 또는 `command_verifier`), 논리 workspace, 축소한 Agent 정책과 redacted prompt만 포함하며 raw host path, Codex home, DB/API credential은 넣지 않는다.
-3. URL 또는 token이 없으면 Worker는 local fallback을 시도하지 않고 Builder/Reviewer/Legacy Task를 run·lock·비용 예약 전에 `isolated_runner_unavailable` checkpoint로 차단한다. endpoint의 HTTP 오류나 응답 계약 위반은 실제 job 요청 뒤에 실패하지만 역시 local fallback은 없다. command verifier의 `pass`는 exit code `0`, `fail`은 0이 아닌 exit code, `timeout`/`error`는 null exit code여야 한다.
+2. 32 byte 이상 무작위 token과 `R2STUDIO_RUNNER_URL=http://runner:3002`을 Worker와 runner에 동일하게 설정한 뒤 `docker compose --profile runner up --build`를 명시적으로 실행한다. profile은 raw Agent/Project source를 network 없는 `runner-stage`에만 read-only mount하고, runner에는 named volume의 sanitized stage만 mount한다. host port는 publish하지 않는다.
+3. Worker는 checkout 전에 bearer 인증 `GET /v1/health`로 `ready=true`, operation capability, command registry digest를 확인한다. URL/token 부재, health 오류, `ready=false`, capability/digest 불일치는 모두 run·lock·비용 예약 전에 `isolated_runner_unavailable` checkpoint로 차단되며 local fallback은 없다. URL과 token이 모두 설정된 Worker는 scheduler 시작 전에 `R2STUDIO_RUNNER_STARTUP_WAIT_MS` 동안 ready health를 backoff로 기다리고, timeout이면 restart한다.
+4. 현재 bundled runner는 `command_verifier`만 제공한다. `POST /v1/jobs`는 source-controlled `npm.typecheck.v1`/`npm.test.v1`/`npm.build.v1`의 key·definition digest·정확한 timeout·논리 workspace·sanitized tree SHA-256만 받고, command·argv·env·raw path를 받지 않는다. runner stage fingerprint가 Worker가 계산한 포함된 sanitized tree fingerprint와 다르면 child를 시작하지 않는다. `pass`는 exit code `0`, `fail`은 0이 아닌 exit code, `timeout`/`error`는 null exit code여야 한다.
+5. stage는 `.env`, `.env.*`, `.envrc`, `.direnv`, `.npmrc`, `.netrc`, `.r2studio-codex-home`을 포함한 known cloud/Codex credential directory, key/certificate·`*.log` 파일, `.DS_Store`, `.git`, `node_modules`, `coverage`, `.runner-jobs`, top-level `dist`, `web/dist`, symbolic link를 제외한다. 이 고정 목록은 arbitrary secret scanner가 아니다.
+6. 포함된 sanitized tree를 변경한 뒤에는 API로 stage를 갱신할 수 없다. Worker와 runner를 멈추고 다음 순서로 stage·runner를 재생성한 뒤 Worker를 다시 기동한다.
 
-현재 Compose의 `projects/default`와 `runtime/agents` mount는 logical path 검증 및 `workspace.file.v1` evidence를 위한 trusted local development 편의용으로 남아 있다. workspace resolver·artifact capture를 runner로 이전한 뒤에만 Worker mount를 제거할 수 있다. 따라서 현재 단계는 Codex/command의 fail-closed 실행 경계이지 physical runner isolation 완료가 아니다.
+   ```bash
+   docker compose --profile runner stop worker runner
+   docker compose --profile runner up -d --force-recreate runner-stage runner
+   docker compose --profile runner up -d worker
+   ```
+
+   stale stage는 runner HTTP `422`이며 command verifier `error`, Issue `blocked`로 귀결된다. 실행 중 stage 재생성은 지원하지 않는다.
+7. runner는 sanitized stage를 tmpfs snapshot으로 복사해 command를 실행한다. snapshot은 원본 변경을 막지만 container/job 수준 sandbox나 immutable evidence store가 아니다. 각 job은 staged `package-lock.json` SHA-256이 runner image에 bake된 dependency lock digest와 다르면 child를 시작하지 않는다.
+8. `codex_cli`는 현재 capability가 없으므로 의도적으로 preflight 차단된다. host `~/.codex`, `OPENAI_API_KEY`, DB/API/bootstrap token, Docker socket을 runner에 mount하지 않고 child에는 scrubbed 환경만 직접 전달한다. 다만 child와 runner는 같은 container·UID·PID namespace를 공유하므로 credential isolation은 제공하지 않는다. Codex credential broker와 egress 정책은 별도 승인·설계 후에만 추가한다.
+
+현재 Compose의 Worker `projects/default`와 `runtime/agents` mount는 logical path 검증 및 `workspace.file.v1` evidence를 위한 trusted local development 편의용으로 남아 있다. Worker mount 제거, runner-side artifact capture, per-job container/network none, immutable evidence가 구현되기 전에는 physical runner isolation을 주장하지 않는다.
 
 ### HTTP JSON
 
