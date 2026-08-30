@@ -104,11 +104,12 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 - request/response, Worker 기록, verifier excerpt에는 best-effort redaction을 적용한다.
 - 실행 계약 scope include/exclude는 여전히 prompt/checkpoint 정책이며 Runtime filesystem·network의 OS 수준 경계가 아니다.
 - command verifier마다 Docker job을 만든다. job은 image-owned harness만 실행하고, UID 10002, `network=none`, read-only root filesystem, capability 없음, selected generation subpath `/input:ro`, private tmpfs와 PID/CPU/memory/SHM 한도를 사용한다. runner는 Docker socket을 가진 root TCB로서 inspect-before-start와 timeout/오류 뒤 force-remove를 수행하며 job에는 socket·DB/API/runner credential을 전달하지 않는다. startup orphan recovery는 stage volume과 stable deployment supervisor ID에서 파생한 v2 scope label이 같은 job만 회수한다. `npm run test:e2e:runner`/CI는 actual Compose image binding·mount·profile baseline·own orphan 회수·foreign supervisor/legacy scope 보존·cleanup을 회귀 검증한다.
-- **P0-4a candidate workspace primitive (in_review):** runner만 writable로 mount한 별도 named volume에 pinned stage generation을 복제하고, image-owned fixture 뒤 scope·민감 경로·symlink·entry/byte·10 MiB changed-file 상한을 검사한다. 성공 후보는 parent generation, normalized scope digest, workspace fingerprint, file hash/size/executable diff manifest로 seal하며 source, stage generation, current pointer는 변경하지 않는다. 이것은 worker API, `codex` capability, candidate verifier, DB evidence, source 반영이 아니다.
+- **P0-4a / P0-4b.0 candidate producer binding (in_review):** runner만 writable로 mount한 별도 named volume에 pinned stage generation을 복제하고, image-owned fixture 뒤 scope·민감 경로·symlink·entry/byte·10 MiB changed-file 상한을 검사한다. 성공 후보의 `candidate.v2.json`은 parent generation, normalized scope digest, workspace fingerprint, file hash/size/executable diff manifest뿐 아니라 Issue·heartbeat run·실행 계약 revision/digest를 content digest와 함께 seal하고 exact pin은 manifest SHA-256을 대조한다. source, stage generation, current pointer는 변경하지 않으며 v1 candidate는 재발행 전까지 fail-closed한다. 이것은 worker API, `codex` capability, candidate verifier, DB evidence, source 반영이 아니다.
 
 추가 구현:
 
-- **P0-4b candidate verification/provenance binding:** candidate generation만 읽는 verifier request/response와 Builder·Reviewer DB evidence pin을 추가한다. source generation을 검증해 PASS해도 candidate가 fail하면 `in_review`를 금지하고, candidate/content/scope/contract digest mismatch와 failed/timeout candidate에서 PASS evidence가 남지 않음을 integration·actual Compose E2E로 검증한다.
+- **P0-4b.1 tagged candidate verifier (미구현):** verification batch request/response가 stage current, stage pin, candidate를 엄격한 tagged target으로 구분한다. candidate target은 execution ID, candidate pin, parent source pin, scope/change digest를 모두 요구하고 current pointer fallback 없이 candidate volume의 exact read-only subpath만 verifier에 전달한다.
+- **P0-4b.2 Worker/Reviewer provenance binding (미구현):** authenticated runner의 trusted candidate receipt만 Worker가 받아 Builder/Reviewer DB evidence에 target kind·candidate/parent/scope/change/contract·verifier image digest를 pin한다. candidate failure·timeout·tamper·foreign replay·source downgrade는 `in_review`를 열지 못하며, source 반영은 별도 사람 승인 작업으로 남긴다.
 - **P0-4c provider execution gate:** P0-4b 이후에만 non-root per-run writable job, provider-only egress proxy, broker가 발급한 short-lived credential, image digest/attestation, credential revocation·cleanup E2E를 설계·승인한다. 이 전에는 `codex` capability를 광고하지 않는다.
 - secret manager 연동, redaction coverage/retention 검증
 - DNS-aware egress proxy/firewall과 Runtime별 network policy
@@ -260,7 +261,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 
 ## 권장 구현 순서
 
-1. P0-4a 후보 작업공간의 unit/Compose E2E 검증과 P0-4b candidate verifier·Worker provenance 결속
+1. P0-4b.0 후보 producer binding의 unit/Compose E2E 검증과 P0-4b.1 candidate verifier·P0-4b.2 Worker provenance 결속
 2. 인증·권한과 secret/sandbox 통제
 3. Issue Approval·외부 action accounting·scope의 OS 수준 집행
 4. P0-4c provider credential/egress 승인 후 실제 Codex 실행 경계

@@ -66,8 +66,8 @@ async function main(): Promise<void> {
   const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots });
   const stageFreshnessValidator = new UnixSocketStageFreshnessValidator({ socketPath: stageFreshnessSocket });
   const verificationBatchExecutor = new FixedVerificationBatchExecutor({ stageRoot, commandVerifierExecutor: executor, workspaceFileVerifierExecutor, stageFreshnessValidator });
-  // candidate root은 아직 Codex capability를 여는 trigger가 아니다. P0-4a에서는 trusted
-  // runner가 sealed candidate primitive를 준비·검사할 수 있는 volume만 확보한다.
+  // candidate root은 아직 Codex capability를 여는 trigger가 아니다. P0-4a/4b.0에서는
+  // runner가 sealed producer binding을 포함한 candidate primitive를 준비·검사할 volume만 확보한다.
   const candidateWorkspaceManager = new CandidateWorkspaceManager({ stageRoot, candidateRoot });
   await candidateWorkspaceManager.assertAvailable();
   const app = createRunnerApp({

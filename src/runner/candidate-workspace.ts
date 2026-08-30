@@ -16,13 +16,18 @@ import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import {
   candidateChangeManifestSha256,
   candidateGenerationContentSha256,
+  candidateGenerationPinFromManifest,
+  candidateGenerationPinSchema,
   candidateGenerationManifestSchema,
+  CANDIDATE_GENERATION_FORMAT_VERSION,
   candidateWorkspaceExecutionRequestSchema,
   candidateWorkspaceScopeSha256,
   isCandidateChangePathAllowed,
   normalizeCandidateWorkspaceScope,
+  sameCandidateGenerationPin,
   type CandidateChange,
   type CandidateGenerationManifest,
+  type CandidateGenerationPin,
   type CandidateWorkspaceExecutionRequest
 } from "../shared/candidate-generation.js";
 import { sameRunnerWorkspaceReference } from "../shared/runner-generation.js";
@@ -39,7 +44,7 @@ import { resolvePinnedStageGeneration } from "./stage-generation.js";
 
 const CANDIDATE_PUBLISHING_DIRECTORY = ".publishing";
 const CANDIDATE_GENERATIONS_DIRECTORY = "candidates";
-const CANDIDATE_MANIFEST_FILE = "candidate.v1.json";
+const CANDIDATE_MANIFEST_FILE = "candidate.v2.json";
 
 export interface CandidateWorkspaceManagerOptions {
   stageRoot: string;
@@ -138,8 +143,9 @@ export class CandidateWorkspaceManager {
       const scopeSha256 = candidateWorkspaceScopeSha256(normalizedScope);
       const changeManifestSha256 = candidateChangeManifestSha256(changes);
       const manifest = candidateGenerationManifestSchema.parse({
-        version: 1,
+        version: CANDIDATE_GENERATION_FORMAT_VERSION,
         executionId: request.executionId,
+        binding: request.binding,
         inputGeneration: request.inputGeneration,
         workspace: request.workspace,
         scope: normalizedScope,
@@ -147,6 +153,7 @@ export class CandidateWorkspaceManager {
         generation: {
           generationId: request.executionId,
           contentSha256: candidateGenerationContentSha256({
+            binding: request.binding,
             inputGeneration: request.inputGeneration,
             workspace: request.workspace,
             scopeSha256,
@@ -182,7 +189,11 @@ export class CandidateWorkspaceManager {
     const parsedExecutionId = candidateWorkspaceExecutionRequestSchema.shape.executionId.parse(executionId);
     const root = await this.prepareCandidateRoot();
     const candidatePath = await canonicalChildDirectory(await ensurePrivateDirectory(root, CANDIDATE_GENERATIONS_DIRECTORY), parsedExecutionId);
-    const manifest = candidateGenerationManifestSchema.parse(await readCandidateJson(join(candidatePath, CANDIDATE_MANIFEST_FILE)));
+    const parsedManifest = candidateGenerationManifestSchema.safeParse(await readCandidateJson(join(candidatePath, CANDIDATE_MANIFEST_FILE)));
+    if (!parsedManifest.success) {
+      throw new CandidateWorkspaceError("candidate generation manifest 형식이 현재 sealed format과 일치하지 않습니다.");
+    }
+    const manifest = parsedManifest.data;
     if (manifest.executionId !== parsedExecutionId || manifest.generation.generationId !== parsedExecutionId) {
       throw new CandidateWorkspaceError("candidate generation manifest ID가 경로와 일치하지 않습니다.");
     }
@@ -202,6 +213,7 @@ export class CandidateWorkspaceManager {
       throw new CandidateWorkspaceError("candidate generation change manifest digest가 일치하지 않습니다.");
     }
     const expectedContentSha256 = candidateGenerationContentSha256({
+      binding: manifest.binding,
       inputGeneration: manifest.inputGeneration,
       workspace: manifest.workspace,
       scopeSha256,
@@ -210,6 +222,24 @@ export class CandidateWorkspaceManager {
     });
     if (expectedContentSha256 !== manifest.generation.contentSha256) {
       throw new CandidateWorkspaceError("candidate generation content digest가 manifest와 일치하지 않습니다.");
+    }
+    return manifest;
+  }
+
+  /**
+   * 다음 verifier 단계는 ID만으로 candidate를 선택하지 않는다. sealed manifest를 다시
+   * 검증하고 요청 pin 전체와 일치할 때만 candidate workspace를 사용할 수 있다.
+   */
+  public async resolvePinned(expectedValue: CandidateGenerationPin): Promise<CandidateGenerationManifest> {
+    const parsedExpected = candidateGenerationPinSchema.safeParse(expectedValue);
+    if (!parsedExpected.success) {
+      throw new CandidateWorkspaceError("candidate generation pin 형식이 올바르지 않습니다.");
+    }
+    const expected = parsedExpected.data;
+    const manifest = await this.resolve(expected.executionId);
+    const actual = candidateGenerationPinFromManifest(manifest);
+    if (!sameCandidateGenerationPin(actual, expected)) {
+      throw new CandidateWorkspaceError("candidate generation pin이 sealed manifest와 일치하지 않습니다.");
     }
     return manifest;
   }

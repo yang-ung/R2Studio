@@ -6,6 +6,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { CandidateWorkspaceError, CandidateWorkspaceManager } from "../src/runner/candidate-workspace.js";
 import { resolveCurrentStageGeneration } from "../src/runner/stage-generation.js";
+import {
+  CANDIDATE_GENERATION_FORMAT_VERSION,
+  candidateGenerationPinFromManifest,
+  type CandidateExecutionBinding
+} from "../src/shared/candidate-generation.js";
 import { stageRunnerWorkspaces } from "../src/runner/workspace-stage.js";
 import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 
@@ -14,6 +19,7 @@ interface CandidateFixture {
   stageRoot: string;
   candidateRoot: string;
   workspace: { rootKey: "projects"; relativePath: "default" };
+  binding: CandidateExecutionBinding;
   inputGeneration: {
     generationId: string;
     contentSha256: string;
@@ -33,6 +39,7 @@ test("candidate workspace는 pinned input을 복제해 허용 변경만 seal하�
     const sourceBefore = await fingerprintVerifierWorkspace(fixture.stageWorkspace);
     const result = await manager.create({
       executionId,
+      binding: fixture.binding,
       inputGeneration: fixture.inputGeneration,
       workspace: fixture.workspace,
       scope: { includePaths: ["src"], excludePaths: [] }
@@ -43,6 +50,7 @@ test("candidate workspace는 pinned input을 복제해 허용 변경만 seal하�
     });
 
     assert.equal(result.manifest.executionId, executionId);
+    assert.deepEqual(result.manifest.binding, fixture.binding);
     assert.deepEqual(result.manifest.inputGeneration, fixture.inputGeneration);
     assert.equal(result.manifest.changes.length, 1);
     assert.deepEqual(result.manifest.changes[0] && {
@@ -59,11 +67,17 @@ test("candidate workspace는 pinned input을 복제해 허용 변경만 seal하�
 
     const candidatePath = join(fixture.candidateRoot, "candidates", executionId);
     assert.equal(await readFile(join(candidatePath, "workspace", "src", "generated.ts"), "utf8"), "export const generated = true;\n");
-    const manifestOnDisk = JSON.parse(await readFile(join(candidatePath, "candidate.v1.json"), "utf8")) as { executionId?: string; generation?: { contentSha256?: string } };
+    const manifestOnDisk = JSON.parse(await readFile(join(candidatePath, "candidate.v2.json"), "utf8")) as { executionId?: string; generation?: { contentSha256?: string } };
     assert.equal(manifestOnDisk.executionId, executionId);
     assert.equal(manifestOnDisk.generation?.contentSha256, result.manifest.generation.contentSha256);
     assert.equal((await lstat(join(candidatePath, "workspace", "src", "generated.ts"))).mode & 0o222, 0, "seal 뒤 candidate file은 writable하면 안 됩니다.");
     assert.deepEqual(await manager.resolve(executionId), result.manifest);
+    const pin = candidateGenerationPinFromManifest(result.manifest);
+    assert.deepEqual(await manager.resolvePinned(pin), result.manifest);
+    await assert.rejects(
+      manager.resolvePinned({ ...pin, binding: { ...pin.binding, issueId: randomUUID() } }),
+      (error: unknown) => error instanceof CandidateWorkspaceError && /pin/u.test(error.message)
+    );
   } finally {
     await cleanupFixture(fixture);
   }
@@ -105,6 +119,7 @@ test("candidate workspace는 scope 밖, 민감 경로, symlink, 큰 출력에서
       await assert.rejects(
         manager.create({
           executionId,
+          binding: fixture.binding,
           inputGeneration: fixture.inputGeneration,
           workspace: fixture.workspace,
           scope: { includePaths: ["src"], excludePaths: [] }
@@ -129,6 +144,7 @@ test("candidate workspace는 pin fingerprint가 변조되면 writer를 호출하
     await assert.rejects(
       manager.create({
         executionId: randomUUID(),
+        binding: fixture.binding,
         inputGeneration: { ...fixture.inputGeneration, workspaceFingerprint: "0".repeat(64) },
         workspace: fixture.workspace,
         scope: { includePaths: ["src"], excludePaths: [] }
@@ -151,10 +167,11 @@ test("sealed candidate의 workspace 또는 manifest digest 변조는 재해석�
   const manager = new CandidateWorkspaceManager({ stageRoot: fixture.stageRoot, candidateRoot: fixture.candidateRoot });
   const candidatePath = join(fixture.candidateRoot, "candidates", executionId);
   const generatedPath = join(candidatePath, "workspace", "src", "generated.ts");
-  const manifestPath = join(candidatePath, "candidate.v1.json");
+  const manifestPath = join(candidatePath, "candidate.v2.json");
   try {
     await manager.create({
       executionId,
+      binding: fixture.binding,
       inputGeneration: fixture.inputGeneration,
       workspace: fixture.workspace,
       scope: { includePaths: ["src"], excludePaths: [] }
@@ -189,6 +206,48 @@ test("sealed candidate의 workspace 또는 manifest digest 변조는 재해석�
   }
 });
 
+test("legacy manifest와 producer binding 변조는 재해석에서 fail-closed 한다", async () => {
+  const fixture = await createFixture();
+  const executionId = randomUUID();
+  const manager = new CandidateWorkspaceManager({ stageRoot: fixture.stageRoot, candidateRoot: fixture.candidateRoot });
+  const manifestPath = join(fixture.candidateRoot, "candidates", executionId, "candidate.v2.json");
+  try {
+    await manager.create({
+      executionId,
+      binding: fixture.binding,
+      inputGeneration: fixture.inputGeneration,
+      workspace: fixture.workspace,
+      scope: { includePaths: ["src"], excludePaths: [] }
+    }, {
+      async write(workspacePath) {
+        await writeFile(join(workspacePath, "src", "generated.ts"), "export const generated = true;\n", "utf8");
+      }
+    });
+
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as { version: number; binding: CandidateExecutionBinding };
+    await chmod(manifestPath, 0o600);
+    manifest.version = 1;
+    await writeFile(manifestPath, `${JSON.stringify(manifest)}\n`, "utf8");
+    await chmod(manifestPath, 0o400);
+    await assert.rejects(
+      manager.resolve(executionId),
+      (error: unknown) => error instanceof CandidateWorkspaceError && /sealed format/u.test(error.message)
+    );
+
+    await chmod(manifestPath, 0o600);
+    manifest.version = CANDIDATE_GENERATION_FORMAT_VERSION;
+    manifest.binding = { ...manifest.binding, issueId: randomUUID() };
+    await writeFile(manifestPath, `${JSON.stringify(manifest)}\n`, "utf8");
+    await chmod(manifestPath, 0o400);
+    await assert.rejects(
+      manager.resolve(executionId),
+      (error: unknown) => error instanceof CandidateWorkspaceError && /content digest/u.test(error.message)
+    );
+  } finally {
+    await cleanupFixture(fixture);
+  }
+});
+
 async function createFixture(): Promise<CandidateFixture> {
   const root = await mkdtemp(join(tmpdir(), "r2studio-candidate-workspace-"));
   const agentSource = join(root, "agents");
@@ -213,6 +272,12 @@ async function createFixture(): Promise<CandidateFixture> {
     stageRoot,
     candidateRoot,
     workspace,
+    binding: {
+      issueId: randomUUID(),
+      heartbeatRunId: randomUUID(),
+      executionContractRevision: 1,
+      executionContractDigest: "a".repeat(64)
+    },
     inputGeneration: { ...stage.generation, workspace, workspaceFingerprint },
     stageWorkspace,
     currentPointer: await readFile(join(stageRoot, "current.v1.json"), "utf8")

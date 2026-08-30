@@ -512,7 +512,7 @@ async function assertJobImageWiring(stack: E2eStack): Promise<string> {
   return imageId;
 }
 
-/** P0-4a는 image-owned fixture만 runner 안에서 실행한다. 외부 Codex/provider capability는 열지 않는다. */
+/** P0-4a/4b.0은 image-owned fixture와 sealed producer binding만 runner 안에서 확인한다. 외부 Codex/provider capability는 열지 않는다. */
 async function assertCandidateWorkspacePrimitive(stack: E2eStack): Promise<void> {
   const program = [
     'import { randomUUID } from "node:crypto";',
@@ -520,6 +520,7 @@ async function assertCandidateWorkspacePrimitive(stack: E2eStack): Promise<void>
     'import { join } from "node:path";',
     'import { CandidateWorkspaceManager } from "./src/runner/candidate-workspace.ts";',
     'import { resolveCurrentStageGeneration } from "./src/runner/stage-generation.ts";',
+    'import { candidateGenerationPinFromManifest } from "./src/shared/candidate-generation.ts";',
     'import { fingerprintVerifierWorkspace } from "./src/shared/verifier-workspace.ts";',
     'const stageRoot = "/runner-workspaces";',
     'const workspace = { rootKey: "projects", relativePath: "default" };',
@@ -529,7 +530,10 @@ async function assertCandidateWorkspacePrimitive(stack: E2eStack): Promise<void>
     'const pointerBefore = await readFile(join(stageRoot, "current.v1.json"), "utf8");',
     'const manager = new CandidateWorkspaceManager({ stageRoot, candidateRoot: "/runner-candidates" });',
     'const executionId = randomUUID();',
-    'const result = await manager.create({ executionId, inputGeneration: { ...stage.generation, workspace, workspaceFingerprint: beforeFingerprint }, workspace, scope: { includePaths: ["src"], excludePaths: [] } }, { write: async (candidateWorkspace) => writeFile(join(candidateWorkspace, "src", "candidate-e2e.ts"), "export const candidateE2e = true;\\n", "utf8") });',
+    'const binding = { issueId: randomUUID(), heartbeatRunId: randomUUID(), executionContractRevision: 1, executionContractDigest: "a".repeat(64) };',
+    'const result = await manager.create({ executionId, binding, inputGeneration: { ...stage.generation, workspace, workspaceFingerprint: beforeFingerprint }, workspace, scope: { includePaths: ["src"], excludePaths: [] } }, { write: async (candidateWorkspace) => writeFile(join(candidateWorkspace, "src", "candidate-e2e.ts"), "export const candidateE2e = true;\\n", "utf8") });',
+    'if (JSON.stringify(result.manifest.binding) !== JSON.stringify(binding)) throw new Error("candidate manifest producer binding mismatch");',
+    'await manager.resolvePinned(candidateGenerationPinFromManifest(result.manifest));',
     'const afterFingerprint = await fingerprintVerifierWorkspace(stageWorkspace);',
     'const pointerAfter = await readFile(join(stageRoot, "current.v1.json"), "utf8");',
     'process.stdout.write(JSON.stringify({ beforeFingerprint, afterFingerprint, pointerBefore, pointerAfter, manifest: result.manifest }));'
@@ -550,6 +554,11 @@ async function assertCandidateWorkspacePrimitive(stack: E2eStack): Promise<void>
   assert.equal(value.pointerBefore, value.pointerAfter, "candidate writer가 current pointer를 바꾸면 안 됩니다.");
   const manifest = asRecord(value.manifest, "candidate generation manifest");
   assert.equal(typeof manifest.executionId, "string");
+  const binding = asRecord(manifest.binding, "candidate execution binding");
+  assert.equal(typeof binding.issueId, "string");
+  assert.equal(typeof binding.heartbeatRunId, "string");
+  assert.equal(binding.executionContractRevision, 1);
+  assert.equal(typeof binding.executionContractDigest, "string");
   const changes = manifest.changes;
   assert.ok(Array.isArray(changes) && changes.length === 1, "candidate manifest에는 fixture 변경 하나가 있어야 합니다.");
   const change = asRecord(changes[0], "candidate change");
