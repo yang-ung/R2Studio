@@ -238,7 +238,7 @@ PUT /api/issues/{id}/execution-contract
 }
 ```
 
-이 endpoint는 `todo | blocked | failed`에서만 동작하고 현재 `expectedStatusVersion`이 일치해야 한다. 활성 checkout lease가 있으면 `409`이다. 성공 시 기존 snapshot을 수정하거나 삭제하지 않고 새 `executionContractRevision`과 SHA-256 digest를 추가하며, `statusVersion`도 1 증가한다. 기존 계약이 없는 legacy Issue는 이 endpoint로 첫 revision 1을 등록할 수 있다.
+이 endpoint는 `todo | blocked | failed`에서만 동작하고 현재 `expectedStatusVersion`이 일치해야 한다. 활성 checkout lease가 있으면 `409`이다. 성공 시 기존 snapshot을 수정하거나 삭제하지 않고 새 `executionContractRevision`과 SHA-256 digest를 추가하며, `statusVersion`도 1 증가한다. 기존 계약이 없는 legacy Issue는 이 endpoint로 첫 revision 1을 등록할 수 있다. 운영 대시보드는 이 두 `PUT` endpoint를 같은 상태의 owner/operator에게만 노출하고, 변경 사유·다음 검증 방법을 3자 이상 받는다. 저장 성공 뒤에는 최신 Issue를 다시 읽어 stale version으로 재개하지 않는다.
 
 Issue `identifier`는 서버가 PostgreSQL sequence로 생성하는 읽기 전용 값이다. 동시 생성 요청도 서로 다른 `R2-{number}` identifier를 받는다.
 

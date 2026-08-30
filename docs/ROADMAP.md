@@ -65,6 +65,7 @@
 - 인증된 `owner` 또는 `reviewer`의 comment를 받는 전용 review action이 `in_review → done | blocked`와 human actor principal을 기록한다.
 - Worker/Reviewer checkout은 Issue lease를 claim하고 결과 저장 전에 lease·계약 revision·status version을 재검증한다. 충돌·만료 결과는 `superseded`로 보존한다.
 - Reviewer Worker가 현재 criterion revision·실행 계약 revision/digest·status version·registry digest의 registry를 별도 batch로 재실행하며, `done`에는 Reviewer PASS batch가 필요하다.
+- 운영 대시보드는 `todo | blocked | failed` Issue에서만 owner/operator에게 수락 기준·실행 계약 revision 편집을 제공하며, 변경 사유와 CAS version을 전송한 뒤 최신 상태를 다시 읽는다.
 
 추가 구현:
 

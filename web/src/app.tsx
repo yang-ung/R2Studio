@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ReactElement, type ReactNode } from "react";
+import { issueVerifierKeys, parseIssueCriteria } from "./issue-criteria";
 
 type Agent = { id: string; name: string; role: string; status: string; wakeIntervalSeconds: number; lastHeartbeatAt: string | null };
 type AgentPolicy = Agent & { runtimeType: "deterministic" | "openai_responses" | "codex_cli" | "http"; model: string | null; maxRuntimeSeconds: number; maxMonthlyCents: number; monthlySpendCents: number; estimatedRunCents: number; allowedTools: string[]; workspaceRootKey: string | null; workspaceRelativePath: string | null };
@@ -65,6 +66,8 @@ export function App(): ReactElement {
   const [projects, setProjects] = useState<Project[]>([]);
   const [issues, setIssues] = useState<Issue[]>([]);
   const [selectedIssue, setSelectedIssue] = useState<Issue | null>(null);
+  const [criteriaIssue, setCriteriaIssue] = useState<Issue | null>(null);
+  const [contractIssue, setContractIssue] = useState<Issue | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [access, setAccess] = useState<ApiAccess>(() => readApiAccess());
   const [modal, setModal] = useState<"access" | "wiki" | "skill" | "goal" | "project" | "issue" | null>(null);
@@ -151,7 +154,7 @@ export function App(): ReactElement {
       <Metric label="활성 Issue" value={String(activeIssueTotal)} /><Metric label="직원" value={String(dashboard.agents.length)} /><Metric label="기억 승인 대기" value={String(dashboard.pendingMemoryProposals)} /><Metric label="Wiki 지식" value={String(wiki.length)} />
     </section>
     <section className="grid two"><Panel title="회사 목표" action={capabilities.canOperate ? <button onClick={() => setModal("goal")}>목표 추가</button> : null}><div className="proposal-list">{goals.map((goal) => <article key={goal.id}><span className={`badge ${goal.status}`}>{goal.status}</span><strong>{goal.title}</strong><p>{goal.description}</p><small>책임: {goal.ownerName ?? "미지정"} · Issue {goal.doneIssueCount}/{goal.issueCount} · 증거 {goal.workProductCount}건</small><small>달성 기준: {goal.acceptanceCriteria.join(" · ")}</small></article>)}</div></Panel><Panel title="프로젝트" action={capabilities.canOperate ? <button onClick={() => setModal("project")}>프로젝트 추가</button> : null}><div className="proposal-list">{projects.map((project) => <article key={project.id}><span className={`badge ${project.status}`}>{project.status}</span><strong>{project.name}</strong><p>{project.description}</p><small>{project.goalTitle ?? "연결된 목표 없음"}</small></article>)}</div></Panel></section>
-    <section><Panel title="실행 업무 (Issue)" action={capabilities.canOperate ? <button onClick={() => setModal("issue")}>업무 추가</button> : null}><div className="tasks">{issues.map((issue) => <article key={issue.id}><div><span className="priority">P{issue.priority}</span><strong>{issue.identifier} · {issue.title}</strong><p>{issue.projectName ?? "프로젝트 없음"} · {issue.goalTitle ?? "목표 없음"}</p></div><div><span className={`badge ${issue.status}`}>{issue.status}</span><small>{issue.openBlockerCount > 0 ? `차단 ${issue.openBlockerCount}건` : issue.assigneeName ?? "미배정"}</small><small>{issue.executionReady ? `계약 r${issue.executionContractRevision ?? "-"} · ${issue.executionContract?.riskClass ?? "unknown"}` : "실행 계약 미등록"}</small><div className="actions"><button className="secondary" onClick={() => setSelectedIssue(issue)}>실행 기록</button>{capabilities.canOperate && (issue.status === "blocked" || issue.status === "failed") && <button className="secondary" onClick={() => void resumeIssue(issue, runIssueAction)}>todo로 재개</button>}{capabilities.canReview && issue.status === "in_review" && <><button onClick={() => void reviewIssue(issue, "approve", runIssueAction)}>완료 승인</button><button className="secondary" onClick={() => void reviewIssue(issue, "reject", runIssueAction)}>반려</button></>}</div></div></article>)}{issues.length === 0 && <p className="empty">첫 업무를 Issue로 등록하면 직원이 checkout합니다.</p>}</div></Panel></section>
+    <section><Panel title="실행 업무 (Issue)" action={capabilities.canOperate ? <button onClick={() => setModal("issue")}>업무 추가</button> : null}><div className="tasks">{issues.map((issue) => <article key={issue.id}><div><span className="priority">P{issue.priority}</span><strong>{issue.identifier} · {issue.title}</strong><p>{issue.projectName ?? "프로젝트 없음"} · {issue.goalTitle ?? "목표 없음"}</p></div><div><span className={`badge ${issue.status}`}>{issue.status}</span><small>{issue.openBlockerCount > 0 ? `차단 ${issue.openBlockerCount}건` : issue.assigneeName ?? "미배정"}</small><small>{issue.executionReady ? `계약 r${issue.executionContractRevision ?? "-"} · ${issue.executionContract?.riskClass ?? "unknown"}` : "실행 계약 미등록"}</small><div className="actions"><button className="secondary" onClick={() => setSelectedIssue(issue)}>실행 기록</button>{capabilities.canOperate && isIssueConfigurationEditable(issue) && <><button className="secondary" onClick={() => setCriteriaIssue(issue)}>수락 기준</button><button className="secondary" onClick={() => setContractIssue(issue)}>실행 계약</button></>}{capabilities.canOperate && (issue.status === "blocked" || issue.status === "failed") && <button className="secondary" onClick={() => void resumeIssue(issue, runIssueAction)}>todo로 재개</button>}{capabilities.canReview && issue.status === "in_review" && <><button onClick={() => void reviewIssue(issue, "approve", runIssueAction)}>완료 승인</button><button className="secondary" onClick={() => void reviewIssue(issue, "reject", runIssueAction)}>반려</button></>}</div></div></article>)}{issues.length === 0 && <p className="empty">첫 업무를 Issue로 등록하면 직원이 checkout합니다.</p>}</div></Panel></section>
     <section className="grid two">
       <Panel title="AI 직원" action="직원은 Worker가 주기적으로 깨웁니다."><div className="agent-list">{dashboard.agents.map((agent) => <article className="agent" key={agent.id}><div><strong>{agent.name}</strong><span>{agent.role}</span></div><div><span className={`badge ${agent.status}`}>{agent.status}</span><small>{agent.lastHeartbeatAt ? new Date(agent.lastHeartbeatAt).toLocaleString("ko-KR") : "아직 실행 전"}</small>{capabilities.canManageAgents && <button className="secondary" onClick={() => setPolicyAgent(agentPolicies.find((item) => item.id === agent.id) ?? null)}>정책</button>}{capabilities.canOperate && <button className="secondary" onClick={() => void wakeAgent(agent.id, refresh)}>지금 깨우기</button>}</div></article>)}</div></Panel>
       <Panel title="최근 Heartbeat" action="실패는 자동으로 기록되며 직원 상태가 error로 바뀝니다."><div className="run-list">{dashboard.recentRuns.map((run) => <article key={run.id}><span className={`dot ${run.status}`} /><div><strong>{run.summary ?? run.errorMessage ?? "실행 중"}</strong><small>{new Date(run.startedAt).toLocaleString("ko-KR")}</small></div></article>)}</div></Panel>
@@ -170,6 +173,8 @@ export function App(): ReactElement {
     {capabilities.canOperate && modal === "project" && <ProjectModal goals={goals} onClose={() => setModal(null)} onCreated={refresh} />}
     {capabilities.canOperate && modal === "issue" && <IssueModal goals={goals} projects={projects} agents={executionProfiles} onClose={() => setModal(null)} onCreated={refresh} />}
     {selectedIssue && <IssueActivityDialog issue={selectedIssue} onClose={() => setSelectedIssue(null)} />}
+    {capabilities.canOperate && criteriaIssue && <IssueCriteriaModal issue={criteriaIssue} onClose={() => setCriteriaIssue(null)} onSaved={refresh} />}
+    {capabilities.canOperate && contractIssue && <IssueContractModal issue={contractIssue} onClose={() => setContractIssue(null)} onSaved={refresh} />}
     {capabilities.canManageAgents && policyAgent && <AgentPolicyModal agent={policyAgent} onClose={() => setPolicyAgent(null)} onSaved={refresh} />}
     {capabilities.canAssignSkill && assignmentSkill && <SkillAssignmentModal skill={assignmentSkill} agents={dashboard.agents} onClose={() => setAssignmentSkill(null)} onSaved={refresh} />}
   </main>;
@@ -253,21 +258,113 @@ function IssueModal({ goals, projects, agents, onClose, onCreated }: { goals: Go
       setError(reason instanceof Error ? reason.message : "Issue를 생성하지 못했습니다.");
     }
   };
-  return <Dialog title="Issue" onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); void submit(); }}><input required placeholder="Issue 제목" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} /><textarea required placeholder="실행 맥락" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /><textarea required placeholder="criterion-id | 설명 | verifierKey | artifactPath(파일 verifier만)" value={form.criteria} onChange={(event) => setForm({ ...form, criteria: event.target.value })} /><small>허용 key: workspace.file.v1, npm.typecheck.v1, npm.test.v1, npm.build.v1</small><select value={form.goalId} onChange={(event) => setForm({ ...form, goalId: event.target.value })}>{goals.map((goal) => <option key={goal.id} value={goal.id}>{goal.title}</option>)}</select><select value={form.projectId} onChange={(event) => setForm({ ...form, projectId: event.target.value })}>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select><select value={form.assigneeAgentId} onChange={(event) => { const assigneeAgentId = event.target.value; const nextAgent = agents.find((agent) => agent.id === assigneeAgentId); setForm({ ...form, assigneeAgentId, allowedTools: automaticExecutionTools(nextAgent?.allowedTools ?? []) }); }}><option value="">담당 Agent 선택</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name} · {agent.role} · {agent.workspaceConfigured ? "workspace 준비" : "workspace 미설정"}</option>)}</select><fieldset><legend>실행 범위와 도구</legend><textarea required placeholder="포함 경로 (한 줄에 하나, 예: src/server)" value={form.includePaths} onChange={(event) => setForm({ ...form, includePaths: event.target.value })} /><textarea placeholder="제외 경로 (한 줄에 하나)" value={form.excludePaths} onChange={(event) => setForm({ ...form, excludePaths: event.target.value })} /><textarea required placeholder="이 범위가 필요한 이유와 금지 변경" value={form.scopeSummary} onChange={(event) => setForm({ ...form, scopeSummary: event.target.value })} />{(["filesystem", "git", "test", "web"] as const).map((tool) => <label key={tool}><input type="checkbox" checked={form.allowedTools.includes(tool)} disabled={tool === "web" || !availableTools.includes(tool)} onChange={() => toggleTool(tool)} />{tool}{tool === "web" ? " (현재 자동 실행 미지원)" : ""}</label>)}<small>현재 자동 실행은 담당 Agent가 허용한 filesystem, git, test 도구만 사용합니다.</small></fieldset><fieldset><legend>위험도와 예산</legend><select value={form.riskClass} onChange={(event) => setForm({ ...form, riskClass: event.target.value as IssueExecutionContract["riskClass"] })}><option value="low">low</option><option value="medium">medium</option><option value="high">high (현재 Approval 구현 전 자동 실행 차단)</option></select><label>최대 반복<input type="number" min="1" max="100" value={form.maxIterations} onChange={(event) => setForm({ ...form, maxIterations: Number(event.target.value) })} /></label><label>실행당 최대 초<input type="number" min="30" max="7200" value={form.maxRuntimeSeconds} onChange={(event) => setForm({ ...form, maxRuntimeSeconds: Number(event.target.value) })} /></label><label>최대 추정 비용(cent)<input type="number" min="0" value={form.maxCostCents} onChange={(event) => setForm({ ...form, maxCostCents: Number(event.target.value) })} /></label><label>최대 실패<input type="number" min="1" max={form.maxIterations} value={form.maxFailures} onChange={(event) => setForm({ ...form, maxFailures: Number(event.target.value) })} /></label><label>외부 action 최대 수<input type="number" min="0" value={form.maxExternalActions} onChange={(event) => setForm({ ...form, maxExternalActions: Number(event.target.value) })} /></label><small>scope·민감정보·승인·verifier 충돌은 모두 즉시 중단 조건으로 고정됩니다. 외부 action은 현재 0만 실행할 수 있습니다.</small></fieldset><fieldset><legend>Rollback과 escalation</legend><select value={form.rollbackStrategy} onChange={(event) => setForm({ ...form, rollbackStrategy: event.target.value as IssueExecutionContract["rollbackPlan"]["strategy"] })}><option value="git_revert">git_revert</option><option value="manual">manual</option><option value="not_applicable">not_applicable</option></select><textarea required placeholder="실패 시 되돌리는 구체적인 절차" value={form.rollbackInstructions} onChange={(event) => setForm({ ...form, rollbackInstructions: event.target.value })} /><input required placeholder="Escalation 책임자 또는 팀" value={form.escalationOwner} onChange={(event) => setForm({ ...form, escalationOwner: event.target.value })} /></fieldset><select value={form.priority} onChange={(event) => setForm({ ...form, priority: Number(event.target.value) })}>{[1, 2, 3, 4, 5].map((priority) => <option key={priority} value={priority}>P{priority}</option>)}</select>{error && <p className="error">{error}</p>}<button>Issue 생성</button></form></Dialog>;
+  return <Dialog title="Issue" onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); void submit(); }}><input required placeholder="Issue 제목" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} /><textarea required placeholder="실행 맥락" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /><textarea required placeholder="criterion-id | 설명 | verifierKey | artifactPath(파일 verifier만)" value={form.criteria} onChange={(event) => setForm({ ...form, criteria: event.target.value })} /><small>명령 verifier: id | 설명 | key. 파일 verifier: id | 설명 | workspace.file.v1 | artifactPath. 허용 key: {issueVerifierKeys.join(", ")}</small><select value={form.goalId} onChange={(event) => setForm({ ...form, goalId: event.target.value })}>{goals.map((goal) => <option key={goal.id} value={goal.id}>{goal.title}</option>)}</select><select value={form.projectId} onChange={(event) => setForm({ ...form, projectId: event.target.value })}>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select><select value={form.assigneeAgentId} onChange={(event) => { const assigneeAgentId = event.target.value; const nextAgent = agents.find((agent) => agent.id === assigneeAgentId); setForm({ ...form, assigneeAgentId, allowedTools: automaticExecutionTools(nextAgent?.allowedTools ?? []) }); }}><option value="">담당 Agent 선택</option>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name} · {agent.role} · {agent.workspaceConfigured ? "workspace 준비" : "workspace 미설정"}</option>)}</select><fieldset><legend>실행 범위와 도구</legend><textarea required placeholder="포함 경로 (한 줄에 하나, 예: src/server)" value={form.includePaths} onChange={(event) => setForm({ ...form, includePaths: event.target.value })} /><textarea placeholder="제외 경로 (한 줄에 하나)" value={form.excludePaths} onChange={(event) => setForm({ ...form, excludePaths: event.target.value })} /><textarea required placeholder="이 범위가 필요한 이유와 금지 변경" value={form.scopeSummary} onChange={(event) => setForm({ ...form, scopeSummary: event.target.value })} />{(["filesystem", "git", "test", "web"] as const).map((tool) => <label key={tool}><input type="checkbox" checked={form.allowedTools.includes(tool)} disabled={tool === "web" || !availableTools.includes(tool)} onChange={() => toggleTool(tool)} />{tool}{tool === "web" ? " (현재 자동 실행 미지원)" : ""}</label>)}<small>현재 자동 실행은 담당 Agent가 허용한 filesystem, git, test 도구만 사용합니다.</small></fieldset><fieldset><legend>위험도와 예산</legend><select value={form.riskClass} onChange={(event) => setForm({ ...form, riskClass: event.target.value as IssueExecutionContract["riskClass"] })}><option value="low">low</option><option value="medium">medium</option><option value="high">high (현재 Approval 구현 전 자동 실행 차단)</option></select><label>최대 반복<input type="number" min="1" max="100" value={form.maxIterations} onChange={(event) => setForm({ ...form, maxIterations: Number(event.target.value) })} /></label><label>실행당 최대 초<input type="number" min="30" max="7200" value={form.maxRuntimeSeconds} onChange={(event) => setForm({ ...form, maxRuntimeSeconds: Number(event.target.value) })} /></label><label>최대 추정 비용(cent)<input type="number" min="0" value={form.maxCostCents} onChange={(event) => setForm({ ...form, maxCostCents: Number(event.target.value) })} /></label><label>최대 실패<input type="number" min="1" max={form.maxIterations} value={form.maxFailures} onChange={(event) => setForm({ ...form, maxFailures: Number(event.target.value) })} /></label><label>외부 action 최대 수<input type="number" min="0" value={form.maxExternalActions} onChange={(event) => setForm({ ...form, maxExternalActions: Number(event.target.value) })} /></label><small>scope·민감정보·승인·verifier 충돌은 모두 즉시 중단 조건으로 고정됩니다. 외부 action은 현재 0만 실행할 수 있습니다.</small></fieldset><fieldset><legend>Rollback과 escalation</legend><select value={form.rollbackStrategy} onChange={(event) => setForm({ ...form, rollbackStrategy: event.target.value as IssueExecutionContract["rollbackPlan"]["strategy"] })}><option value="git_revert">git_revert</option><option value="manual">manual</option><option value="not_applicable">not_applicable</option></select><textarea required placeholder="실패 시 되돌리는 구체적인 절차" value={form.rollbackInstructions} onChange={(event) => setForm({ ...form, rollbackInstructions: event.target.value })} /><input required placeholder="Escalation 책임자 또는 팀" value={form.escalationOwner} onChange={(event) => setForm({ ...form, escalationOwner: event.target.value })} /></fieldset><select value={form.priority} onChange={(event) => setForm({ ...form, priority: Number(event.target.value) })}>{[1, 2, 3, 4, 5].map((priority) => <option key={priority} value={priority}>P{priority}</option>)}</select>{error && <p className="error">{error}</p>}<button>Issue 생성</button></form></Dialog>;
+}
+
+function IssueCriteriaModal({ issue, onClose, onSaved }: { issue: Issue; onClose: () => void; onSaved: () => Promise<void> }): ReactElement {
+  const [criteria, setCriteria] = useState(() => formatIssueCriteria(issue.criteria));
+  const [comment, setComment] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const submit = async (): Promise<void> => {
+    try {
+      const acceptanceCriteria = parseIssueCriteria(criteria);
+      if (comment.trim().length < 3) {
+        setError("변경 사유와 다음 검증 방법을 3자 이상 입력하세요.");
+        return;
+      }
+      await put(`/api/issues/${issue.id}/acceptance-criteria`, { acceptanceCriteria, expectedStatusVersion: issue.statusVersion, comment });
+      await onSaved();
+      onClose();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "수락 기준 revision을 저장하지 못했습니다.");
+    }
+  };
+  return <Dialog title={`${issue.identifier} 수락 기준 r${issue.criteriaRevision}`} onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); void submit(); }}><textarea required placeholder="criterion-id | 설명 | verifierKey | artifactPath(파일 verifier만)" value={criteria} onChange={(event) => setCriteria(event.target.value)} /><small>저장하면 기존 기준을 덮어쓰지 않고 새 criteria revision을 추가합니다. 명령 verifier는 3열, `workspace.file.v1`은 artifactPath를 포함한 4열입니다. legacy 기준에는 verifierKey를 새로 지정해야 자동 실행 대상이 됩니다. 허용 key: {issueVerifierKeys.join(", ")}</small><textarea required minLength={3} placeholder="변경 사유와 다음 검증 방법" value={comment} onChange={(event) => setComment(event.target.value)} />{error && <p className="error">{error}</p>}<button>수락 기준 revision 저장</button></form></Dialog>;
+}
+
+type IssueContractForm = {
+  includePaths: string;
+  excludePaths: string;
+  scopeSummary: string;
+  allowedTools: ExecutionTool[];
+  riskClass: IssueExecutionContract["riskClass"];
+  maxIterations: number;
+  maxRuntimeSeconds: number;
+  maxCostCents: number;
+  maxFailures: number;
+  maxExternalActions: number;
+  rollbackStrategy: IssueExecutionContract["rollbackPlan"]["strategy"];
+  rollbackInstructions: string;
+  escalationOwner: string;
+};
+
+function IssueContractModal({ issue, onClose, onSaved }: { issue: Issue; onClose: () => void; onSaved: () => Promise<void> }): ReactElement {
+  const [form, setForm] = useState<IssueContractForm>(() => contractFormForIssue(issue));
+  const [comment, setComment] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const toggleTool = (tool: ExecutionTool): void => setForm({ ...form, allowedTools: form.allowedTools.includes(tool) ? form.allowedTools.filter((item) => item !== tool) : [...form.allowedTools, tool] });
+  const submit = async (): Promise<void> => {
+    const includePaths = parseContractPaths(form.includePaths);
+    if (includePaths.length === 0 || form.allowedTools.length === 0) {
+      setError("포함 경로와 허용 도구를 각각 한 개 이상 지정하세요.");
+      return;
+    }
+    if (form.maxFailures > form.maxIterations) {
+      setError("최대 실패는 최대 반복 이하로 지정하세요.");
+      return;
+    }
+    if (comment.trim().length < 3) {
+      setError("변경 사유와 다음 검증 방법을 3자 이상 입력하세요.");
+      return;
+    }
+    try {
+      await put(`/api/issues/${issue.id}/execution-contract`, {
+        expectedStatusVersion: issue.statusVersion,
+        comment,
+        executionContract: {
+          scope: { includePaths, excludePaths: parseContractPaths(form.excludePaths), summary: form.scopeSummary },
+          allowedTools: form.allowedTools,
+          riskClass: form.riskClass,
+          budget: { maxIterations: form.maxIterations, maxRuntimeSeconds: form.maxRuntimeSeconds, maxCostCents: form.maxCostCents, maxFailures: form.maxFailures, maxExternalActions: form.maxExternalActions },
+          stopConditions: { stopOnScopeViolation: true, stopOnSensitiveInput: true, stopOnApprovalRequired: true, stopOnVerifierConflict: true },
+          rollbackPlan: { strategy: form.rollbackStrategy, instructions: form.rollbackInstructions },
+          escalationOwner: form.escalationOwner
+        }
+      });
+      await onSaved();
+      onClose();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "실행 계약 revision을 저장하지 못했습니다.");
+    }
+  };
+  return <Dialog title={`${issue.identifier} 실행 계약 r${issue.executionContractRevision ?? 0}`} onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); void submit(); }}><fieldset><legend>실행 범위와 도구</legend><textarea required placeholder="포함 경로 (한 줄에 하나)" value={form.includePaths} onChange={(event) => setForm({ ...form, includePaths: event.target.value })} /><textarea placeholder="제외 경로 (한 줄에 하나)" value={form.excludePaths} onChange={(event) => setForm({ ...form, excludePaths: event.target.value })} /><textarea required minLength={10} placeholder="범위와 금지 변경의 이유" value={form.scopeSummary} onChange={(event) => setForm({ ...form, scopeSummary: event.target.value })} />{(["filesystem", "git", "test", "web"] as const).map((tool) => <label key={tool}><input type="checkbox" checked={form.allowedTools.includes(tool)} onChange={() => toggleTool(tool)} />{tool}{tool === "web" ? " (현재 자동 실행 차단)" : ""}</label>)}<small>high, web, 0보다 큰 external action 예산은 현재 Worker가 fail-closed합니다.</small></fieldset><fieldset><legend>위험도와 예산</legend><select value={form.riskClass} onChange={(event) => setForm({ ...form, riskClass: event.target.value as IssueExecutionContract["riskClass"] })}><option value="low">low</option><option value="medium">medium</option><option value="high">high</option></select><label>최대 반복<input type="number" min="1" max="100" value={form.maxIterations} onChange={(event) => setForm({ ...form, maxIterations: Number(event.target.value) })} /></label><label>실행당 최대 초<input type="number" min="30" max="7200" value={form.maxRuntimeSeconds} onChange={(event) => setForm({ ...form, maxRuntimeSeconds: Number(event.target.value) })} /></label><label>최대 추정 비용(cent)<input type="number" min="0" value={form.maxCostCents} onChange={(event) => setForm({ ...form, maxCostCents: Number(event.target.value) })} /></label><label>최대 실패<input type="number" min="1" max={form.maxIterations} value={form.maxFailures} onChange={(event) => setForm({ ...form, maxFailures: Number(event.target.value) })} /></label><label>외부 action 최대 수<input type="number" min="0" value={form.maxExternalActions} onChange={(event) => setForm({ ...form, maxExternalActions: Number(event.target.value) })} /></label></fieldset><fieldset><legend>Rollback과 escalation</legend><select value={form.rollbackStrategy} onChange={(event) => setForm({ ...form, rollbackStrategy: event.target.value as IssueExecutionContract["rollbackPlan"]["strategy"] })}><option value="git_revert">git_revert</option><option value="manual">manual</option><option value="not_applicable">not_applicable</option></select><textarea required minLength={3} placeholder="실패 시 되돌리는 구체적 절차" value={form.rollbackInstructions} onChange={(event) => setForm({ ...form, rollbackInstructions: event.target.value })} /><input required minLength={3} placeholder="Escalation 책임자 또는 팀" value={form.escalationOwner} onChange={(event) => setForm({ ...form, escalationOwner: event.target.value })} /></fieldset><textarea required minLength={3} placeholder="변경 사유와 다음 검증 방법" value={comment} onChange={(event) => setComment(event.target.value)} />{error && <p className="error">{error}</p>}<button>실행 계약 revision 저장</button></form></Dialog>;
 }
 
 function isExecutionTool(value: string): value is ExecutionTool { return ["filesystem", "git", "test", "web"].includes(value); }
 function executionTools(values: readonly string[]): ExecutionTool[] { return values.filter(isExecutionTool); }
 function automaticExecutionTools(values: readonly string[]): ExecutionTool[] { return executionTools(values).filter((tool) => tool !== "web"); }
 function parseContractPaths(value: string): string[] { return value.split("\n").map((path) => path.trim()).filter(Boolean); }
-
-function parseIssueCriteria(value: string): Array<{ id: string; description: string; verifierKey: string; verifierConfig: Record<string, string> }> {
-  return value.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
-    const [id = "", description = "", verifierKey = "", artifactPath = ""] = line.split("|").map((part) => part.trim());
-    const verifierConfig: Record<string, string> = verifierKey === "workspace.file.v1" ? { artifactPath } : {};
-    return { id, description, verifierKey, verifierConfig };
-  });
+function isIssueConfigurationEditable(issue: Issue): boolean { return issue.status === "todo" || issue.status === "blocked" || issue.status === "failed"; }
+function formatIssueCriteria(criteria: readonly IssueCriterion[]): string { return criteria.map((criterion) => { const base = `${criterion.id} | ${criterion.description} | ${criterion.verifierKey ?? ""}`; return criterion.verifierKey === "workspace.file.v1" ? `${base} | ${String(criterion.verifierConfig.artifactPath ?? "")}` : base; }).join("\n"); }
+function contractFormForIssue(issue: Issue): IssueContractForm {
+  const contract = issue.executionContract;
+  return {
+    includePaths: contract?.scope.includePaths.join("\n") ?? ".",
+    excludePaths: contract?.scope.excludePaths.join("\n") ?? "",
+    scopeSummary: contract?.scope.summary ?? "실행 범위와 변경 금지 항목을 명시해야 합니다.",
+    allowedTools: contract?.allowedTools ?? ["filesystem"],
+    riskClass: contract?.riskClass ?? "low",
+    maxIterations: contract?.budget.maxIterations ?? 8,
+    maxRuntimeSeconds: contract?.budget.maxRuntimeSeconds ?? 300,
+    maxCostCents: contract?.budget.maxCostCents ?? 500,
+    maxFailures: contract?.budget.maxFailures ?? 3,
+    maxExternalActions: contract?.budget.maxExternalActions ?? 0,
+    rollbackStrategy: contract?.rollbackPlan.strategy ?? "git_revert",
+    rollbackInstructions: contract?.rollbackPlan.instructions ?? "이 Issue가 만든 변경만 되돌리고 검증 결과를 기록합니다.",
+    escalationOwner: contract?.escalationOwner ?? "담당 운영자"
+  };
 }
+
 function WikiModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => Promise<void> }): ReactElement { const [form, setForm] = useState({ path: "company/knowledge/", title: "", bodyMarkdown: "# 제목\n\n", category: "knowledge", scope: "company", scopeRef: "", tags: "", authority: "reference", expiresAt: "" }); return <Dialog title="Wiki 문서" onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); const { tags, scopeRef, expiresAt, ...base } = form; void post("/api/wiki", { ...base, scopeRef: scopeRef || null, tags: tags.split(",").map((tag) => tag.trim()).filter(Boolean), expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null }).then(onCreated).then(onClose); }}><input required placeholder="경로" value={form.path} onChange={(event) => setForm({ ...form, path: event.target.value })} /><input required placeholder="제목" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} /><textarea required rows={8} value={form.bodyMarkdown} onChange={(event) => setForm({ ...form, bodyMarkdown: event.target.value })} /><select value={form.category} onChange={(event) => setForm({ ...form, category: event.target.value })}>{["knowledge", "policy", "project", "agent", "decision"].map((category) => <option key={category}>{category}</option>)}</select><select value={form.scope} onChange={(event) => setForm({ ...form, scope: event.target.value })}>{["company", "department", "agent", "project"].map((scope) => <option key={scope}>{scope}</option>)}</select><input placeholder="범위 참조 (부서/직원/프로젝트)" value={form.scopeRef} onChange={(event) => setForm({ ...form, scopeRef: event.target.value })} /><select value={form.authority} onChange={(event) => setForm({ ...form, authority: event.target.value })}>{["policy", "decision", "learned", "reference"].map((authority) => <option key={authority}>{authority}</option>)}</select><input placeholder="태그 (쉼표 구분)" value={form.tags} onChange={(event) => setForm({ ...form, tags: event.target.value })} /><input type="datetime-local" value={form.expiresAt} onChange={(event) => setForm({ ...form, expiresAt: event.target.value })} /><button>저장</button></form></Dialog>; }
 function SkillModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => Promise<void> }): ReactElement { const [form, setForm] = useState({ slug: "", title: "", description: "", contentMarkdown: "# Skill\n\n", scope: "company", scopeRef: null as string | null }); return <Dialog title="스킬 제안" onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); void post("/api/skills", form).then(onCreated).then(onClose); }}><input required placeholder="slug (예: review-pr)" value={form.slug} onChange={(event) => setForm({ ...form, slug: event.target.value })} /><input required placeholder="제목" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} /><textarea required placeholder="언제 사용하는지" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /><textarea required rows={8} value={form.contentMarkdown} onChange={(event) => setForm({ ...form, contentMarkdown: event.target.value })} /><button>승인 대기열에 추가</button></form></Dialog>; }
 function AgentPolicyModal({ agent, onClose, onSaved }: { agent: AgentPolicy; onClose: () => void; onSaved: () => Promise<void> }): ReactElement {
@@ -306,6 +403,7 @@ async function responseError(response: Response): Promise<Error> {
 
 async function get<T>(path: string): Promise<T> { const response = await apiFetch(path); if (!response.ok) throw await responseError(response); return response.json() as Promise<T>; }
 async function post(path: string, body: unknown): Promise<void> { const response = await apiFetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); if (!response.ok) throw await responseError(response); }
+async function put(path: string, body: unknown): Promise<void> { const response = await apiFetch(path, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); if (!response.ok) throw await responseError(response); }
 async function patch(path: string, body: unknown): Promise<void> { const response = await apiFetch(path, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); if (!response.ok) throw await responseError(response); }
 type IssueActionRunner = (action: () => Promise<void>) => Promise<void>;
 

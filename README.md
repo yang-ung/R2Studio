@@ -40,7 +40,7 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 - API/Worker/verifier 출력·오류·저장 payload의 best-effort secret redaction
 - 순차 개선을 위한 루프 엔지니어링 운영 규약
 
-대시보드에서 새 업무를 만들 때는 항상 실행 계약과 구조화된 criterion을 포함한 **Issue**를 생성한다. Legacy Task는 기존 기록 호환을 위한 읽기 전용 목록으로만 표시하며, 신규 Task 생성 UI는 제공하지 않는다. Legacy Task의 자동 이관은 수락 조건과 실행 계약을 추측할 수 없으므로 별도 운영 결정으로 남아 있다.
+대시보드에서 새 업무를 만들 때는 항상 실행 계약과 구조화된 criterion을 포함한 **Issue**를 생성한다. Criterion 입력은 명령 verifier에 `id | 설명 | key`, 파일 verifier에 `id | 설명 | workspace.file.v1 | artifactPath` 형식을 사용하며, 등록되지 않은 verifier·경로 탈출·중복 ID는 API 호출 전에 거부한다. Legacy Task는 기존 기록 호환을 위한 읽기 전용 목록으로만 표시하며, 신규 Task 생성 UI는 제공하지 않는다. `todo | blocked | failed` Issue는 owner/operator가 수락 기준 또는 실행 계약을 새 revision으로 저장할 수 있고, 변경 사유와 다음 검증 방법을 남겨야 한다. 저장 뒤 최신 상태를 다시 읽은 뒤에만 재개할 수 있다. Legacy Task의 자동 이관은 수락 조건과 실행 계약을 추측할 수 없으므로 별도 운영 결정으로 남아 있다.
 
 ## 빠른 시작
 
