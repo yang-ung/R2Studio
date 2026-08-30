@@ -129,13 +129,13 @@ docker compose exec -T postgres pg_dump -U r2studio -d r2studio -Fc > r2studio.d
 
 - Agent가 `active`인지 확인한다.
 - wake interval과 `last_heartbeat_at`을 확인한다.
-- 담당 Issue가 `todo|in_progress|blocked`이고 dependency가 해제되었는지 확인한다.
+- 담당 Issue가 `todo|in_progress`이고 dependency가 해제되었는지 확인한다. `blocked` Issue는 운영자가 재개 전이를 결정해야 한다.
 - execution lock의 만료 시각을 확인한다.
-- Project workspace가 컨테이너에서 존재하는지 확인한다.
+- 유효 실행 workspace(`project.workspace_path ?? agent.workspace_path`)가 컨테이너에서 존재하는지 확인한다.
 
 ### 완료가 `blocked`로 바뀜
 
-- artifact가 workspace 안의 실제 파일 또는 HTTPS URL인지 확인한다.
+- checkpoint에는 HTTPS URL을 기록할 수 있지만, 자동 review 근거는 유효 실행 workspace 안의 실제 파일인지 확인한다.
 - 수락 조건 수 이상의 verification이 있는지 확인한다.
 - checkpoint blocker가 비어 있는지 확인한다.
 - 검증을 보강한 뒤 새 반복을 실행한다.

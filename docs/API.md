@@ -63,9 +63,10 @@ Zod 입력 검증 실패는 `400`, 존재하지 않는 자원은 `404`, 상태 �
 |---|---|---|
 | `GET` | `/projects` | Project 목록 |
 | `POST` | `/projects` | Project 생성 및 선택적 Goal 연결 |
-| `GET` | `/issues?projectId={uuid}` | Issue 목록; Project 필터는 선택 |
+| `GET` | `/issues?projectId={uuid}` | Issue 목록; Project 필터는 선택, 각 row에 `statusVersion` 포함 |
 | `POST` | `/issues` | Issue 생성 |
-| `PATCH` | `/issues/:id/status` | Issue 상태 변경 및 선택적 comment 기록 |
+| `PATCH` | `/issues/:id/status` | 운영 상태 변경 및 선택적 comment 기록 |
+| `POST` | `/issues/:id/review` | 활성 Reviewer의 승인 또는 반려 결정 |
 | `POST` | `/issues/:id/dependencies` | blocker Issue 연결 |
 | `GET` | `/issues/:id/activity` | comment, activity, 산출물, checkpoint, 실행 기록 조회 |
 
@@ -84,9 +85,44 @@ Issue 생성 본문:
 }
 ```
 
-`acceptanceCriteria`는 하나 이상 필수이며, 빈 배열은 `400`으로 거부된다. DB도 같은 불변조건을 강제한다. `in_progress`, `in_review`, `done`, `needs_approval` 전환은 완료되지 않은 blocker가 있으면 `409`로 거부된다. 달성 또는 취소된 Goal에는 Issue를 추가할 수 없다.
+`acceptanceCriteria`는 하나 이상 필수이며, 빈 배열은 `400`으로 거부된다. DB도 같은 불변조건을 강제한다. 달성 또는 취소된 Goal에는 Issue를 추가할 수 없다. 생성 응답에는 후속 상태 변경에 사용할 `statusVersion: 1`이 포함된다.
 
 Issue `identifier`는 서버가 PostgreSQL sequence로 생성하는 읽기 전용 값이다. 동시 생성 요청도 서로 다른 `R2-{number}` identifier를 받는다.
+
+일반 상태 변경 본문은 다음과 같다.
+
+```json
+{
+  "status": "in_progress",
+  "expectedStatusVersion": 1,
+  "comment": "차단 조건이 해소되어 검증 가능한 구현을 시작한다."
+}
+```
+
+`expectedStatusVersion`은 양의 정수로 필수이며 성공 응답은 증가한 `statusVersion`을 반환한다. 일반 `PATCH`가 받는 상태는 `todo | in_progress | blocked | failed`뿐이다. `in_review`, `done`, `needs_approval`은 입력 단계에서 `400`으로 거부되며, 허용되지 않은 출발 상태·오래된 version·미해결 blocker는 `409`으로 거부된다.
+
+현재 중앙 전이표는 다음과 같다.
+
+| 주체 | 허용 전이 |
+|---|---|
+| 운영자 `PATCH` | `todo → in_progress\|blocked\|failed`, `in_progress → blocked\|failed`, `blocked → todo\|in_progress\|failed`, `failed → todo` |
+| Worker | `todo → in_progress\|blocked\|in_review\|failed`, `in_progress → blocked\|in_review\|failed` |
+| Reviewer | `in_review → done\|blocked` |
+
+Worker가 `done` 또는 `in_review`를 요청하면 evidence gate를 통과한 경우에만 `in_review`로 저장된다. Issue별 Approval 흐름은 아직 없으므로 Worker의 `needs_approval` 요청은 `blocked`로 저장된다.
+
+Reviewer 결정 본문은 다음과 같다.
+
+```json
+{
+  "reviewerAgentId": "00000000-0000-4000-8000-000000000013",
+  "decision": "approve",
+  "expectedStatusVersion": 2,
+  "comment": "수락 조건과 산출물의 근거를 독립적으로 확인했다."
+}
+```
+
+`reviewerAgentId`는 같은 회사의 활성 `Reviewer` 역할이어야 하며, `approve`는 `done`, `reject`는 `blocked`로 전환한다. `in_review`가 아닌 현재 상태, 오래된 version, 비활성 또는 비-Reviewer ID는 `409`으로 거부한다. 성공 시 comment와 `issue.review.approved` 또는 `issue.review.rejected` activity가 동일 transaction으로 남는다. 현재 API에는 caller 인증이 없으므로 이 ID 검사는 **workflow 경계일 뿐 권한 경계가 아니다**. 이 endpoint를 신뢰된 로컬/내부망 밖에 노출해서는 안 된다.
 
 ### Agent
 

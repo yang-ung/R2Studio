@@ -16,17 +16,17 @@
 | 항목 | 결과 | 한계 |
 |---|---|---|
 | `npm run typecheck` | 통과 | TypeScript 정적 검증만 수행 |
-| `npm test` | 8개 통과, integration 7개 skip | DB/API가 없으면 실제 흐름을 검증하지 않음 |
+| `npm test` | 14개 통과, integration 9개 skip | DB/API가 없으면 실제 흐름을 검증하지 않음 |
 | `docker compose up -d --build postgres api` | PostgreSQL healthy, API health 200 | Worker·Web lifecycle은 아직 미검증 |
-| `npm run test:integration` | 7개 통과, skip 0 | 현재 개발 DB를 사용하므로 테스트 격리가 필요 |
+| `npm run test:integration` | 9개 통과, skip 0 | 현재 개발 DB를 사용하므로 테스트 격리가 필요 |
 
-## 확인된 약점
+## 확인된 약점과 처리 상태
 
-| 우선순위 | 약점 | 영향 | 근거 |
-|---|---|---|---|
-| P0 | migration runner가 `Pool`의 여러 연결에서 advisory lock·transaction을 수행 | API와 Worker 동시 기동 시 migration 직렬화·원자성이 깨질 수 있음 | PostgreSQL의 lock/transaction 경고와 `src/server/migrate.ts` |
-| P0 | Issue identifier가 `MAX + 1` 방식 | 동시 생성에서 unique violation과 작업 생성 실패 | 실제 PostgreSQL unique violation 로그와 `src/server/app.ts` |
-| P0 | 완료 gate가 verification 문자열 수만 확인하고 API가 `done`을 직접 허용 | 근거 없는 완료 또는 검토 상태 우회 가능 | `src/contract.ts`, `src/server/app.ts`, `src/worker/worker.ts` |
+| 우선순위 | 처리 상태 | 약점 | 영향 | 근거 |
+|---|---|---|---|---|
+| P0 | 해소 | migration runner가 `Pool`의 여러 연결에서 advisory lock·transaction을 수행 | API와 Worker 동시 기동 시 migration 직렬화·원자성이 깨질 수 있었음 | PostgreSQL의 과거 lock/transaction 경고와 `src/server/migrate.ts` |
+| P0 | 해소 | Issue identifier가 `MAX + 1` 방식 | 동시 생성에서 unique violation과 작업 생성 실패가 가능했음 | 과거 PostgreSQL unique violation 로그와 `src/server/app.ts` |
+| P0 | 부분 구현 | evidence가 verification 문자열 수에 의존하고 독립 verifier가 없음 | 일반 API의 `done` 우회는 차단했지만 근거의 의미적 검증은 아직 불가 | `src/contract.ts`, `src/server/issue-state.ts`, `src/worker/worker.ts` |
 | P0 | Issue 계약에 scope, verifier, risk, budget, stop, rollback, escalation이 없음 | Worker가 실행 가능한 계약과 단순 메모를 구분할 수 없음 | `docs/LOOP_ENGINEERING.md`, Issue 입력 schema |
 | P0 | 인증·권한·tenant 격리·workspace root allowlist가 없음 | 외부 노출 또는 잘못된 내부 호출이 정책·지식·상태를 변조할 수 있음 | `docs/SECURITY.md` |
 | P1 | Worker lifecycle과 Compose recovery가 검증되지 않음 | DB 종료 시 Worker가 비정상 종료하고 복구 경로가 불명확 | 기존 container log, `src/worker/index.ts` |
@@ -87,13 +87,13 @@ rollback:
 
 남은 범위:
 
-- criterion ID, 독립 verifier registry, exit code/duration/environment fingerprint, artifact hash, Reviewer 전용 완료 경로는 아직 구현하지 않았다.
+- criterion ID, 독립 verifier registry, exit code/duration/environment fingerprint, artifact hash, Reviewer의 독립 verifier 재실행은 아직 구현하지 않았다. 최소 Reviewer 전용 완료 endpoint와 audit은 P0-2에서 구현했다.
 
 검증 checkpoint (2026-08-30):
 
 - `npm run typecheck`과 `npm test` 통과. evidence gate unit test는 local file, HTTPS URL, 누락 파일, symlink escape, 빈 수락 조건을 확인한다.
 - `docker compose up -d --build api`가 `008_issue_acceptance_criteria.sql`을 적용하고 `/api/health`가 200을 반환했다.
-- `npm run test:integration` 통과: 8개 통과, skip 0. API와 DB의 빈 수락 조건 거부, local `done`, local `in_review`, HTTPS URL, 증거 누락의 Worker 상태 전이를 확인했다.
+- `npm run test:integration` 통과: 9개 통과, skip 0. API와 DB의 빈 수락 조건 거부, local `done`, local `in_review`, HTTPS URL, 증거 누락의 Worker 상태 전이를 확인했다.
 
 수락 조건과 verifier:
 
@@ -106,21 +106,42 @@ rollback:
 
 ### P0-2 — 실행 계약·Reviewer 상태 전이·낙관적 동시성
 
-상태: `planned`
+상태: `in_progress`
 
 범위:
 
 1. 신규 Issue에 scope, allowed tools, risk class, budget, stop conditions, rollback, escalation owner를 추가한다.
 2. 일반 상태 PATCH에서 `in_review`, `done`, `needs_approval` 전환을 제거하고 Worker/Reviewer 전용 흐름으로 분리한다.
-3. 모든 상태 변경에 `expectedStatusVersion`을 요구해 stale update를 `409`로 거부한다.
+3. 모든 Issue 상태 변경에 `expectedStatusVersion`을 요구해 stale update를 `409`로 거부한다.
+
+구현한 범위:
+
+- `src/server/issue-state.ts`에 운영자·Worker·Reviewer의 허용 전이표와 `status_version` CAS를 중앙화했다.
+- 일반 상태 PATCH는 `todo | in_progress | blocked | failed`만 받고 `expectedStatusVersion`을 필수로 요구한다. `in_review`, `done`, `needs_approval` 직접 요청은 `400`이다.
+- Worker도 중앙 전이 모듈을 사용하며, 완료 후보는 evidence gate 뒤 `in_review`로만 전환한다. Issue Approval 모델이 없으므로 `needs_approval` 요청은 `blocked`로 바꾼다.
+- 활성 Reviewer agent ID, comment, version을 받는 review endpoint가 `in_review → done | blocked`를 comment/activity와 한 transaction으로 기록한다.
+
+남은 범위:
+
+- Issue 입력에 scope, allowed tools, risk class, budget, stop conditions, rollback, escalation owner를 추가한다.
+- Reviewer의 caller 인증·RBAC와 독립 verifier 재실행을 구현한다.
+- CAS 충돌 Worker run을 `failed`가 아닌 명시적 `superseded` 상태로 보존한다.
 
 수락 조건과 verifier:
 
-| 수락 조건 | 실제 verifier |
-|---|---|
-| 계약이 불완전한 Issue는 checkout되지 않는다 | API/Worker 통합 테스트 |
-| 일반 상태 변경으로 완료를 우회할 수 없다 | API 통합 테스트 |
-| stale PATCH가 현재 상태를 덮어쓰지 못한다 | 병렬 PATCH 통합 테스트 |
+| 수락 조건 | 상태 | 실제 verifier |
+|---|---|---|
+| 계약이 불완전한 Issue는 checkout되지 않는다 | 미구현 | API/Worker 통합 테스트 추가 필요 |
+| 일반 상태 변경으로 완료를 우회할 수 없다 | 구현됨 | API 통합 테스트 |
+| stale PATCH가 현재 상태를 덮어쓰지 못한다 | 구현됨 | 병렬 PATCH 통합 테스트 |
+| Reviewer 승인·반려가 comment/activity와 함께 한 번만 기록된다 | 구현됨 | API/DB 통합 테스트 |
+
+검증 checkpoint (2026-08-30):
+
+- `npm run typecheck` 통과
+- `npm test` 통과: 14개 통과, API/DB integration 9개는 환경 미주입으로 skip
+- `docker compose up -d --build api` 후 `/api/health` 200
+- `npm run test:integration` 통과: 9개 통과, skip 0. 일반 완료 우회 거부, 상태 version 누락/오래됨 거부, 병렬 PATCH 하나만 성공, Reviewer 승인·반려 audit, Worker evidence transition과 동일 상태 heartbeat의 version 유지를 확인
 
 ### P0-3 — 외부 노출 전 최소 보안 경계
 

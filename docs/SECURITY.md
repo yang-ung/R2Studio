@@ -8,12 +8,12 @@ R2Studio 0.1.0은 로컬 또는 접근이 통제된 개발망용이다. API 인�
 
 ```text
 사람 운영자
-  ↓ 승인된 요청
+  ↓ 신뢰된 로컬/내부망 요청(인증 없음)
 API ─ PostgreSQL
   ↓ 정책·업무
 Worker ─ Runtime(OpenAI / Codex / HTTP / deterministic)
   ↓ 제한된 산출물
-Project workspace
+유효 실행 workspace
 ```
 
 - DB와 API가 권위 있는 상태 저장소다.
@@ -25,12 +25,13 @@ Project workspace
 - Zod 기반 API 및 Runtime 출력 검증
 - 실행 시간과 월 예산 예약 상한
 - 직원별 execution lock
-- project workspace 밖·symlink escape 로컬 산출물과 HTTPS 자동 완료 근거 거부
+- 유효 실행 workspace 밖·symlink escape 로컬 산출물과 HTTPS 자동 완료 근거 거부
 - Codex 직원별 workspace/CODEX_HOME 분리
 - 컨테이너 sandbox와 제한된 volume mount
 - Docker build context에서 `.env`, Codex 인증 경로, 로컬 실행 상태와 생성물을 제외
 - 승인된 Wiki/Skill만 Runtime 컨텍스트에 제공
 - 고위험 외부 행동 금지 정책과 감사 이벤트
+- `in_review → done | blocked`의 전용 Reviewer workflow와 activity audit. 단, 요청 본문의 `reviewerAgentId`는 인증된 주체가 아니므로 권한 통제가 아니다.
 
 ## 프로덕션 전 필수 구현
 

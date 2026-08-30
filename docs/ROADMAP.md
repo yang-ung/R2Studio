@@ -40,6 +40,25 @@
 - 동일 오류가 무한 반복되지 않는다.
 - operator가 실행을 안전하게 중단하고 재개할 수 있다.
 
+### Issue 상태 전이 경계 — 부분 구현
+
+- 일반 상태 PATCH에서 `in_review`, `done`, `needs_approval` 직접 전환을 제거했다.
+- `status_version` CAS로 stale API 요청과 오래된 Worker 결과의 상태 덮어쓰기를 거부한다.
+- 활성 Reviewer agent ID와 comment를 요구하는 전용 review action이 `in_review → done | blocked`를 기록한다.
+
+추가 구현:
+
+- 인증된 caller의 Reviewer RBAC
+- Reviewer의 독립 verifier 재실행과 immutable review artifact
+- Issue별 Approval 레코드, 승인/반려 resume·rollback 경로
+- Worker CAS 충돌을 실패 대신 `superseded` 실행으로 보존
+
+완료 기준:
+
+- 일반 API, Worker, Reviewer의 상태 전이가 역할별 통합 테스트로 재현된다.
+- stale status update와 중복 review decision이 `409`로 거부된다.
+- 인증된 Reviewer만 독립 verifier PASS 근거와 함께 `done`을 확정한다.
+
 ### 외부 행동 승인 — 부분 구현
 
 Approval 데이터 모델과 결정 API는 있으나 실제 action adapter와 연결되지 않았다.
@@ -98,11 +117,12 @@ Approval 데이터 모델과 결정 API는 있으나 실제 action adapter와 �
 ### 데이터 무결성 — 부분 구현
 
 - PostgreSQL sequence 기반 Issue identifier
+- Issue `status_version` 기반 CAS와 병렬 PATCH 충돌 거부
 
 추가 구현:
 
 - dependency cycle 검출
-- optimistic concurrency의 `status_version` 실제 사용
+- 완료/리뷰 상태에 새 dependency를 추가하는 정책
 - Wiki revision history와 rollback
 - 월 비용 period와 실제 사용량 reconciliation
 

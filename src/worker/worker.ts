@@ -1,12 +1,13 @@
 import type pg from "pg";
 import { COMPANY_ID, withTransaction } from "../server/db.js";
+import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
 import { artifactsExistWithinWorkspace, hasVerifiableEvidence } from "../contract.js";
 import { selectRuntime, type LlmRuntime, type RuntimeAgent } from "./runtime.js";
 import { compilePrompt, selectWiki, type CheckpointContext, type WikiContext } from "./prompt.js";
 
 interface AgentRow extends RuntimeAgent { system_prompt: string; allowed_actions: string[]; department_policy: string | null; department_slug: string | null; }
 interface TaskRow { id: string; title: string; objective: string; next_action: string; status: string; priority: number; project_slug: string; requires_review: boolean; requires_approval: boolean; }
-interface IssueRow { id: string; title: string; description: string; status: string; priority: number; project_slug: string; project_workspace_path: string | null; acceptance_criteria: string[]; }
+interface IssueRow { id: string; title: string; description: string; status: IssueStatus; statusVersion: number; priority: number; project_slug: string; project_workspace_path: string | null; acceptance_criteria: string[]; }
 
 export class CompanyWorker {
   public constructor(private readonly pool: pg.Pool, private readonly fallbackRuntime?: LlmRuntime) {}
@@ -70,10 +71,21 @@ export class CompanyWorker {
           // Runtime이 done 또는 in_review를 직접 요청해도 동일한 evidence gate를 지나야 한다.
           const requestedStatus = result.taskPatch.status;
           const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
-          const issueStatus = completionRequested ? evidenceComplete ? "in_review" : "blocked" : requestedStatus;
-          const nextAction = completionRequested && !evidenceComplete ? "완료 주장에 workspace 내부 산출물과 수락 조건별 검증 근거를 보강한 뒤 재시도한다." : result.taskPatch.nextAction;
-          await client.query("UPDATE issues SET status = COALESCE($1::task_status, status), status_version = status_version + 1, closed_at = CASE WHEN $1::task_status = 'done' THEN now() ELSE NULL END WHERE id = $2", [issueStatus ?? null, issue.id]);
-          await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: issueStatus, evidenceComplete, nextAction })]);
+          const approvalRequested = requestedStatus === "needs_approval";
+          let targetStatus: IssueStatus | undefined = requestedStatus;
+          let nextAction = result.taskPatch.nextAction;
+          if (completionRequested) {
+            targetStatus = evidenceComplete ? "in_review" : "blocked";
+            if (!evidenceComplete) nextAction = "완료 주장에 workspace 내부 산출물과 수락 조건별 검증 근거를 보강한 뒤 재시도한다.";
+          } else if (approvalRequested) {
+            targetStatus = "blocked";
+            nextAction = "Issue 승인 흐름이 아직 구현되지 않았습니다. 필요한 승인 대상과 해제 조건을 기록한 뒤 재개하십시오.";
+          }
+          let persistedStatus = issue.status;
+          if (targetStatus && targetStatus !== issue.status) {
+            persistedStatus = (await transitionIssue(client, { issueId: issue.id, companyId: COMPANY_ID, actor: "worker", expectedStatusVersion: issue.statusVersion, targetStatus })).status;
+          }
+          await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: persistedStatus, evidenceComplete, nextAction })]);
         }
         if (task && result.taskPatch) {
           const requested = result.taskPatch.status;
@@ -129,7 +141,7 @@ export class CompanyWorker {
   }
   private async nextIssue(agentId: string): Promise<IssueRow | undefined> {
     const result = await this.pool.query<IssueRow>(
-      `SELECT i.id, i.title, i.description, i.status, i.priority, COALESCE(p.slug, 'core') AS project_slug, p.workspace_path AS project_workspace_path, i.acceptance_criteria
+      `SELECT i.id, i.title, i.description, i.status::text AS status, i.status_version AS "statusVersion", i.priority, COALESCE(p.slug, 'core') AS project_slug, p.workspace_path AS project_workspace_path, i.acceptance_criteria
        FROM issues i LEFT JOIN projects p ON p.id = i.project_id
        WHERE i.company_id = $1 AND i.assignee_agent_id = $2 AND i.status IN ('todo', 'in_progress')
        AND NOT EXISTS (SELECT 1 FROM issue_dependencies d JOIN issues b ON b.id = d.blocker_issue_id WHERE d.issue_id = i.id AND b.status <> 'done')

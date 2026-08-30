@@ -56,7 +56,7 @@ interface RuntimeInvocation {
 필드 제한:
 
 - `summary`: 1–10,000자
-- `taskPatch.status`: `todo | in_progress | blocked | in_review | done | needs_approval | failed`
+- `taskPatch.status`: `todo | in_progress | blocked | in_review | done | needs_approval | failed`. Issue Worker는 중앙 전이표 밖의 요청을 저장하지 않는다.
 - `checkpoint.artifacts`: 최대 30개
 - `checkpoint.verification`: 최대 30개
 - `checkpoint.blockers`: 최대 20개
@@ -73,9 +73,11 @@ Runtime이 `done` 또는 `in_review`를 요청해도 Worker는 직접 완료 처
 3. artifact가 하나 이상이어야 한다.
 4. verification 수가 수락 조건 수 이상이어야 한다.
 5. 자동 review artifact는 절대 로컬 파일 경로여야 한다.
-6. 로컬 파일은 Project workspace 내부의 `realpath`에 실제 파일로 존재해야 한다. workspace 안의 symlink가 밖을 가리키면 거부한다.
+6. 로컬 파일은 유효 실행 workspace(`project.workspace_path ?? agent.workspace_path`) 내부의 `realpath`에 실제 파일로 존재해야 한다. workspace 안의 symlink가 밖을 가리키면 거부한다.
 
-모두 만족하면 Issue는 `in_review`, 하나라도 실패하면 `blocked`가 된다. HTTPS URL은 checkpoint에 기록할 수 있지만 존재·내용·불변성을 현재 독립 검증하지 못하므로 자동 review 근거로 사용할 수 없다. 최종 `done`은 사람/Reviewer의 독립 검증 후 API로 전환한다.
+모두 만족하면 Issue는 `in_review`, 하나라도 실패하면 `blocked`가 된다. HTTPS URL은 checkpoint에 기록할 수 있지만 존재·내용·불변성을 현재 독립 검증하지 못하므로 자동 review 근거로 사용할 수 없다. Runtime의 `done` 요청도 직접 저장되지 않고 `in_review` 후보로만 처리된다. Issue별 Approval 모델은 아직 없으므로 Runtime의 `needs_approval` 요청은 `blocked`로 저장한다.
+
+최종 `done`은 활성 Reviewer agent ID, review comment, 현재 `statusVersion`을 요구하는 `POST /api/issues/:id/review`의 `approve` 결정으로만 전환된다. `reject` 결정은 `blocked`로 전환된다. 이 Reviewer ID 검사는 현재 감사·workflow 분리용일 뿐 인증된 caller identity가 아니므로, 독립 verifier 재실행과 RBAC는 아직 구현되지 않았다.
 
 현재 gate는 verification 문장과 개별 수락 조건의 의미적 대응을 검증하지 않는다. TaskContract v1에서는 criterion ID 기반 연결로 강화한다.
 
@@ -93,6 +95,6 @@ Runtime이 `done` 또는 `in_review`를 요청해도 Worker는 직접 완료 처
 - [ ] 알 수 없는 필드를 추가하지 않는다.
 - [ ] 실제 관찰만 verification으로 기록한다.
 - [ ] 비밀, credential, 비공개 추론을 출력하지 않는다.
-- [ ] 로컬 artifact를 Project workspace 밖에 만들지 않는다.
-- [ ] blocker가 있으면 `done`을 요청하지 않는다.
+- [ ] 로컬 artifact를 유효 실행 workspace 밖에 만들지 않는다.
+- [ ] blocker가 있으면 완료 후보(`done`, `in_review`)를 요청하지 않는다.
 - [ ] contract test와 evidence gate test를 통과한다.

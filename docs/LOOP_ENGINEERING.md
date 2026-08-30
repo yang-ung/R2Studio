@@ -74,7 +74,7 @@ Checkpoint는 다음을 포함한다.
 }
 ```
 
-summary에는 추측과 완료 주장을 섞지 않는다. artifact는 workspace 내부 절대 경로 또는 HTTPS URL이어야 한다. verification은 수락 조건과 대응되어야 한다.
+summary에는 추측과 완료 주장을 섞지 않는다. artifact는 workspace 내부 절대 경로 또는 HTTPS URL이어야 한다. HTTPS URL은 checkpoint 기록에는 허용되지만 현재 자동 `in_review` evidence에는 사용할 수 없다. verification은 수락 조건과 대응되어야 한다.
 
 ## 4. Generator와 Evaluator 분리
 
@@ -96,6 +96,12 @@ summary에는 추측과 완료 주장을 섞지 않는다. artifact는 workspace
 | 일시적 Runtime/네트워크 오류이며 재시도 여유 | `in_progress` | backoff 후 재시도 |
 | 반복 불가능한 계약/데이터/환경 오류 | `failed` | 오류 분류와 재현 절차 기록 |
 | Reviewer가 모든 근거를 수락 | `done` | Goal 집계 및 지식 후보 검토 |
+
+### 현재 Issue 상태 경계
+
+R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 evidence gate를 통과한 완료 후보만 `in_review`로 올리고, 최종 `done`은 활성 Reviewer agent ID와 review comment를 가진 전용 review action만 수행한다. 현재 Reviewer ID는 권한 인증이 아니므로 P0-3 RBAC 전에는 신뢰된 로컬 환경에서만 사용한다.
+
+Issue별 Approval 모델은 아직 없어 Worker의 `needs_approval` 요청은 `blocked`로 바뀐다. 이를 실제 승인 대기 상태로 바꾸려면 approval 레코드, 승인자 identity, resume/rollback 계약과 통합 검증을 함께 추가해야 한다. 이 문서의 scope, verifier, risk, budget, stop, rollback, escalation 계약은 아직 Issue DB/API에서 필수화되지 않아 checkout도 막지 않는다. 해당 계약 필수화는 P0-2의 미완료 수락 조건이다.
 
 ## 6. 예산과 브레이크
 

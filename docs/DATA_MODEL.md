@@ -29,31 +29,34 @@ Company
 | `agents` | 역할·Runtime·예산·실행 정책 | 회사 내 slug 고유, wake ≥ 60초, runtime ≤ 7200초 |
 | `goals` | 수락 조건을 가진 성과 목표 | 상태는 draft부터 achieved/cancelled까지 |
 | `projects` | workspace와 Goal 연결 | 회사 내 slug 고유 |
-| `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, 비어 있지 않은 수락 조건 배열, priority 1–5 |
+| `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, 비어 있지 않은 수락 조건 배열, priority 1–5, `status_version` CAS |
 | `issue_dependencies` | Issue blocker 그래프 | 자기 참조 금지, pair 고유; cycle은 아직 DB에서 차단하지 않음 |
 | `heartbeat_runs` | Runtime 호출 단위 | started/succeeded/failed, 예약 비용과 대상 기록 |
 | `issue_checkpoints` | 반복 간 구조화 상태 | summary, artifacts, verification, blockers, next action |
+| `issue_comments` | 상태·리뷰 근거 | actor와 Markdown 의견을 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `work_products` | 검토 가능한 산출물 | file/url/commit/test_report/document/other |
 | `wiki_pages` | 승인된 장기 지식 | 회사 내 path 고유, version 증가 |
 | `memory_proposals` | 에이전트가 제안한 기억 | confidence 0–1, 승인 전 Wiki에서 제외 |
 | `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능 |
 | `approvals` | 고위험/완료/예산/Skill 승인 | pending/approved/rejected |
-| `activity_events` | Issue 중심 불변 활동 기록 | actor와 payload 저장 |
+| `activity_events` | Issue 중심 활동 기록 | actor, 상태 version, review decision payload를 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `audit_events` | 회사 중심 상태 변경 감사 | actor와 event type 저장 |
 
-## 실행 상태
+## Issue 실행 상태
 
-Issue/Task 상태는 다음 의미로 사용한다.
+다음 전이 규칙과 CAS는 현재 기본 실행 모델인 `Issue`에 적용된다. Legacy `Task`는 호환 경로이며 같은 동시성 제어를 아직 사용하지 않는다.
 
 | 상태 | 의미 | 자동 전환 원칙 |
 |---|---|---|
 | `todo` | 실행 대기 | blocker가 없고 담당자가 활성 상태면 checkout 가능 |
-| `in_progress` | 반복 실행 중 | checkpoint마다 유지 가능 |
+| `in_progress` | 반복 실행 중 | Worker 또는 운영자가 정해진 전이표 안에서 변경 |
 | `blocked` | 외부 입력 또는 근거 부족 | blocker 해소 또는 계획 변경 후 재개 |
-| `in_review` | evidence gate 통과, 사람/Reviewer 검토 대기 | Worker가 `done` 요청을 직접 전환하는 최대 상태 |
-| `needs_approval` | 명시적 승인 필요 | 승인 결정 전 고위험 행동 금지 |
-| `done` | 사람이 완료를 확정 | Goal 집계에 반영 |
+| `in_review` | evidence gate 통과, Reviewer 검토 대기 | Worker가 도달할 수 있는 완료 후보의 최대 상태 |
+| `needs_approval` | 향후 Issue별 승인 흐름 예약 상태 | 현재 Issue Worker 요청은 이 상태를 만들지 않고 `blocked`로 기록 |
+| `done` | Reviewer 결정으로 확정된 완료 | Goal 집계에 반영, 일반 PATCH와 Worker는 직접 전환 불가 |
 | `failed` | 실행 실패 | 오류 분류와 재시도 정책 필요 |
+
+Issue 상태 갱신은 `status_version`과 현재 `status`를 WHERE 조건으로 함께 확인하는 compare-and-swap(CAS)다. 성공한 전이만 version을 1 증가시키며, 동일 상태 heartbeat는 version을 바꾸지 않는다. 상태·comment·activity는 하나의 transaction으로 저장한다. `in_review → done | blocked`는 활성 Reviewer agent ID를 요구하는 전용 review action만 가능하다. 이 ID 검사는 구조적 workflow 분리와 audit에 쓰이지만 caller 인증은 P0-3에서 추가한다.
 
 ## 기억과 지식
 
@@ -78,6 +81,8 @@ Issue/Task 상태는 다음 의미로 사용한다.
 ## 알려진 데이터 위험
 
 - dependency cycle 검사가 없다.
+- dependency를 `in_review` 또는 `done` Issue에 추가하는 정책과 cycle 검사가 아직 없다.
+- Runtime 실행 중 CAS가 실패했을 때 checkpoint·산출물을 `superseded` 결과로 별도 보존하는 모델이 없다. 현재 transaction은 해당 Runtime 결과 저장을 rollback하고 heartbeat를 실패 처리한다.
 - 월 지출 reset과 실제 공급자 비용 정산이 없다.
 - Wiki 갱신 이력은 version 숫자만 증가하고 이전 본문을 별도 보존하지 않는다.
 - 단일 회사 ID가 코드에 고정되어 다중 tenant 격리를 제공하지 않는다.

@@ -3,6 +3,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import type pg from "pg";
 import { z } from "zod";
 import { COMPANY_ID, withTransaction } from "./db.js";
+import { IssueTransitionError, transitionIssue } from "./issue-state.js";
 
 const taskInput = z.object({
   title: z.string().min(3).max(180),
@@ -30,7 +31,8 @@ const agentPolicyInput = z.object({ runtimeType: z.enum(["deterministic", "opena
 const goalInput = z.object({ title: z.string().min(3).max(180), description: z.string().min(10).max(5_000), acceptanceCriteria: z.array(z.string().min(3).max(1_000)).min(1).max(30), ownerAgentId: z.string().uuid().nullable().default(null), parentGoalId: z.string().uuid().nullable().default(null), targetAt: z.string().datetime().nullable().default(null) });
 const projectInput = z.object({ goalId: z.string().uuid().nullable().default(null), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().min(3).max(180), description: z.string().max(5_000).default(""), workspacePath: z.string().max(1_000).nullable().default(null) });
 const issueInput = z.object({ projectId: z.string().uuid().nullable().default(null), goalId: z.string().uuid().nullable().default(null), parentIssueId: z.string().uuid().nullable().default(null), assigneeAgentId: z.string().uuid().nullable().default(null), title: z.string().min(3).max(180), description: z.string().min(10).max(10_000), acceptanceCriteria: z.array(z.string().min(3).max(1_000)).min(1).max(30), priority: z.number().int().min(1).max(5).default(3) });
-const issueStatusInput = z.object({ status: z.enum(["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed"]), comment: z.string().min(3).max(5_000).optional() });
+const issueStatusInput = z.object({ status: z.enum(["todo", "in_progress", "blocked", "failed"]), expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
+const issueReviewInput = z.object({ reviewerAgentId: z.string().uuid(), decision: z.enum(["approve", "reject"]), expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000) });
 const goalStatusInput = z.object({ status: z.enum(["draft", "active", "paused", "achieved", "cancelled"]), comment: z.string().min(3).max(5_000) });
 
 export function createApp(pool: pg.Pool): express.Express {
@@ -101,20 +103,33 @@ export function createApp(pool: pg.Pool): express.Express {
       const sequence = await client.query<{ next: string }>("SELECT nextval('issue_identifier_sequence')::text AS next");
       const next = sequence.rows[0]?.next;
       if (!next) throw new Error("Issue identifier sequence에서 다음 값을 읽지 못했습니다.");
-      return client.query("INSERT INTO issues (company_id, project_id, goal_id, parent_issue_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id, identifier, title, status", [COMPANY_ID, input.projectId, input.goalId, input.parentIssueId, input.assigneeAgentId, `R2-${next}`, input.title, input.description, JSON.stringify(input.acceptanceCriteria), input.priority]);
+      return client.query("INSERT INTO issues (company_id, project_id, goal_id, parent_issue_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id, identifier, title, status, status_version AS \"statusVersion\"", [COMPANY_ID, input.projectId, input.goalId, input.parentIssueId, input.assigneeAgentId, `R2-${next}`, input.title, input.description, JSON.stringify(input.acceptanceCriteria), input.priority]);
     });
     await activity(pool, result.rows[0].id, "human", null, "issue.created", { identifier: result.rows[0].identifier }); response.status(201).json(result.rows[0]);
   });
   app.patch("/api/issues/:id/status", async (request, response) => {
     const input = issueStatusInput.parse(request.body);
-    if (["in_progress", "in_review", "done", "needs_approval"].includes(input.status)) {
-      const blockers = await pool.query("SELECT count(*)::int AS count FROM issue_dependencies d JOIN issues b ON b.id = d.blocker_issue_id WHERE d.issue_id = $1 AND b.status <> 'done'", [request.params.id]);
-      if ((blockers.rows[0]?.count ?? 0) > 0) return response.status(409).json({ error: "완료되지 않은 차단 이슈가 있어 상태를 전환할 수 없습니다." });
-    }
-    const result = await pool.query("UPDATE issues SET status = $1::task_status, status_version = status_version + 1, closed_at = CASE WHEN $1::task_status = 'done' THEN now() ELSE NULL END WHERE id = $2 AND company_id = $3 RETURNING id, identifier, status", [input.status, request.params.id, COMPANY_ID]);
-    if (!result.rowCount) return response.status(404).json({ error: "이슈를 찾을 수 없습니다." });
-    if (input.comment) await pool.query("INSERT INTO issue_comments (issue_id, actor_type, body_markdown) VALUES ($1, 'human', $2)", [request.params.id, input.comment]);
-    await activity(pool, request.params.id, "human", null, "issue.status.changed", { status: input.status }); response.json(result.rows[0]);
+    const result = await withTransaction(pool, async (client) => {
+      const transition = await transitionIssue(client, { issueId: request.params.id, companyId: COMPANY_ID, actor: "operator", expectedStatusVersion: input.expectedStatusVersion, targetStatus: input.status });
+      if (input.comment) await client.query("INSERT INTO issue_comments (issue_id, actor_type, body_markdown) VALUES ($1, 'human', $2)", [request.params.id, input.comment]);
+      await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, event_type, payload) VALUES ($1, $2, 'human', 'issue.status.changed', $3)", [COMPANY_ID, request.params.id, JSON.stringify({ status: transition.status, statusVersion: transition.statusVersion })]);
+      return transition;
+    });
+    response.json(result);
+  });
+  app.post("/api/issues/:id/review", async (request, response) => {
+    const input = issueReviewInput.parse(request.body);
+    const targetStatus = input.decision === "approve" ? "done" : "blocked";
+    const reviewEventType = input.decision === "approve" ? "issue.review.approved" : "issue.review.rejected";
+    const result = await withTransaction(pool, async (client) => {
+      const reviewer = await client.query("SELECT id FROM agents WHERE id = $1 AND company_id = $2 AND role = 'Reviewer' AND status = 'active'", [input.reviewerAgentId, COMPANY_ID]);
+      if (!reviewer.rowCount) throw new IssueTransitionError(409, "활성 Reviewer만 Issue 검토를 결정할 수 있습니다.");
+      const transition = await transitionIssue(client, { issueId: request.params.id, companyId: COMPANY_ID, actor: "reviewer", expectedStatusVersion: input.expectedStatusVersion, targetStatus });
+      await client.query("INSERT INTO issue_comments (issue_id, actor_type, actor_id, body_markdown) VALUES ($1, 'agent', $2, $3)", [request.params.id, input.reviewerAgentId, input.comment]);
+      await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, $4, $5)", [COMPANY_ID, request.params.id, input.reviewerAgentId, reviewEventType, JSON.stringify({ status: transition.status, statusVersion: transition.statusVersion, comment: input.comment })]);
+      return transition;
+    });
+    response.json(result);
   });
   app.post("/api/issues/:id/dependencies", async (request, response) => {
     const blockerIssueId = z.object({ blockerIssueId: z.string().uuid() }).parse(request.body).blockerIssueId;
@@ -304,6 +319,7 @@ export function createApp(pool: pg.Pool): express.Express {
   });
 
   app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
+    if (error instanceof IssueTransitionError) return response.status(error.statusCode).json({ error: error.message });
     if (error instanceof z.ZodError) return response.status(400).json({ error: "입력 형식이 올바르지 않습니다.", details: error.issues });
     console.error(error);
     response.status(500).json({ error: "서버 오류가 발생했습니다." });
