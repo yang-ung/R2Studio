@@ -4,6 +4,8 @@
 
 이 문서는 실제 AI/Codex가 후보 workspace를 변경하는 provider를 연결하기 전에 필요한 사람 승인, 구현 범위, 수락 기준을 고정한다. 현재 기본 Worker와 runner는 이 기능을 제공하지 않으며 `candidate_required` Issue는 provider 부재로 fail-closed한다.
 
+승인 값과 verifier 결과는 [승인 기록 템플릿](P0_4C_APPROVAL_RECORD_TEMPLATE.md)을 복사해 별도 운영 기록으로 작성한다. secret 원문이나 credential 값은 이 저장소에 기록하지 않는다.
+
 ## 승인 전제
 
 운영자는 다음 결정을 기록해야 한다.
