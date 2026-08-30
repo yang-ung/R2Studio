@@ -158,6 +158,7 @@ export class CompanyWorker {
   }
 
   private async tickForCompany(): Promise<number> {
+    await this.recoverStaleHeartbeatRuns();
     const due = await this.pool.query<AgentRow>(
       `SELECT a.id, a.slug, a.name, a.role, a.system_prompt, a.allowed_actions, a.runtime_type AS "runtimeType", a.model,
               a.workspace_path AS "workspacePath", a.workspace_root_key AS "workspaceRootKey", a.workspace_relative_path AS "workspaceRelativePath", a.codex_home_path AS "codexHomePath", a.max_runtime_seconds AS "maxRuntimeSeconds",
@@ -180,6 +181,50 @@ export class CompanyWorker {
       }
     }
     return due.rowCount ?? 0;
+  }
+
+  /**
+   * process crash 뒤 expired lease를 새 claim이 덮어써도 이전 run을 started로 남기면
+   * iteration/cost 관측이 모순된다. 현재 Issue lock이나 active agent lock과 같은 run은
+   * 절대 건드리지 않고, 만료 또는 대체가 DB에서 확인된 run만 terminal로 만든다.
+   */
+  private async recoverStaleHeartbeatRuns(): Promise<void> {
+    await withTransaction(this.pool, async (client) => {
+      const stale = await client.query<{ id: string; agentId: string; issueId: string | null }>(
+        `SELECT h.id, h.agent_id AS "agentId", h.issue_id AS "issueId"
+           FROM heartbeat_runs h
+           LEFT JOIN issues i ON i.id = h.issue_id
+           LEFT JOIN agent_execution_locks lock ON lock.agent_id = h.agent_id
+          WHERE h.status = 'started'
+            AND (
+              (h.issue_id IS NOT NULL AND (
+                i.id IS NULL
+                OR i.execution_lock_id IS DISTINCT FROM h.id
+                OR i.execution_lock_expires_at IS NULL
+                OR i.execution_lock_expires_at <= now()
+              ))
+              OR lock.run_id IS DISTINCT FROM h.id
+              OR lock.expires_at <= now()
+            )
+          ORDER BY h.started_at ASC
+          LIMIT 100
+          FOR UPDATE OF h SKIP LOCKED`
+      );
+      for (const run of stale.rows) {
+        const failure = classifyWorkerFailure("worker", new Error("Worker process가 lease 만료 또는 대체 전에 종료되어 started heartbeat를 회수했습니다."), "lease_expired_recovered");
+        const updated = await client.query(
+          "UPDATE heartbeat_runs SET status = 'superseded', error_message = $1, error_class = $2, error_fingerprint = $3, finished_at = now() WHERE id = $4 AND status = 'started'",
+          [failure.message, failure.errorClass, failure.errorFingerprint, run.id]
+        );
+        if (!updated.rowCount) continue;
+        await client.query("DELETE FROM agent_execution_locks WHERE agent_id = $1 AND run_id = $2 AND expires_at <= now()", [run.agentId, run.id]);
+        if (run.issueId) {
+          await client.query("UPDATE issues SET execution_lock_id = NULL, execution_lock_expires_at = NULL WHERE id = $1 AND execution_lock_id = $2 AND execution_lock_expires_at <= now()", [run.issueId, run.id]);
+          await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'system', $3, 'heartbeat.stale_recovered', $4)", [COMPANY_ID, run.issueId, run.agentId, JSON.stringify({ runId: run.id, errorClass: failure.errorClass, errorFingerprint: failure.errorFingerprint })]);
+        }
+        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.stale_recovered', $3)", [COMPANY_ID, run.agentId, JSON.stringify({ runId: run.id, issueId: run.issueId, errorClass: failure.errorClass, errorFingerprint: failure.errorFingerprint })]);
+      }
+    });
   }
 
   private async heartbeat(agent: AgentRow): Promise<void> {

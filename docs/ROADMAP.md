@@ -68,7 +68,7 @@
 - 전체 deadline, 변경 파일 수·diff 크기, 외부 action 수의 실제 계수
 - pause/resume/cancel과 lease 갱신·crash recovery
 - scope include/exclude의 OS 수준 filesystem/network containment
-- Runtime abort, stale lease 회수, durable Worker instance/lease recovery, error fingerprint 기반 backoff·명시적 재개
+- Runtime abort, durable Worker instance recovery, error fingerprint 기반 backoff·명시적 재개
 
 완료 기준:
 

@@ -41,7 +41,7 @@ Compose는 `R2STUDIO_AUTH_MODE`가 없을 때 `bootstrap` mode를 기본으로 �
 | `/api/health` | API가 PostgreSQL에 `SELECT 1`을 수행할 수 있음 | migration 집합, usable 인증, release revision, Worker, runner |
 | `/api/ready` | migration **파일명·SHA-256 checksum** manifest와 DB 적용 값의 exact match, bootstrap mode의 현재 token 또는 preprovisioned mode의 active API token/principal/membership, 기대 revision과 API build revision의 match, non-`development-unverified` revision | Worker scheduler/lease recovery, Runtime credential·egress, runner health/profile, candidate provider/writer |
 | Worker `127.0.0.1:3003/health` | Worker process가 listener를 유지 중임 | runner preflight, scheduler 시작, tick 성공 |
-| Worker `127.0.0.1:3003/ready` | runner preflight 뒤 scheduler가 시작되고 마지막 heartbeat tick이 성공함 | durable instance/lease recovery, Runtime abort, stale lease 회수, candidate provider/writer |
+| Worker `127.0.0.1:3003/ready` | runner preflight 뒤 scheduler가 시작되고 마지막 heartbeat tick이 성공함 | durable instance, Runtime abort, candidate provider/writer |
 
 Docker build의 `R2STUDIO_BUILD_REVISION`은 API·Worker·Web·trusted runner/runner-stage image의 runtime 환경과 모든 target image의 OCI `org.opencontainers.image.revision` label에 bake된다. `runner-job`은 closed-set sandbox 환경을 보존하기 위해 runtime 환경변수 없이 label만 가진다. API의 `R2STUDIO_EXPECTED_BUILD_REVISION`은 release controller가 기대하는 값이며 없거나 bake된 값과 다르면 `/api/ready`는 `503`이다. Compose API healthcheck는 `/api/ready`를 사용하고 Web은 그 healthcheck가 통과한 뒤 시작한다. Worker는 loopback 전용 `/health`와 `/ready`를 별도로 제공하고 Compose는 `/ready`를 healthcheck로 사용한다. `/ready`는 runner preflight, scheduler 시작, 마지막 tick 성공이 모두 필요하며 tick 실패 뒤 다음 성공까지 `503`이다. API ready를 Worker/runner readiness로 사용해서는 안 된다.
 
@@ -74,7 +74,7 @@ Docker build의 `R2STUDIO_BUILD_REVISION`은 API·Worker·Web·trusted runner/ru
 | `R2STUDIO_API_RATE_LIMIT_WINDOW_SECONDS` | API | `60` | 위 고정 window 초. 1~3,600 정수여야 한다. |
 | `WORKER_TICK_MS` | Worker | `30000` | scheduler polling 간격 |
 | `R2STUDIO_WORKER_HEALTH_PORT` | Worker | `3003` | loopback 전용 Worker liveness/readiness listener 포트. Compose가 외부 publish 없이 `/ready` healthcheck에 사용한다. |
-| `WORKER_SHUTDOWN_TIMEOUT_MS` | Worker | `90000` | SIGINT/SIGTERM 뒤 현재 single-flight tick을 기다리는 최대 시간. 초과 시 종료 code를 실패로 남긴다. Runtime abort와 stale lease recovery는 아직 별도 구현이 필요하다. |
+| `WORKER_SHUTDOWN_TIMEOUT_MS` | Worker | `90000` | SIGINT/SIGTERM 뒤 현재 single-flight tick을 기다리는 최대 시간. 초과 시 종료 code를 실패로 남긴다. Runtime abort와 durable instance recovery는 아직 별도 구현이 필요하다. |
 | `R2STUDIO_WEB_PORT` | Web Compose host | unset 시 `5174` | Host에서 Web container의 `5173`을 공개할 loopback port. 명시적 빈 값이면 Docker가 임시 host port를 배정하므로 `docker compose port web 5173`으로 확인한다. 이미 점유된 포트면 안전한 미사용 port를 지정하거나 임시 port를 쓴다. |
 | `R2STUDIO_BOOTSTRAP_TOKEN` | API bootstrap mode | bootstrap에서 필수 | opaque bootstrap token. 원문은 DB에 저장하지 않고 SHA-256 hash만 저장한다. `preprovisioned`에서는 설정할 수 없다. disabled/revoked/만료 상태는 재기동으로 되살리지 않으며 시작을 fail-closed 한다. |
 | `R2STUDIO_BOOTSTRAP_COMPANY_ID` | API bootstrap mode | 선택 | bootstrap owner를 연결할 회사 UUID. 비어 있으면 seed 기본 회사 ID를 사용한다. |
@@ -380,7 +380,7 @@ preflight blocker는 heartbeat run과 Runtime 비용을 만들지 않는다. 같
 - `docker compose ps`와 PostgreSQL healthcheck를 확인한다.
 - 해당 process의 `DATABASE_URL`과 `R2STUDIO_*_DATABASE_URL`, DNS, credential, connection 수를 확인한다. API는 `r2studio_api`, Worker는 `r2studio_worker`, migration은 `r2studio_migrator`여야 한다.
 - Worker는 유휴 PostgreSQL connection의 error event를 기록하고 다음 single-flight tick에서 pool이 만든 새 connection으로 재시도한다. Compose Worker는 `unless-stopped` restart policy를 사용한다. 실제 DB restart 뒤 `worker`가 계속 `Up`인지 확인한다.
-- Worker `127.0.0.1:3003/ready`는 마지막 tick 실패를 `503`으로 노출하고 다음 성공 tick에서만 복구한다. 이는 durable Worker instance record, Runtime abort, stale lease recovery를 제공하지 않는다. DB 장기 장애나 shutdown timeout 뒤에는 Issue lease/run을 사람이 점검하고 P1 recovery 절차를 적용한다.
+- Worker는 각 tick 시작에 lease가 만료됐거나 새 run으로 대체된 `started` heartbeat를 `superseded`로 바꾸고 만료된 Issue/Agent lock만 해제한다. 같은 run의 activity/audit에는 `heartbeat.stale_recovered`와 failure fingerprint가 남는다. 이는 Runtime process abort나 durable Worker instance record가 아니므로, lease가 아직 유효한 실행은 회수하지 않으며 DB 장기 장애·shutdown timeout 뒤에는 run을 계속 점검해야 한다.
 - failed Issue run은 activity, checkpoint, `heartbeat_runs`에 같은 `errorClass`/`errorFingerprint`를 남긴다. fingerprint가 같으면 UUID·digest·숫자만 다른 같은 구조의 오류로 보고 먼저 runner/DB/계약 환경을 한 번 수정한 뒤 재개한다. fingerprint 자체는 자동 재시도·backoff 권한이 아니며, Issue는 계속 `blocked`로 남는다.
 - 실패한 Runtime 결과로 업무 상태를 수동 완료 처리하지 않는다.
 

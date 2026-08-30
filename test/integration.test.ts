@@ -1957,6 +1957,58 @@ test("만료된 Issue lease의 Runtime 오류는 현재 상태를 덮지 않고 
   }
 });
 
+test("Worker startup tick은 crash 뒤 만료된 started run만 supersede하고 Issue lease를 해제한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const priorAgents = await snapshotAgents(pool);
+  let issueId: string | undefined;
+  let runId: string | undefined;
+  try {
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    const issue = await request<{ id: string }>("/api/issues", "POST", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: builderAgentId,
+      title: "crash stale lease recovery",
+      description: "비정상 종료 뒤 만료된 started heartbeat가 다음 Worker tick에서 terminal evidence로 회수되어야 합니다.",
+      acceptanceCriteria: [workspaceCriterion()],
+      executionContract: executionContract({ allowedTools: ["filesystem"] }),
+      priority: 1
+    });
+    issueId = issue.id;
+    const contract = await pool.query<{ revision: number; digest: string }>("SELECT execution_contract_revision AS revision, contract_sha256 AS digest FROM issue_execution_contracts WHERE issue_id = $1", [issueId]);
+    const currentContract = contract.rows[0];
+    assert.ok(currentContract);
+    const createdRun = await pool.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, issue_id, status, execution_contract_revision, execution_contract_sha256) VALUES ($1, $2, $3, 'started', $4, $5) RETURNING id", [COMPANY_ID, builderAgentId, issueId, currentContract.revision, currentContract.digest]);
+    runId = createdRun.rows[0]?.id;
+    assert.ok(runId);
+    await pool.query("UPDATE issues SET status = 'in_progress', status_version = status_version + 1, execution_lock_id = $1, execution_lock_expires_at = now() - interval '1 second' WHERE id = $2", [runId, issueId]);
+    await pool.query("INSERT INTO agent_execution_locks (agent_id, run_id, expires_at) VALUES ($1, $2, now() - interval '1 second')", [builderAgentId, runId]);
+
+    assert.equal(await new CompanyWorker(pool).tick(), 0);
+
+    const [run, issueState, lock, activity, audit] = await Promise.all([
+      pool.query<{ status: string; errorClass: string | null; errorFingerprint: string | null }>("SELECT status, error_class AS \"errorClass\", error_fingerprint AS \"errorFingerprint\" FROM heartbeat_runs WHERE id = $1", [runId]),
+      pool.query<{ lockId: string | null }>("SELECT execution_lock_id AS \"lockId\" FROM issues WHERE id = $1", [issueId]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM agent_execution_locks WHERE agent_id = $1 AND run_id = $2", [builderAgentId, runId]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM activity_events WHERE issue_id = $1 AND event_type = 'heartbeat.stale_recovered' AND payload->>'runId' = $2", [issueId, runId]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM audit_events WHERE event_type = 'heartbeat.stale_recovered' AND payload->>'runId' = $1", [runId])
+    ]);
+    assert.equal(run.rows[0]?.status, "superseded");
+    assert.equal(run.rows[0]?.errorClass, "lease_expired_recovered");
+    assert.match(run.rows[0]?.errorFingerprint ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(issueState.rows[0]?.lockId, null);
+    assert.equal(lock.rows[0]?.count, 0);
+    assert.equal(activity.rows[0]?.count, 1);
+    assert.equal(audit.rows[0]?.count, 1);
+  } finally {
+    if (runId) await pool.query("DELETE FROM heartbeat_runs WHERE id = $1", [runId]);
+    if (issueId) await pool.query("DELETE FROM issues WHERE id = $1", [issueId]);
+    await restoreAgents(pool, priorAgents);
+    await pool.end();
+  }
+});
+
 test("trusted candidate receipt은 Builder·Reviewer의 exact full pin/image evidence로만 DB 상태 전이를 연다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const workspaceRoot = join(process.cwd(), "runtime", "agents");
