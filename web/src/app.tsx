@@ -22,7 +22,7 @@ type IssueActivity = { comments: { id: string; actorType: string; bodyMarkdown: 
 type ApiAccess = { token: string; companyId: string };
 type CompanyMembershipRole = "owner" | "operator" | "reviewer" | "approver" | "viewer";
 type CurrentSession = { principalId: string; companyId: string; role: CompanyMembershipRole; displayName: string };
-type RoleCapabilities = { canOperate: boolean; canApprove: boolean; canManageAgents: boolean; canProposeSkill: boolean; canAssignSkill: boolean };
+type RoleCapabilities = { canOperate: boolean; canApprove: boolean; canReview: boolean; canManageAgents: boolean; canProposeSkill: boolean; canAssignSkill: boolean };
 const apiAccessTokenKey = "r2studio.apiAccessToken";
 const apiAccessCompanyKey = "r2studio.apiCompanyId";
 
@@ -31,6 +31,7 @@ function capabilitiesFor(role: CompanyMembershipRole | null): RoleCapabilities {
   return {
     canOperate: isOwner || role === "operator",
     canApprove: isOwner || role === "approver",
+    canReview: isOwner || role === "reviewer",
     canManageAgents: isOwner,
     canProposeSkill: isOwner || role === "operator",
     canAssignSkill: isOwner
@@ -66,7 +67,7 @@ export function App(): ReactElement {
   const [selectedIssue, setSelectedIssue] = useState<Issue | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [access, setAccess] = useState<ApiAccess>(() => readApiAccess());
-  const [modal, setModal] = useState<"access" | "task" | "wiki" | "skill" | "goal" | "project" | "issue" | null>(null);
+  const [modal, setModal] = useState<"access" | "wiki" | "skill" | "goal" | "project" | "issue" | null>(null);
   const [policyAgent, setPolicyAgent] = useState<AgentPolicy | null>(null);
   const [assignmentSkill, setAssignmentSkill] = useState<Skill | null>(null);
 
@@ -130,31 +131,39 @@ export function App(): ReactElement {
     const id = setInterval(() => void refresh(), 10_000);
     return () => clearInterval(id);
   }, [access.token, access.companyId]);
-  const taskTotal = useMemo(() => tasks.filter((task) => task.status !== "done").length, [tasks]);
+  const activeIssueTotal = useMemo(() => issues.filter((issue) => issue.status !== "done").length, [issues]);
   const capabilities = useMemo(() => capabilitiesFor(session?.role ?? null), [session]);
+  const runIssueAction = async (action: () => Promise<void>): Promise<void> => {
+    setError(null);
+    try {
+      await action();
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Issue 상태를 변경하지 못했습니다.");
+    }
+  };
 
   if (!dashboard) return <main className="loading"><h1>R2Studio 접속 설정</h1><p>이 브라우저 세션에서만 사용할 API 액세스 토큰을 입력하세요.</p><ApiAccessForm access={access} onSave={saveAccess} submitLabel="연결" />{access.token && !error && <p>회사 데이터를 불러오는 중…</p>}{error && <div className="error">{error}</div>}</main>;
   return <main>
     <header><div><span className="eyebrow">AI COMPANY OS</span><h1>{dashboard.company.name}</h1><p>{dashboard.company.mission}</p></div><div className="actions">{session && <span className="badge">권한: {session.role}</span>}<button className="secondary" onClick={() => setModal("access")}>접속 설정</button><button className="secondary" onClick={() => void refresh()}>새로고침</button></div></header>
     {error && <div className="error">{error}</div>}
     <section className="metrics">
-      <Metric label="활성 업무" value={String(taskTotal)} /><Metric label="직원" value={String(dashboard.agents.length)} /><Metric label="기억 승인 대기" value={String(dashboard.pendingMemoryProposals)} /><Metric label="Wiki 지식" value={String(wiki.length)} />
+      <Metric label="활성 Issue" value={String(activeIssueTotal)} /><Metric label="직원" value={String(dashboard.agents.length)} /><Metric label="기억 승인 대기" value={String(dashboard.pendingMemoryProposals)} /><Metric label="Wiki 지식" value={String(wiki.length)} />
     </section>
     <section className="grid two"><Panel title="회사 목표" action={capabilities.canOperate ? <button onClick={() => setModal("goal")}>목표 추가</button> : null}><div className="proposal-list">{goals.map((goal) => <article key={goal.id}><span className={`badge ${goal.status}`}>{goal.status}</span><strong>{goal.title}</strong><p>{goal.description}</p><small>책임: {goal.ownerName ?? "미지정"} · Issue {goal.doneIssueCount}/{goal.issueCount} · 증거 {goal.workProductCount}건</small><small>달성 기준: {goal.acceptanceCriteria.join(" · ")}</small></article>)}</div></Panel><Panel title="프로젝트" action={capabilities.canOperate ? <button onClick={() => setModal("project")}>프로젝트 추가</button> : null}><div className="proposal-list">{projects.map((project) => <article key={project.id}><span className={`badge ${project.status}`}>{project.status}</span><strong>{project.name}</strong><p>{project.description}</p><small>{project.goalTitle ?? "연결된 목표 없음"}</small></article>)}</div></Panel></section>
-    <section><Panel title="Issue 실행 보드" action={capabilities.canOperate ? <button onClick={() => setModal("issue")}>Issue 추가</button> : null}><div className="tasks">{issues.map((issue) => <article key={issue.id}><div><span className="priority">P{issue.priority}</span><strong>{issue.identifier} · {issue.title}</strong><p>{issue.projectName ?? "프로젝트 없음"} · {issue.goalTitle ?? "목표 없음"}</p></div><div><span className={`badge ${issue.status}`}>{issue.status}</span><small>{issue.openBlockerCount > 0 ? `차단 ${issue.openBlockerCount}건` : issue.assigneeName ?? "미배정"}</small><small>{issue.executionReady ? `계약 r${issue.executionContractRevision ?? "-"} · ${issue.executionContract?.riskClass ?? "unknown"}` : "실행 계약 미등록"}</small><button className="secondary" onClick={() => setSelectedIssue(issue)}>실행 기록</button></div></article>)}{issues.length === 0 && <p className="empty">첫 Issue를 생성하면 직원이 checkout합니다.</p>}</div></Panel></section>
+    <section><Panel title="실행 업무 (Issue)" action={capabilities.canOperate ? <button onClick={() => setModal("issue")}>업무 추가</button> : null}><div className="tasks">{issues.map((issue) => <article key={issue.id}><div><span className="priority">P{issue.priority}</span><strong>{issue.identifier} · {issue.title}</strong><p>{issue.projectName ?? "프로젝트 없음"} · {issue.goalTitle ?? "목표 없음"}</p></div><div><span className={`badge ${issue.status}`}>{issue.status}</span><small>{issue.openBlockerCount > 0 ? `차단 ${issue.openBlockerCount}건` : issue.assigneeName ?? "미배정"}</small><small>{issue.executionReady ? `계약 r${issue.executionContractRevision ?? "-"} · ${issue.executionContract?.riskClass ?? "unknown"}` : "실행 계약 미등록"}</small><div className="actions"><button className="secondary" onClick={() => setSelectedIssue(issue)}>실행 기록</button>{capabilities.canOperate && (issue.status === "blocked" || issue.status === "failed") && <button className="secondary" onClick={() => void resumeIssue(issue, runIssueAction)}>todo로 재개</button>}{capabilities.canReview && issue.status === "in_review" && <><button onClick={() => void reviewIssue(issue, "approve", runIssueAction)}>완료 승인</button><button className="secondary" onClick={() => void reviewIssue(issue, "reject", runIssueAction)}>반려</button></>}</div></div></article>)}{issues.length === 0 && <p className="empty">첫 업무를 Issue로 등록하면 직원이 checkout합니다.</p>}</div></Panel></section>
     <section className="grid two">
       <Panel title="AI 직원" action="직원은 Worker가 주기적으로 깨웁니다."><div className="agent-list">{dashboard.agents.map((agent) => <article className="agent" key={agent.id}><div><strong>{agent.name}</strong><span>{agent.role}</span></div><div><span className={`badge ${agent.status}`}>{agent.status}</span><small>{agent.lastHeartbeatAt ? new Date(agent.lastHeartbeatAt).toLocaleString("ko-KR") : "아직 실행 전"}</small>{capabilities.canManageAgents && <button className="secondary" onClick={() => setPolicyAgent(agentPolicies.find((item) => item.id === agent.id) ?? null)}>정책</button>}{capabilities.canOperate && <button className="secondary" onClick={() => void wakeAgent(agent.id, refresh)}>지금 깨우기</button>}</div></article>)}</div></Panel>
       <Panel title="최근 Heartbeat" action="실패는 자동으로 기록되며 직원 상태가 error로 바뀝니다."><div className="run-list">{dashboard.recentRuns.map((run) => <article key={run.id}><span className={`dot ${run.status}`} /><div><strong>{run.summary ?? run.errorMessage ?? "실행 중"}</strong><small>{new Date(run.startedAt).toLocaleString("ko-KR")}</small></div></article>)}</div></Panel>
     </section>
     <section className="grid two">
-      <Panel title="업무" action={capabilities.canOperate ? <button onClick={() => setModal("task")}>업무 추가</button> : null}><div className="tasks">{tasks.map((task) => <article key={task.id}><div><span className="priority">P{task.priority}</span><strong>{task.title}</strong><p>{task.nextAction}</p></div><div><span className={`badge ${task.status}`}>{task.status}</span><small>{task.ownerName ?? "미배정"}</small></div></article>)}</div></Panel>
+      <Panel title="레거시 Task (읽기 전용)" action="새 업무는 위 Issue 보드에서 등록합니다."><div className="tasks">{tasks.map((task) => <article key={task.id}><div><span className="priority">P{task.priority}</span><strong>{task.title}</strong><p>{task.nextAction}</p></div><div><span className={`badge ${task.status}`}>{task.status}</span><small>{task.ownerName ?? "미배정"}</small></div></article>)}{tasks.length === 0 && <p className="empty">표시할 레거시 Task가 없습니다.</p>}</div></Panel>
       <Panel title="기억 승인 대기" action="근거 없는 기억은 회사 지식이 되지 않습니다."><div className="proposal-list">{proposals.filter((item) => item.status === "pending").map((proposal) => <article key={proposal.id}><strong>{proposal.title}</strong><p>{proposal.claim}</p><small>근거: {proposal.evidence}</small>{capabilities.canApprove && <div className="actions"><button onClick={() => void decide(proposal.id, "approve", refresh)}>승인</button><button className="secondary" onClick={() => void decide(proposal.id, "reject", refresh)}>반려</button></div>}</article>)}{!proposals.some((item) => item.status === "pending") && <p className="empty">검토 대기 기억이 없습니다.</p>}</div></Panel>
     </section>
     <section><Panel title="회사 Wiki" action={capabilities.canApprove ? <button onClick={() => setModal("wiki")}>문서 추가</button> : null}><div className="wiki-grid">{wiki.map((page) => <article key={page.id}><span>{page.authority} · {page.scope}</span><strong>{page.title}</strong><small>{page.path} · {page.tags.join(", ") || "태그 없음"} · v{page.version}</small></article>)}</div></Panel></section>
     <section><Panel title="스킬" action={capabilities.canProposeSkill ? <button onClick={() => setModal("skill")}>스킬 제안</button> : null}><div className="wiki-grid">{skills.map((skill) => <article key={skill.id}><span className={`badge ${skill.status}`}>{skill.status}</span><strong>{skill.title}</strong><small>{skill.scope} · v{skill.version}</small>{skill.status === "pending" && capabilities.canApprove && <div className="actions"><button onClick={() => void decideSkill(skill.id, refresh)}>승인</button></div>}{skill.status === "approved" && capabilities.canAssignSkill && <div className="actions"><button className="secondary" onClick={() => setAssignmentSkill(skill)}>직원 배정</button></div>}</article>)}</div></Panel></section>
     <section className="grid two"><Panel title="최근 체크포인트" action="세션 전체 대신 다음 heartbeat에 전달됩니다."><div className="run-list">{checkpoints.slice(0, 6).map((checkpoint) => <article key={checkpoint.id}><div><strong>{checkpoint.taskTitle} · {checkpoint.agentName}</strong><p>{checkpoint.summary}</p><small>다음: {checkpoint.nextAction}</small></div></article>)}{checkpoints.length === 0 && <p className="empty">체크포인트가 없습니다.</p>}</div></Panel>{capabilities.canApprove && <Panel title="승인 큐" action="위험 행동과 완료 승인은 사람의 결정이 필요합니다."><div className="proposal-list">{approvals.filter((approval) => approval.status === "pending").map((approval) => <article key={approval.id}><strong>{approval.kind}</strong><small>{new Date(approval.createdAt).toLocaleString("ko-KR")}</small><div className="actions"><button onClick={() => void decideApproval(approval.id, "approve", refresh)}>승인</button><button className="secondary" onClick={() => void decideApproval(approval.id, "reject", refresh)}>반려</button></div></article>)}{!approvals.some((approval) => approval.status === "pending") && <p className="empty">승인 대기 항목이 없습니다.</p>}</div></Panel>}</section>
     {modal === "access" && <Dialog title="API 접속 설정" onClose={() => setModal(null)}><ApiAccessForm access={access} onSave={saveAccess} submitLabel="저장" /></Dialog>}
-    {capabilities.canOperate && modal === "task" && <TaskModal agents={dashboard.agents} onClose={() => setModal(null)} onCreated={refresh} />}
     {capabilities.canApprove && modal === "wiki" && <WikiModal onClose={() => setModal(null)} onCreated={refresh} />}
     {capabilities.canProposeSkill && modal === "skill" && <SkillModal onClose={() => setModal(null)} onCreated={refresh} />}
     {capabilities.canOperate && modal === "goal" && <GoalModal agents={dashboard.agents} onClose={() => setModal(null)} onCreated={refresh} />}
@@ -181,7 +190,6 @@ function IssueActivityDialog({ issue, onClose }: { issue: Issue; onClose: () => 
 function Metric({ label, value }: { label: string; value: string }): ReactElement { return <article className="metric"><span>{label}</span><strong>{value}</strong></article>; }
 function Panel({ title, action, children }: { title: string; action: ReactNode; children: ReactNode }): ReactElement { return <article className="panel"><div className="panel-head"><h2>{title}</h2><div>{action}</div></div>{children}</article>; }
 
-function TaskModal({ agents, onClose, onCreated }: { agents: Agent[]; onClose: () => void; onCreated: () => Promise<void> }): ReactElement { const [form, setForm] = useState({ title: "", objective: "", nextAction: "", ownerAgentId: agents[0]?.id ?? "", priority: 3 }); return <Dialog title="새 업무" onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); void post("/api/tasks", { ...form, ownerAgentId: form.ownerAgentId || null }).then(onCreated).then(onClose); }}><input required placeholder="업무 제목" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} /><textarea required placeholder="목표" value={form.objective} onChange={(event) => setForm({ ...form, objective: event.target.value })} /><input required placeholder="다음 행동" value={form.nextAction} onChange={(event) => setForm({ ...form, nextAction: event.target.value })} /><select value={form.ownerAgentId} onChange={(event) => setForm({ ...form, ownerAgentId: event.target.value })}>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name} · {agent.role}</option>)}</select><button>생성</button></form></Dialog>; }
 function GoalModal({ agents, onClose, onCreated }: { agents: Agent[]; onClose: () => void; onCreated: () => Promise<void> }): ReactElement { const [form, setForm] = useState({ title: "", description: "", criteria: "", ownerAgentId: agents[0]?.id ?? "" }); return <Dialog title="회사 목표" onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); void post("/api/goals", { title: form.title, description: form.description, acceptanceCriteria: form.criteria.split("\n").map((item) => item.trim()).filter(Boolean), ownerAgentId: form.ownerAgentId || null, parentGoalId: null, targetAt: null }).then(onCreated).then(onClose); }}><input required placeholder="달성할 결과" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} /><textarea required placeholder="왜, 무엇을 검증해야 하는지" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /><textarea required placeholder="달성 기준 (줄마다 하나)" value={form.criteria} onChange={(event) => setForm({ ...form, criteria: event.target.value })} /><select value={form.ownerAgentId} onChange={(event) => setForm({ ...form, ownerAgentId: event.target.value })}>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select><button>목표 생성</button></form></Dialog>; }
 function ProjectModal({ goals, onClose, onCreated }: { goals: Goal[]; onClose: () => void; onCreated: () => Promise<void> }): ReactElement {
   const [form, setForm] = useState({ name: "", slug: "", description: "", goalId: goals[0]?.id ?? "", workspaceRootKey: "", workspaceRelativePath: "" });
@@ -299,6 +307,28 @@ async function responseError(response: Response): Promise<Error> {
 async function get<T>(path: string): Promise<T> { const response = await apiFetch(path); if (!response.ok) throw await responseError(response); return response.json() as Promise<T>; }
 async function post(path: string, body: unknown): Promise<void> { const response = await apiFetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); if (!response.ok) throw await responseError(response); }
 async function patch(path: string, body: unknown): Promise<void> { const response = await apiFetch(path, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); if (!response.ok) throw await responseError(response); }
+type IssueActionRunner = (action: () => Promise<void>) => Promise<void>;
+
+async function resumeIssue(issue: Issue, runAction: IssueActionRunner): Promise<void> {
+  const comment = window.prompt("재개 사유와 다음 조치", "차단 사유를 확인했고 실행 가능한 상태로 되돌립니다.")?.trim();
+  if (!comment) return;
+  if (comment.length < 3) {
+    window.alert("재개 사유는 3자 이상 입력하세요.");
+    return;
+  }
+  await runAction(() => patch(`/api/issues/${issue.id}/status`, { status: "todo", expectedStatusVersion: issue.statusVersion, comment }));
+}
+
+async function reviewIssue(issue: Issue, decision: "approve" | "reject", runAction: IssueActionRunner): Promise<void> {
+  const label = decision === "approve" ? "완료 승인" : "반려";
+  const comment = window.prompt(`${label} 사유`, decision === "approve" ? "현재 Reviewer verifier 결과와 산출물을 확인했습니다." : "보완이 필요한 사항을 확인했습니다.")?.trim();
+  if (!comment) return;
+  if (comment.length < 3) {
+    window.alert(`${label} 사유는 3자 이상 입력하세요.`);
+    return;
+  }
+  await runAction(() => post(`/api/issues/${issue.id}/review`, { decision, expectedStatusVersion: issue.statusVersion, comment }));
+}
 async function decide(id: string, decision: "approve" | "reject", refresh: () => Promise<void>): Promise<void> { const note = window.prompt(decision === "approve" ? "승인 메모" : "반려 사유", "검토 완료"); if (!note) return; await post(`/api/memory-proposals/${id}/${decision}`, { decisionNote: note }); await refresh(); }
 async function decideApproval(id: string, decision: "approve" | "reject", refresh: () => Promise<void>): Promise<void> { const note = window.prompt(decision === "approve" ? "승인 메모" : "반려 사유", "검토 완료"); if (!note) return; await post(`/api/approvals/${id}/${decision}`, { decisionNote: note }); await refresh(); }
 async function decideSkill(id: string, refresh: () => Promise<void>): Promise<void> { const note = window.prompt("승인 메모", "검토 완료"); if (!note) return; await post(`/api/skills/${id}/approve`, { decisionNote: note }); await refresh(); }

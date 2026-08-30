@@ -31,7 +31,7 @@
 | P0 | in_review | API Bearer auth·company/role RBAC, logical workspace root allowlist, HTTP Runtime exact-origin policy, redaction은 구현됐지만 Worker identity·DB RLS/service role·physical runner isolation·OIDC/CORS/rate limit이 없다 | 외부 노출 또는 적대적 Runtime은 여전히 정책·지식·상태·비밀 경계를 우회할 수 있다 | `011_auth_identity.sql`, `012_workspace_references.sql`, `src/server/auth.ts`, `src/worker/{workspace-policy,egress-policy}.ts`, `docs/SECURITY.md` |
 | P1 | 부분 해소 | Worker tick이 겹치고 유휴 PostgreSQL 오류가 process 종료로 승격될 수 있었음 | 단일 Worker가 DB 재시작 뒤 멈추거나 같은 Agent를 중복 heartbeat할 수 있었음 | `src/worker/scheduler.ts`, `src/server/db.ts`, Compose PostgreSQL 재시작 검증 |
 | P1 | 부분 해소 | API 업무 mutation과 audit/activity event가 분리 transaction이었음 | event insert 실패 시 상태만 남아 감사·활동 기록이 끊길 수 있었음 | `src/server/app.ts`, 강제 trigger 실패 integration 회귀 |
-| P1 | Legacy Task와 Issue가 동시에 실행 모델로 남아 있음 | 상태·감사·기억 provenance가 분리됨 | `src/worker/worker.ts`, `docs/ROADMAP.md` |
+| P1 | 부분 해소 | Legacy Task와 Issue가 동시에 실행 모델로 남아 있음 | 대시보드 신규 생성은 Issue로 통일했지만 API/Worker 호환 경로와 기존 데이터는 남아 상태·감사·기억 provenance가 분리된다 | `web/src/app.tsx`, `src/worker/worker.ts`, `docs/ROADMAP.md` |
 | P2 | telemetry, benchmark, 실제 비용 정산이 없음 | 모델·정책 변경의 품질·비용 회귀를 판정할 수 없음 | `docs/ROADMAP.md` |
 
 ## 단계별 실행 계획
@@ -211,6 +211,7 @@ rollback:
 - `DATABASE_URL=postgresql://r2studio:r2studio@127.0.0.1:5432/r2studio R2STUDIO_API_URL=http://127.0.0.1:3001 npm run test:integration` 통과: 19개 통과, skip 0. 인증/role/session, company non-enumeration, actor principal, redaction, legacy Agent의 logical workspace 복구 후 Worker checkout, Issue/Worker/Reviewer 흐름과 runner 부재 Builder·Reviewer·Legacy Task preflight를 확인했다.
 - `docker compose build worker` 및 무마운트 image 검사 통과: Codex executable과 build-context의 `runtime/agents`·`runtime/projects` 내용이 없다. Compose runtime mount는 의도적으로 유지한다.
 - OS temp root의 stale `r2studio-*` 59개를 현재 실행 process가 없음을 확인한 뒤 정리했고, 회귀 테스트 종료 뒤 동일 prefix 디렉터리가 남지 않음을 확인했다.
+- 대시보드 신규 업무 경로는 `IssueModal` 하나로 통일했다. `업무 추가`는 `POST /issues`만 사용하고, 활성 지표도 Issue 기준이다. Legacy Task는 읽기 전용으로만 표시한다. `blocked | failed → todo` 재개는 owner/operator, `in_review → done | blocked` review action은 owner/reviewer만 노출한다. 정적 UI 회귀와 Web type/build gate로 `TaskModal`·`POST /tasks` 재유입이 없음을 확인한다.
 
 ### P0-3b — physical runner·DB·edge 보안 경계
 

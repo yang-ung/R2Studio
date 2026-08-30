@@ -26,7 +26,7 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 
 ## 제공 기능
 
-- PostgreSQL 기반 회사, 직원, Goal, Project, Issue, Task, Wiki, Skill, 승인, 실행 기록 영속화
+- PostgreSQL 기반 회사, 직원, Goal, Project, Issue, Legacy Task, Wiki, Skill, 승인, 실행 기록 영속화
 - SHA-256 저장 Bearer token, 활성 principal/membership 선택, 회사·역할 기반 API 검사와 human actor audit 연결
 - 직원별 heartbeat 주기, 런타임 제한, 월 예산 예약, 실행 잠금
 - revision·SHA-256으로 식별하는 Issue 실행 계약 snapshot, checkout lease, 위험·도구·예산 사전 차단
@@ -39,6 +39,8 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 - workspace root allowlist·`realpath` containment·symlink escape 거부와 HTTP Runtime exact-origin egress allowlist
 - API/Worker/verifier 출력·오류·저장 payload의 best-effort secret redaction
 - 순차 개선을 위한 루프 엔지니어링 운영 규약
+
+대시보드에서 새 업무를 만들 때는 항상 실행 계약과 구조화된 criterion을 포함한 **Issue**를 생성한다. Legacy Task는 기존 기록 호환을 위한 읽기 전용 목록으로만 표시하며, 신규 Task 생성 UI는 제공하지 않는다. Legacy Task의 자동 이관은 수락 조건과 실행 계약을 추측할 수 없으므로 별도 운영 결정으로 남아 있다.
 
 ## 빠른 시작
 

@@ -175,11 +175,11 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 
 ### Legacy Task 통합 — 부분 구현
 
-Task와 Issue의 중복 모델을 제거하거나 명확한 migration 경계를 만든다.
+대시보드의 신규 업무 생성은 Issue로 통일했고 Legacy Task는 읽기 전용 기록으로만 표시한다. API/Worker의 Legacy Task 호환 경로와 기존 데이터는 아직 남아 있다.
 
 완료 기준:
 
-- 신규 실행 경로가 하나로 통합된다.
+- 신규 대시보드 실행 경로는 Issue 하나로 통합된다. **구현됨**
 - 기존 Task 데이터 migration과 호환 기간이 문서화된다.
 
 ## P2 — 관측성과 평가

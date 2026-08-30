@@ -323,10 +323,10 @@ Reviewer 결정 본문은 다음과 같다.
 | Method | Path | 설명 |
 |---|---|---|
 | `GET` | `/tasks?status={status}` | Task 목록 |
-| `POST` | `/tasks` | Task 생성 |
+| `POST` | `/tasks` | 호환 목적의 Legacy Task 생성 |
 | `PATCH` | `/tasks/:id` | 상태와 다음 행동 변경 |
 
-Task는 초기 실행 모델과의 호환을 위해 유지된다. 신규 제품 흐름은 Goal–Project–Issue를 우선한다.
+Task는 초기 실행 모델과의 호환을 위해 유지된다. 대시보드는 기존 Task를 읽기 전용으로만 표시하고 `POST /tasks`를 호출하지 않는다. 신규 제품 흐름은 Goal–Project–Issue이며, 새 업무는 `POST /issues`에서 구조화 criterion과 실행 계약을 함께 등록해야 한다. Legacy Task의 `objective`와 `nextAction`만으로는 검증 계약을 안전하게 추론할 수 없으므로 API가 자동 Issue 변환을 수행하지 않는다.
 
 ### Wiki와 기억
 
