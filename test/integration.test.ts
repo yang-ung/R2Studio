@@ -586,6 +586,9 @@ test("owner API는 legacy Agent를 logical workspace로 전환해 Worker 실행�
     assert.deepEqual(stored.rows[0], { workspacePath: null, workspaceRootKey: "agents", workspaceRelativePath: sharedWorkerWorkspaceRelativePath });
     const afterProfiles = await request<Array<{ id: string; workspaceConfigured: boolean }>>("/api/agents/execution-profiles", "GET");
     assert.equal(afterProfiles.find((profile) => profile.id === builderAgentId)?.workspaceConfigured, true);
+    // 이 검증은 logical workspace 복구가 목적이다. 별도 Compose Worker가 직전에 남긴
+    // heartbeat 시각 때문에 due agent가 사라지면 policy 전환 자체를 검증하지 못한다.
+    await pool.query("UPDATE agents SET last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
 
     const created = await pool.query<{ id: string }>(
       "INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, priority, requires_review) VALUES ($1, $2, $3, $4, $5, 1, false) RETURNING id",

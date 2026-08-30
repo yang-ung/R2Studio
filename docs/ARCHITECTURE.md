@@ -32,9 +32,15 @@ Express API :3001 ─────┐
                        ├─ PostgreSQL :5432
 Worker scheduler ──────┘
     ├─ OpenAI Responses API
-    ├─ trusted Runner job API → Codex / command verifier
+    ├─ trusted Runner job API
+    │   ├─ workspace.file verifier (runner direct, read-only)
+    │   └─ Docker command job (UID 10002, network none, selected generation /input:ro)
     ├─ exact-origin allowlisted HTTP JSON Runtime
     └─ Deterministic Runtime
+
+raw source → network-none runner-stage → named generation volume (read-only)
+                                      ↓
+             root Docker-socket runner supervisor (TCB) → disposable runner-job
 ```
 
 Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migration runner는 하나의 DB session에서 advisory lock과 파일 단위 transaction을 유지하므로 동시에 시작해도 한 프로세스씩 적용한다. Worker scheduler는 single-flight라 긴 heartbeat가 다음 interval과 겹치지 않으며, 유휴 PostgreSQL 연결 오류를 기록한 뒤 다음 tick에서 새 연결로 재시도한다. Compose는 Worker에 `init`, `unless-stopped` restart policy, 2분 stop grace를 준다. 이는 단일 process의 개발 복원력이며 durable queue·lease recovery·physical runner isolation은 아니다.
@@ -97,7 +103,7 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 
 `codex_cli` 선택은 `RunnerCodexRuntime`으로 연결된다. Worker는 Codex binary를 설치하거나 `spawn`하지 않고, logical workspace·축소된 Agent 정책·redacted prompt만 `RunnerClient`의 trusted runner job API로 전달한다. `R2STUDIO_RUNNER_URL`/token, 인증된 `GET /v1/health`의 `ready=true`, `codex` capability가 모두 필요하며 하나라도 없으면 Builder와 Legacy Task는 heartbeat run, lease, 비용 예약 전에 `isolated_runner_unavailable`으로 `blocked`된다. 현재 bundled `runner` profile은 `codex` capability를 제공하지 않는다. `task`, Wiki, Skill의 별도 객체와 raw canonical workspace path, Codex home, DB/API credential은 runner payload에 포함하지 않는다.
 
-command와 workspace file verifier도 같은 client의 단일 `verification_batch`를 사용한다. command result는 `pass=exit 0`, `fail=nonzero exit`, `timeout/error=null exit` 불변식을, workspace file result는 `pass=exit 0`과 요청 key/digest·artifact path에 일치하는 non-null artifact manifest를 HTTP transport와 evidence 소비 지점에서 모두 검증한다. health는 registry digest도 제공하고 Worker가 batch operation에 대해 이를 확인한다. bundled runner는 request의 command/argv/env/timeout/raw path/source fingerprint를 받지 않고 registry key/digest에서 timeout을 고정한다. stager는 raw source를 `.publishing/<uuid>`에 sanitized copy하고 before/after fingerprint를 비교한 뒤 `generations/<uuid>`와 원자적 `current.v1.json` pointer를 publish한다. runner는 batch 하나에서 pointer를 한 번만 읽는다. Builder는 current generation·raw source freshness를 전후 확인하고, Reviewer는 request에 있는 Builder generation pin과 original logical workspace·workspace fingerprint를 검증해 historical generation만 읽는다. startup은 stale socket을 제거하고 actual protocol probe가 응답할 때만 healthy이며, runner health도 같은 probe가 실패하면 `ready=false`와 빈 capability를 응답한다. socket request는 8개 connection·1개 실행/2개 대기·absolute deadline으로 제한해 overload를 `422`로 fail-closed 한다. Worker에는 Agent/Project mount가 없고 response binding만 검증한다. command runner는 generation의 stage를 tmpfs snapshot으로 복사하고 image의 고정 의존성을 연결한다. generation은 runner read-only mount 관점의 append-only provenance이며 host tamper-proof/WORM evidence가 아니고 자동 GC·quota도 없다. child는 여전히 runner container/UID/PID/network을 공유하므로 job별 container, network-none, credential broker, immutable evidence가 아니다. `runner-stage`는 자동 재시작하지 않으며 재publish 운영 절차는 [운영 가이드](OPERATIONS.md#command-verifier-runner)를 따른다.
+command와 workspace file verifier도 같은 client의 단일 `verification_batch`를 사용한다. command result는 `pass=exit 0`, `fail=nonzero exit`, `timeout/error=null exit` 불변식을, workspace file result는 `pass=exit 0`과 요청 key/digest·artifact path에 일치하는 non-null artifact manifest를 HTTP transport와 evidence 소비 지점에서 모두 검증한다. health는 registry digest도 제공하고 Worker가 batch operation에 대해 이를 확인한다. bundled runner는 request의 command/argv/env/timeout/raw path/source fingerprint를 받지 않고 registry key/digest에서 timeout을 고정한다. stager는 raw source를 `.publishing/<uuid>`에 sanitized copy하고 before/after fingerprint를 비교한 뒤 `generations/<uuid>`와 원자적 `current.v1.json` pointer를 publish한다. runner는 batch 하나에서 pointer를 한 번만 읽는다. Builder는 current generation·raw source freshness를 전후 확인하고, Reviewer는 request에 있는 Builder generation pin과 original logical workspace·workspace fingerprint를 검증해 historical generation만 읽는다. startup은 stale socket을 제거하고 actual protocol probe가 응답할 때만 healthy이며, runner health도 stager probe·Docker API v1.46 이상·seccomp·job image·named stage volume을 모두 확인하지 못하면 `ready=false`와 빈 capability를 응답한다. socket request는 8개 connection·1개 실행/2개 대기·absolute deadline으로 제한해 overload를 `422`로 fail-closed 한다. Worker에는 Agent/Project mount가 없고 response binding만 검증한다. command criterion마다 root Docker-socket supervisor가 새 Docker job을 만들고, payload가 inherited image `ENTRYPOINT`를 비운 뒤 image-owned watchdog·harness만 실행한다. harness가 selected `generations/<id>/projects/default` 또는 agent workspace subpath 하나를 `/input:ro`로 mount해 scratch `/tmp/workspace`로 복사한 뒤 실행한다. job은 UID 10002, `network=none`, read-only root filesystem, `CapDrop=ALL`, `no-new-privileges`, PID/CPU/memory/SHM 한도와 private tmpfs만 가지며 Docker socket·DB/API/runner token은 받지 않는다. create 뒤 inspect가 이 불변식을 확인한 경우에만 start하고 timeout·signal·오류 뒤 force-remove하며 cleanup 실패는 PASS가 아니라 error다. image watchdog은 supervisor crash 뒤에도 fixed timeout+5초에 same-UID process를 TERM하고 5초 뒤 KILL하며 startup은 label orphan을 sweep한다. `npm.*` registry key는 npm script가 아니라 image-owned typecheck/test/build mode를 선택한다. 단, compiler/build/test의 대상 선택과 assertion은 generation 안의 tsconfig, Vite config, source test가 결정한다. verifier는 source-configured check의 재현성을 제공할 뿐 독립 평가 기준이나 coverage 보장을 제공하지 않는다. `workspace.file.v1`은 execution이 아니므로 trusted supervisor의 read-only generation 검증으로 남는다. generation은 runner read-only mount 관점의 append-only provenance이며 host tamper-proof/WORM evidence가 아니고 자동 GC·quota도 없다. local Compose의 runner/job image build context는 trusted control plane이어야 하며 untrusted workspace와 분리된 reviewed immutable image는 후속 운영 요구사항이다. `runner-stage`는 자동 재시작하지 않으며 재publish 운영 절차는 [운영 가이드](OPERATIONS.md#command-verifier-runner)를 따른다.
 
 ### HTTP JSON
 
@@ -124,7 +130,7 @@ command와 workspace file verifier도 같은 client의 단일 `verification_batc
 - request/response, Worker 오류, verifier excerpt, 저장 payload에는 best-effort redaction을 적용한다.
 - workspace root allowlist는 raw host path를 API/DB 입력으로 받지 않고 logical reference를 canonical directory로 해석한다.
 - filesystem verifier artifact는 유효 실행 workspace 안의 일반 파일이어야 하며, DB에는 host 절대 경로 대신 상대 경로·hash·크기·media type·resolved path hash만 남긴다.
-- verifier registry는 source code에 고정되어 있고 criterion Runtime/API 입력은 command, argv, 환경을 제공할 수 없다. command는 Builder current generation 또는 Reviewer가 pin한 Builder logical workspace/generation의 runner stage에서 실행된다.
+- verifier registry는 source code에 고정되어 있고 criterion Runtime/API 입력은 command, argv, 환경을 제공할 수 없다. `npm.*`는 workspace package script가 아니라 image-owned harness mode를 선택하며 command는 Builder current generation 또는 Reviewer가 pin한 Builder logical workspace/generation의 selected subpath에서 disposable Docker job으로 실행된다.
 - 승인되지 않은 Wiki와 Skill은 컨텍스트에 포함하지 않는다.
 - 외부 발송, 배포, 결제, 삭제는 현재 도구로 제공하지 않는다.
 - Issue Builder Runtime의 `allowedTools`는 계약 값으로 축소되고 timeout도 계약 상한으로 축소된다. 그러나 `allowedTools`는 외부 행동 adapter·OS 권한 allowlist 전체를 대체하지 않는다.
@@ -141,9 +147,9 @@ command와 workspace file verifier도 같은 client의 단일 `verification_batc
 - 실제 비용 정산, token telemetry, error fingerprint·stagnation 판정, retry backoff 부재
 - OpenAPI, pagination, API versioning 부재
 - 자동 backup, retention, distributed tracing 부재
-- registry command가 Agent가 변경 가능한 source의 package script를 runner snapshot에서 실행하므로 per-job read-only verifier image/evidence store 부재
-- generation directory와 Builder→Reviewer pin은 같은 staged contents를 재현하지만, host tamper-proof/WORM evidence, automatic GC·retention·quota, descriptor-based source traversal은 부재
-- raw source의 concurrent symlink/path replacement TOCTOU, physical runner/job isolation, per-agent volume, per-job network-none, credential egress firewall, DNS rebinding 방어 부재
+- command verifier Docker job은 image-owned harness와 per-criterion network-none/read-only input 경계를 제공하지만, `workspace.file.v1`과 Codex/일반 Runtime은 아직 trusted supervisor 밖으로 격리되지 않는다.
+- generation directory와 Builder→Reviewer pin은 같은 staged contents를 재현하지만, host tamper-proof/WORM evidence, automatic GC·retention·quota, descriptor-based source traversal은 부재다.
+- raw source의 concurrent symlink/path replacement TOCTOU, VM backend, per-agent volume, credential/egress broker, Docker-socket supervisor와 control-plane build context의 TCB 위험, DNS rebinding 방어 부재
 - 실행 계약 scope의 OS 수준 집행, 외부 action accounting·승인 resume, lease 갱신/복구 부재
 - benchmark suite 부재
 

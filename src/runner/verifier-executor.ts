@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { access, cp, mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
@@ -12,6 +13,7 @@ import { redactText } from "../shared/redaction.js";
 import { fingerprintVerifierWorkspace, sha256VerifierFile, shouldExcludeVerifierWorkspacePath } from "../shared/verifier-workspace.js";
 import { resolveWorkspaceReference, type WorkspaceRoots } from "../worker/workspace-policy.js";
 import { RunnerRequestError } from "./contracts.js";
+import type { RunnerGeneration } from "../shared/runner-generation.js";
 
 const OUTPUT_EXCERPT_BYTES = 4_096;
 const TERMINATION_GRACE_MS = 250;
@@ -23,6 +25,8 @@ export interface CommandVerifierExecutor {
 
 export interface CommandVerifierExecutionOptions {
   workspaceRoots?: WorkspaceRoots;
+  stageRoot?: string;
+  stageGeneration?: RunnerGeneration;
 }
 
 export interface FixedCommandVerifierExecutorOptions {
@@ -31,25 +35,29 @@ export interface FixedCommandVerifierExecutorOptions {
   maxConcurrentJobs: number;
   maxTimeoutMs: number;
   dependencyLockDigest?: string;
-  npmExecutable?: string;
+  nodeExecutable?: string;
+  verifierHarnessPath?: string;
 }
 
 /**
- * 입력 command/argv를 받지 않고 source-controlled verifier registry의 npm 명령만
- * source mount와 분리된 임시 사본에서 실행한다. 이 사본은 physical sandbox가 아닌
- * runner process 내부의 mutation 격리이므로 결과 승격 권한을 주지 않는다.
+ * 입력 command/argv를 받지 않고 image-owned verifier harness만 source mount와 분리된
+ * 임시 사본에서 실행한다. workspace npm lifecycle script를 호출하지 않아 source가
+ * verifier entrypoint를 바꾸지 못하지만, 이 class 자체는 physical sandbox가 아니다.
  */
 export class FixedCommandVerifierExecutor implements CommandVerifierExecutor {
   private activeJobs = 0;
-  private readonly npmExecutable: string;
+  private readonly nodeExecutable: string;
+  private readonly verifierHarnessPath: string;
 
   public constructor(private readonly options: FixedCommandVerifierExecutorOptions) {
     if (!Number.isInteger(options.maxConcurrentJobs) || options.maxConcurrentJobs < 1) throw new Error("runner maxConcurrentJobs는 1 이상의 정수여야 합니다.");
     if (!Number.isInteger(options.maxTimeoutMs) || options.maxTimeoutMs < MAX_COMMAND_VERIFIER_TIMEOUT_MS) throw new Error(`runner maxTimeoutMs는 지원 registry timeout(${MAX_COMMAND_VERIFIER_TIMEOUT_MS}ms) 이상이어야 합니다.`);
     if (!isAbsolute(options.jobRoot)) throw new Error("runner job root는 절대 경로여야 합니다.");
     if (options.dependencyLockDigest && !/^[a-f0-9]{64}$/u.test(options.dependencyLockDigest)) throw new Error("runner dependency lock digest는 SHA-256 hex여야 합니다.");
-    if (options.npmExecutable && !isAbsolute(options.npmExecutable)) throw new Error("runner npm executable은 절대 경로여야 합니다.");
-    this.npmExecutable = options.npmExecutable ?? join(dirname(process.execPath), process.platform === "win32" ? "npm.cmd" : "npm");
+    if (options.nodeExecutable && !isAbsolute(options.nodeExecutable)) throw new Error("runner node executable은 절대 경로여야 합니다.");
+    if (options.verifierHarnessPath && !isAbsolute(options.verifierHarnessPath)) throw new Error("runner verifier harness path는 절대 경로여야 합니다.");
+    this.nodeExecutable = options.nodeExecutable ?? process.execPath;
+    this.verifierHarnessPath = options.verifierHarnessPath ?? fileURLToPath(new URL("./verifier-harness.ts", import.meta.url));
   }
 
   public async execute(input: RunnerCommandVerifierRequest, executionOptions: CommandVerifierExecutionOptions = {}): Promise<RunnerCommandVerifierResult> {
@@ -86,9 +94,13 @@ export class FixedCommandVerifierExecutor implements CommandVerifierExecutor {
       } catch {
         return processErrorResult("runner가 verifier workspace snapshot을 만들지 못했습니다.", Date.now());
       }
+      const program = imageOwnedVerifierProgram(definition, {
+        nodeExecutable: this.nodeExecutable,
+        verifierHarnessPath: this.verifierHarnessPath
+      });
       return await executeFixedCommand({
-        executable: this.npmExecutable,
-        definition,
+        executable: program.executable,
+        args: program.args,
         cwd: snapshotPath,
         jobDirectory,
         timeoutMs: definition.timeoutMs,
@@ -101,7 +113,7 @@ export class FixedCommandVerifierExecutor implements CommandVerifierExecutor {
   }
 }
 
-async function assertDependencyLockDigest(workspacePath: string, expectedDigest: string | undefined): Promise<void> {
+export async function assertDependencyLockDigest(workspacePath: string, expectedDigest: string | undefined): Promise<void> {
   if (!expectedDigest) return;
   const stagedDigest = await sha256VerifierFile(join(workspacePath, "package-lock.json")).catch(() => {
     throw new RunnerRequestError(422, "runner staging workspace의 package-lock.json을 확인할 수 없습니다.");
@@ -111,12 +123,42 @@ async function assertDependencyLockDigest(workspacePath: string, expectedDigest:
   }
 }
 
-function fixedDefinitionFor(input: RunnerCommandVerifierRequest): CommandVerifierDefinition {
+export function fixedDefinitionFor(input: RunnerCommandVerifierRequest): CommandVerifierDefinition {
   const definition = getVerifierDefinition(input.verifierKey);
   if (!definition || definition.kind !== "command") throw new RunnerRequestError(422, "등록된 command verifier key가 아닙니다.");
   if (input.verifierDefinitionDigest !== verifierDefinitionDigest(definition.key)) throw new RunnerRequestError(422, "verifier definition digest가 source-controlled registry와 일치하지 않습니다.");
   if (input.timeoutMs !== definition.timeoutMs) throw new RunnerRequestError(422, "verifier timeout은 source-controlled registry 값과 일치해야 합니다.");
   return definition;
+}
+
+export interface ImageOwnedVerifierProgramOptions {
+  nodeExecutable: string;
+  verifierHarnessPath: string;
+}
+
+export interface FixedVerifierProgram {
+  executable: string;
+  args: string[];
+}
+
+/** 이미지에 포함된 harness만 resolver가 실행하도록 registry command를 닫힌 집합으로 제한한다. */
+export function imageOwnedVerifierMode(definition: CommandVerifierDefinition): "typecheck" | "test" | "build" {
+  if (definition.command !== "r2studio-verifier" || definition.args.length !== 1) {
+    throw new RunnerRequestError(422, "runner verifier registry가 image-owned harness 계약과 일치하지 않습니다.");
+  }
+  const mode = definition.args[0];
+  if (mode !== "typecheck" && mode !== "test" && mode !== "build") {
+    throw new RunnerRequestError(422, "runner verifier harness mode가 허용되지 않았습니다.");
+  }
+  return mode;
+}
+
+export function imageOwnedVerifierProgram(
+  definition: CommandVerifierDefinition,
+  options: ImageOwnedVerifierProgramOptions
+): FixedVerifierProgram {
+  const mode = imageOwnedVerifierMode(definition);
+  return { executable: options.nodeExecutable, args: [options.verifierHarnessPath, mode] };
 }
 
 function shouldCopyWorkspacePath(workspacePath: string, candidatePath: string): boolean {
@@ -144,7 +186,7 @@ async function linkRunnerDependencies(snapshotPath: string): Promise<void> {
 
 interface FixedCommandInput {
   executable: string;
-  definition: CommandVerifierDefinition;
+  args: string[];
   cwd: string;
   jobDirectory: string;
   timeoutMs: number;
@@ -156,7 +198,7 @@ async function executeFixedCommand(input: FixedCommandInput): Promise<RunnerComm
   try {
     await access(input.executable);
   } catch {
-    return processErrorResult("runner의 고정 npm executable을 사용할 수 없습니다.", startedAt);
+    return processErrorResult("runner의 image-owned verifier executable을 사용할 수 없습니다.", startedAt);
   }
   await Promise.all([
     mkdir(join(input.jobDirectory, "home"), { recursive: true, mode: 0o700 }),
@@ -170,7 +212,7 @@ function runProcess(input: FixedCommandInput, startedAt: number): Promise<Runner
   return new Promise((resolveResult) => {
     let child: ChildProcess;
     try {
-      child = spawn(input.executable, [...input.definition.args], {
+      child = spawn(input.executable, input.args, {
         cwd: input.cwd,
         env: childEnvironment(input),
         stdio: ["ignore", "pipe", "pipe"],

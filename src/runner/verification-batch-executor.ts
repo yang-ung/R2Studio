@@ -83,7 +83,11 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
         timeoutMs: definition.timeoutMs,
         workspaceFingerprint,
         workspace: input.workspace
-      }, { workspaceRoots: stage.workspaceRoots });
+      }, {
+        workspaceRoots: stage.workspaceRoots,
+        stageRoot: this.options.stageRoot,
+        stageGeneration: stage.generation
+      });
       results.push({ criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, artifact: null, ...result });
     }
     // Builder batch 중 current pointer 또는 raw source가 바뀌면 결과를 current evidence로

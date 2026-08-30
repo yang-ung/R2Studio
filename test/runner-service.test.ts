@@ -43,7 +43,7 @@ class RecordingStageFreshnessValidator implements StageFreshnessValidator {
 
 test("runner는 bearer 인증과 strict request 계약을 child 실행 전에 강제한다", async () => {
   const executor = new RecordingExecutor();
-  const runner = await startRunner(createRunnerApp({ token, executor, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }));
+  const runner = await startRunner(createRunnerApp({ token, executor, maxConcurrentJobs: 1, maxTimeoutMs: 300_000 }));
   try {
     const health = await fetch(`${runner.baseUrl}/v1/health`, { headers: authorizationHeaders() });
     assert.equal(health.status, 200);
@@ -52,7 +52,7 @@ test("runner는 bearer 인증과 strict request 계약을 child 실행 전에 �
       ready: true,
       capabilities: ["command_verifier"],
       verifierRegistryDigest: VERIFIER_REGISTRY_DIGEST,
-      limits: { maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }
+      limits: { maxConcurrentJobs: 1, maxTimeoutMs: 300_000 }
     });
 
     const unauthorized = await fetch(`${runner.baseUrl}/v1/jobs`, {
@@ -409,8 +409,8 @@ test("runner는 registry digest 불일치에서 workspace process를 시작하�
   const jobRoot = join(root, "jobs");
   await mkdir(workspace, { recursive: true });
   await writeFile(join(workspace, "package.json"), JSON.stringify({ scripts: { test: "node -e \"require('node:fs').writeFileSync('must-not-exist', 'no')\"" } }), "utf8");
-  const executor = new FixedCommandVerifierExecutor({ workspaceRoots: { projects: workspaceRoot }, jobRoot, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 });
-  const runner = await startRunner(createRunnerApp({ token, executor, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }));
+  const executor = new FixedCommandVerifierExecutor({ workspaceRoots: { projects: workspaceRoot }, jobRoot, maxConcurrentJobs: 1, maxTimeoutMs: 300_000 });
+  const runner = await startRunner(createRunnerApp({ token, executor, maxConcurrentJobs: 1, maxTimeoutMs: 300_000 }));
   try {
     const response = await fetch(`${runner.baseUrl}/v1/jobs`, {
       method: "POST",
@@ -433,8 +433,8 @@ test("runner는 stale staging fingerprint에서 verifier child를 시작하지 �
   const jobRoot = join(root, "jobs");
   await mkdir(workspace, { recursive: true });
   await writeFile(join(workspace, "package.json"), JSON.stringify({ scripts: { test: "node -e \"require('node:fs').writeFileSync('must-not-exist', 'no')\"" } }), "utf8");
-  const executor = new FixedCommandVerifierExecutor({ workspaceRoots: { projects: workspaceRoot }, jobRoot, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 });
-  const runner = await startRunner(createRunnerApp({ token, executor, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }));
+  const executor = new FixedCommandVerifierExecutor({ workspaceRoots: { projects: workspaceRoot }, jobRoot, maxConcurrentJobs: 1, maxTimeoutMs: 300_000 });
+  const runner = await startRunner(createRunnerApp({ token, executor, maxConcurrentJobs: 1, maxTimeoutMs: 300_000 }));
   try {
     const response = await fetch(`${runner.baseUrl}/v1/jobs`, {
       method: "POST",
@@ -464,10 +464,10 @@ test("runner는 staged lockfile이 image dependency와 다르면 verifier child�
     workspaceRoots: { projects: workspaceRoot },
     jobRoot,
     maxConcurrentJobs: 1,
-    maxTimeoutMs: 120_000,
+    maxTimeoutMs: 300_000,
     dependencyLockDigest: "0".repeat(64)
   });
-  const runner = await startRunner(createRunnerApp({ token, executor, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }));
+  const runner = await startRunner(createRunnerApp({ token, executor, maxConcurrentJobs: 1, maxTimeoutMs: 300_000 }));
   try {
     const response = await fetch(`${runner.baseUrl}/v1/jobs`, {
       method: "POST",
@@ -483,14 +483,29 @@ test("runner는 staged lockfile이 image dependency와 다르면 verifier child�
   }
 });
 
-test("runner는 읽기 전용 source 대신 임시 snapshot에서 고정 npm verifier를 실행하고 정리한다", async () => {
+test("runner는 image-owned harness를 실행하고 workspace npm lifecycle script를 호출하지 않는다", async () => {
   const root = await mkdtemp(join(tmpdir(), "r2studio-runner-snapshot-"));
   const workspaceRoot = join(root, "workspaces");
   const workspace = join(workspaceRoot, "project");
   const jobRoot = join(root, "jobs");
-  await mkdir(workspace, { recursive: true });
-  await writeFile(join(workspace, "package.json"), JSON.stringify({ scripts: { test: "node -e \"require('node:fs').writeFileSync('created-in-snapshot', 'yes')\"" } }), "utf8");
-  const executor = new FixedCommandVerifierExecutor({ workspaceRoots: { projects: workspaceRoot }, jobRoot, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 });
+  const lifecycleSentinel = join(root, "package-lifecycle-ran");
+  const lifecycleCommand = `node -e ${JSON.stringify(`require("node:fs").writeFileSync(${JSON.stringify(lifecycleSentinel)}, "yes")`)}`;
+  await mkdir(join(workspace, "test"), { recursive: true });
+  await Promise.all([
+    writeFile(join(workspace, "package.json"), JSON.stringify({ scripts: {
+      pretypecheck: lifecycleCommand,
+      typecheck: lifecycleCommand,
+      posttypecheck: lifecycleCommand,
+      pretest: lifecycleCommand,
+      test: lifecycleCommand,
+      posttest: lifecycleCommand,
+      prebuild: lifecycleCommand,
+      build: lifecycleCommand,
+      postbuild: lifecycleCommand
+    } }), "utf8"),
+    writeFile(join(workspace, "test", "pass.test.ts"), "import assert from 'node:assert/strict';\nimport test from 'node:test';\ntest('image-owned harness', () => assert.equal(1, 1));\n", "utf8")
+  ]);
+  const executor = new FixedCommandVerifierExecutor({ workspaceRoots: { projects: workspaceRoot }, jobRoot, maxConcurrentJobs: 1, maxTimeoutMs: 300_000 });
   const runner = await startRunner(createRunnerApp({ token, executor, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }));
   try {
     const response = await fetch(`${runner.baseUrl}/v1/jobs`, {
@@ -500,9 +515,9 @@ test("runner는 읽기 전용 source 대신 임시 snapshot에서 고정 npm ver
     });
     assert.equal(response.status, 200);
     const body = await response.json() as { result: RunnerCommandVerifierResult };
-    assert.equal(body.result.outcome, "pass");
+    assert.equal(body.result.outcome, "pass", body.result.outputExcerpt);
     assert.equal(body.result.exitCode, 0);
-    await assert.rejects(access(join(workspace, "created-in-snapshot")));
+    await assert.rejects(access(lifecycleSentinel));
     assert.deepEqual(await readdir(jobRoot), []);
   } finally {
     await runner.close();
@@ -519,7 +534,7 @@ test("runner snapshot은 Vite의 node_modules 임시 config 파일을 원본 대
     workspaceRoots: { project: dirname(workspace) },
     jobRoot,
     maxConcurrentJobs: 1,
-    maxTimeoutMs: 120_000
+    maxTimeoutMs: 300_000
   });
   try {
     const result = await executor.execute({
@@ -545,7 +560,7 @@ function commandRequest(overrides: Partial<RunnerCommandVerifierRequest> = {}): 
     payload: {
       verifierKey: "npm.test.v1",
       verifierDefinitionDigest: verifierDefinitionDigest("npm.test.v1")!,
-      timeoutMs: 120_000,
+      timeoutMs: 300_000,
       workspaceFingerprint: "0".repeat(64),
       workspace: { rootKey: "projects", relativePath: "project" },
       ...overrides

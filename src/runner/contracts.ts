@@ -50,7 +50,7 @@ export type RunnerJobRequest = z.infer<typeof runnerJobRequestSchema>;
 
 export class RunnerRequestError extends Error {
   public constructor(
-    public readonly status: 400 | 409 | 422 | 429,
+    public readonly status: 400 | 409 | 422 | 429 | 503,
     message: string
   ) {
     super(message);

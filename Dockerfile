@@ -12,21 +12,37 @@ FROM base AS worker
 # logical workspace reference와 runner evidence 계약만 처리한다.
 CMD ["sh", "-c", "npm run db:migrate && exec npm run worker"]
 
-FROM base AS runner
-# Runner는 신뢰 경계 안의 고정 verifier만 실행한다. 별도 서비스 사용자와 job root를
-# 이미지 단계에서 준비해 read-only root filesystem에서도 쓰기 범위를 tmpfs로 한정한다.
-RUN addgroup -S -g 10001 r2runner \
-  && adduser -S -D -H -u 10001 -G r2runner r2runner \
-  && mkdir -p /app/.runner-jobs \
-  && sha256sum package-lock.json | cut -d ' ' -f1 > /app/.runner-package-lock.sha256 \
-  && chmod 0444 /app/.runner-package-lock.sha256 \
-  && chown -R r2runner:r2runner /app/.runner-jobs
-USER 10001:10001
-CMD ["npm", "run", "runner"]
+FROM node:25-alpine AS runner-base
+WORKDIR /app
+COPY package.json package-lock.json ./
+# runner image를 만드는 control-plane build에서도 repository lifecycle script를 실행하지
+# 않는다. 실제 운영에서는 이 build context 자체를 untrusted workspace와 분리한 reviewed
+# artifact로 공급해야 한다.
+RUN npm ci --ignore-scripts
+COPY src ./src
 
-FROM base AS runner-stage
+FROM runner-base AS runner
+# Docker socket을 쓰는 supervisor는 TCB라 root socket access가 필요하다. hostile
+# workspace는 이 image가 아니라 별도 non-root runner-job container에서만 실행한다.
+RUN sha256sum package-lock.json | cut -d ' ' -f1 > /app/.runner-package-lock.sha256 \
+  && chmod 0444 /app/.runner-package-lock.sha256
+CMD ["/usr/local/bin/node", "--import", "/app/node_modules/tsx/dist/loader.mjs", "/app/src/runner/index.ts"]
+
+FROM runner-base AS runner-stage
 # Stager만 원본 workspace mount를 읽고 verifier runner에는 정제한 named volume만 준다.
-CMD ["npm", "run", "runner:stage"]
+CMD ["/usr/local/bin/node", "--import", "/app/node_modules/tsx/dist/loader.mjs", "/app/src/runner/stage-workspaces.ts"]
+
+FROM node:25-alpine AS runner-job
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts \
+  && addgroup -S -g 10002 r2job \
+  && adduser -S -D -H -u 10002 -G r2job r2job
+COPY src/runner/verifier-harness.ts ./src/runner/verifier-harness.ts
+COPY src/runner/verifier-watchdog.sh ./src/runner/verifier-watchdog.sh
+RUN chmod 0555 /app/src/runner/verifier-watchdog.sh
+USER 10002:10002
+CMD ["/usr/local/bin/node", "--import", "/app/node_modules/tsx/dist/loader.mjs", "/app/src/runner/verifier-harness.ts", "typecheck"]
 
 FROM base AS web
 CMD ["npm", "run", "web", "--", "--host", "0.0.0.0"]

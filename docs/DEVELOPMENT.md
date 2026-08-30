@@ -59,10 +59,13 @@ npm run test:integration
 - `test/codex-runtime.test.ts`: Codex CLI 격리와 schema 호출
 - `test/runner-client.test.ts`: runner health/capability preflight, local fallback 차단, Worker source path 미전송, Builder/Reviewer generation pin request·response binding, manifest digest·malformed response 차단
 - `test/runner-service.test.ts`: authenticated fixed verification batch registry, strict batch/artifact path, Builder current generation freshness, Reviewer pinned generation/logical workspace 거부·허용, stager probe 기반 health readiness, stage/lockfile mismatch, snapshot cleanup
+- `test/docker-job-executor.test.ts`: disposable Docker verifier payload·빈 entrypoint/image-owned watchdog command·selected generation subpath, inspect invariant drift, sandbox 오류/cleanup fail-closed, graceful shutdown 중 in-flight settle 대기
 - `test/runner-workspace-stage.test.ts`: credential·생성물 exclusion, symbolic link 거부, executable bit fingerprint, atomic generation publish/current pointer, 이전 generation 보존, UDS probe·absolute deadline·bounded queue·idle shutdown
 - `test/integration.test.ts`: 실제 PostgreSQL/API/Builder/Reviewer generation pin 흐름, criterion/실행 계약 revision, legacy in-review fail-closed, CAS·checkout lease 충돌, 계약 preflight fail-closed, evidence gate
 
 통합 테스트의 skip은 성공으로 간주하지 않는다. DB 또는 API를 변경했다면 의존 서비스를 기동해 반드시 실행한다.
+
+`test/docker-job-executor.test.ts`의 Docker Engine 호출은 contract double로 격리한다. runner/job image, Docker API, volume mount, timeout 또는 shutdown을 바꾸면 이 단위 회귀만으로 실제 Engine 경계를 증명하지 않는다. [운영 가이드](OPERATIONS.md#command-verifier-runner)의 authenticated actual batch, inspect, timeout/SIGTERM 뒤 label container 잔존 확인을 같은 변경에서 별도로 수행하고 결과를 checkpoint에 기록한다.
 
 ## 문서 동기화 규칙
 
@@ -86,6 +89,7 @@ npm run test:integration
 - 오류에는 비밀, prompt 전문, 인증 token을 포함하지 않는다.
 - verifier artifact는 Project logical workspace가 있으면 그것을, 없으면 Issue 담당 Agent workspace 또는 slug 기반 기본 workspace 안의 일반 파일만 허용한다. criterion config는 안전한 상대 경로·source-controlled verifier key만 사용한다. Worker는 logical workspace와 criterion ID/key/digest·file artifact path만 batch로 보낸다. runner는 `current.v1.json`의 generation을 한 batch에 고정하고 canonical directory 해석, stage fingerprint, artifact `lstat`/`realpath`/manifest hash를 수행한다. persistent stager는 Builder batch의 전후 raw source/current pointer freshness를 비교한다. `in_review` 전이에는 Builder run의 original logical workspace·generation·workspace fingerprint가 필요하며 Reviewer는 현재 Agent/Project workspace를 다시 해석하지 않고 그 pin만 요청해야 한다. Worker에는 raw workspace mount가 없고 raw `workspace_path`만 남은 Runtime은 실행하지 않는다.
 - generation publish 변경은 성공 generation과 atomic current pointer만 관찰 가능하고, 실패 publish가 기존 current pointer를 바꾸지 않으며, Reviewer가 새 current generation 대신 Builder pin을 사용하는 회귀 테스트를 포함한다. generation은 WORM evidence가 아니므로 보존·GC·quota 설계 없이 자동 삭제 기능을 추가하지 않는다.
+- command verifier 변경은 image-owned harness가 workspace `npm run`/lifecycle script를 호출하지 않는지, Docker job의 empty entrypoint·selected read-only volume subpath·network·user·capability·resource limit inspect가 drift에서 fail-closed하는지, timeout 또는 supervisor 종료 뒤 job container가 남지 않는지를 회귀와 실제 Compose에서 확인한다. Docker socket은 root supervisor TCB에만 허용하며 job/Worker에는 주지 않는다. Docker log rotation hash는 retained stream만 증명하므로 WORM/full-output evidence로 서술하지 않는다.
 - 새 Issue API는 `executionContract`를 생략할 수 없고, 계약 변경은 새 revision으로만 기록한다. checkout 구현을 바꾸면 계약 누락·무결성 불일치·고위험·external action·도구 불일치·예산 초과에서 Runtime과 heartbeat run이 생기지 않는지 통합 테스트로 검증한다.
 - 계약의 scope와 `allowedTools`는 현재 prompt/Worker 정책 입력이지 OS 권한 경계가 아니다. API 인증/RBAC와 logical workspace selection은 구현됐지만, filesystem sandbox, external-action idempotency·승인·accounting을 구현하기 전에는 이를 완전한 보안 통제로 주장하지 않는다.
 - 외부 action tool은 위험 등급, idempotency key, dry-run, 승인, audit를 갖추기 전 추가하지 않는다.

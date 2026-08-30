@@ -68,19 +68,21 @@ services:
       R2STUDIO_RUNNER_WORKSPACE_ROOTS_JSON: '{}'
       R2STUDIO_RUNNER_STAGE_ROOT: /runner-workspaces
       R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET: /runner-control/stage-freshness.sock
-      R2STUDIO_RUNNER_JOB_ROOT: /app/.runner-jobs
+      R2STUDIO_DOCKER_SOCKET_PATH: /var/run/docker.sock
+      R2STUDIO_RUNNER_STAGE_VOLUME: ${R2STUDIO_RUNNER_STAGE_VOLUME_NAME:-r2studio_runner_workspace_stage}
+      R2STUDIO_RUNNER_JOB_IMAGE: ${R2STUDIO_RUNNER_JOB_IMAGE:-r2studio-runner-job:latest}
       R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS: ${R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS:-1}
-      R2STUDIO_RUNNER_MAX_TIMEOUT_MS: ${R2STUDIO_RUNNER_MAX_TIMEOUT_MS:-120000}
+      R2STUDIO_RUNNER_MAX_TIMEOUT_MS: ${R2STUDIO_RUNNER_MAX_TIMEOUT_MS:-300000}
     volumes:
       - runner_workspace_stage:/runner-workspaces:ro
       - runner_stage_control:/runner-control:ro
+      # Docker socket은 supervisor만 가진다. job container·Worker에는 절대 mount하지 않는다.
+      - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - runner_control
-    user: "10001:10001"
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
-      - /app/.runner-jobs:rw,noexec,nosuid,nodev,size=256m,uid=10001,gid=10001,mode=0700
     cap_drop:
       - ALL
     security_opt:
@@ -91,6 +93,23 @@ services:
     cpus: 1.0
     depends_on:
       runner-stage: { condition: service_healthy }
+      runner-job-image: { condition: service_completed_successfully }
+  runner-job-image:
+    # Compose profile이 image-owned verifier harness를 항상 build하도록 하는 anchor다.
+    # 실제 verification job은 Docker API가 새 disposable container로 만든다.
+    profiles: ["runner"]
+    build:
+      context: .
+      target: runner-job
+    image: r2studio-runner-job:latest
+    command: ["true"]
+    network_mode: "none"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
   runner-stage:
     profiles: ["runner"]
     build:
@@ -142,6 +161,7 @@ services:
 volumes:
   postgres_data:
   runner_workspace_stage:
+    name: ${R2STUDIO_RUNNER_STAGE_VOLUME_NAME:-r2studio_runner_workspace_stage}
   runner_stage_control:
 
 networks:

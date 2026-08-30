@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { createRunnerApp } from "./app.js";
-import { FixedCommandVerifierExecutor } from "./verifier-executor.js";
+import { DockerCommandVerifierExecutor } from "./docker-job-executor.js";
 import { FixedVerificationBatchExecutor } from "./verification-batch-executor.js";
 import { FixedWorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
 import { assertStageFreshnessServerReady, UnixSocketStageFreshnessValidator } from "./stage-freshness.js";
@@ -11,7 +11,6 @@ import { MAX_COMMAND_VERIFIER_TIMEOUT_MS } from "../shared/verifier-registry.js"
 
 const RUNNER_PORT_ENV = "R2STUDIO_RUNNER_PORT";
 const RUNNER_WORKSPACE_ROOTS_ENV = "R2STUDIO_RUNNER_WORKSPACE_ROOTS_JSON";
-const RUNNER_JOB_ROOT_ENV = "R2STUDIO_RUNNER_JOB_ROOT";
 const RUNNER_TOKEN_ENV = "R2STUDIO_RUNNER_TOKEN";
 const RUNNER_TOKEN_FILE_ENV = "R2STUDIO_RUNNER_TOKEN_FILE";
 const RUNNER_MAX_CONCURRENT_JOBS_ENV = "R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS";
@@ -19,6 +18,10 @@ const RUNNER_MAX_TIMEOUT_MS_ENV = "R2STUDIO_RUNNER_MAX_TIMEOUT_MS";
 const RUNNER_DEPENDENCY_LOCK_DIGEST_FILE = ".runner-package-lock.sha256";
 const RUNNER_STAGE_FRESHNESS_SOCKET_ENV = "R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET";
 const RUNNER_STAGE_ROOT_ENV = "R2STUDIO_RUNNER_STAGE_ROOT";
+const RUNNER_DOCKER_SOCKET_ENV = "R2STUDIO_DOCKER_SOCKET_PATH";
+const RUNNER_STAGE_VOLUME_ENV = "R2STUDIO_RUNNER_STAGE_VOLUME";
+const RUNNER_JOB_IMAGE_ENV = "R2STUDIO_RUNNER_JOB_IMAGE";
+const RUNNER_SHUTDOWN_TIMEOUT_MS = 30_000;
 
 async function main(): Promise<void> {
   const token = loadToken(process.env);
@@ -26,8 +29,6 @@ async function main(): Promise<void> {
   const rootsSerialized = process.env[RUNNER_WORKSPACE_ROOTS_ENV]?.trim();
   if (!rootsSerialized) throw new Error(`${RUNNER_WORKSPACE_ROOTS_ENV}이 필요합니다.`);
   const workspaceRoots = parseWorkspaceRoots(rootsSerialized);
-  const jobRoot = process.env[RUNNER_JOB_ROOT_ENV]?.trim();
-  if (!jobRoot || !isAbsolute(jobRoot)) throw new Error(`${RUNNER_JOB_ROOT_ENV}은 절대 경로여야 합니다.`);
   const maxConcurrentJobs = parseBoundedInteger(process.env[RUNNER_MAX_CONCURRENT_JOBS_ENV], 1, RUNNER_MAX_CONCURRENT_JOBS_ENV, 1, 16);
   const maxTimeoutMs = parseBoundedInteger(process.env[RUNNER_MAX_TIMEOUT_MS_ENV], MAX_COMMAND_VERIFIER_TIMEOUT_MS, RUNNER_MAX_TIMEOUT_MS_ENV, MAX_COMMAND_VERIFIER_TIMEOUT_MS, 10 * 60 * 1_000);
   const port = parseBoundedInteger(process.env[RUNNER_PORT_ENV], 3_002, RUNNER_PORT_ENV, 1, 65_535);
@@ -36,7 +37,24 @@ async function main(): Promise<void> {
   if (!stageFreshnessSocket || !isAbsolute(stageFreshnessSocket)) throw new Error(`${RUNNER_STAGE_FRESHNESS_SOCKET_ENV}은 절대 경로여야 합니다.`);
   const stageRoot = process.env[RUNNER_STAGE_ROOT_ENV]?.trim();
   if (!stageRoot || !isAbsolute(stageRoot)) throw new Error(`${RUNNER_STAGE_ROOT_ENV}은 절대 경로여야 합니다.`);
-  const executor = new FixedCommandVerifierExecutor({ workspaceRoots, jobRoot, maxConcurrentJobs, maxTimeoutMs, dependencyLockDigest });
+  const dockerSocketPath = process.env[RUNNER_DOCKER_SOCKET_ENV]?.trim();
+  if (!dockerSocketPath || !isAbsolute(dockerSocketPath)) throw new Error(`${RUNNER_DOCKER_SOCKET_ENV}은 절대 경로여야 합니다.`);
+  const stageVolumeName = process.env[RUNNER_STAGE_VOLUME_ENV]?.trim();
+  if (!stageVolumeName) throw new Error(`${RUNNER_STAGE_VOLUME_ENV}이 필요합니다.`);
+  const jobImage = process.env[RUNNER_JOB_IMAGE_ENV]?.trim();
+  if (!jobImage) throw new Error(`${RUNNER_JOB_IMAGE_ENV}이 필요합니다.`);
+  const executor = new DockerCommandVerifierExecutor({
+    workspaceRoots,
+    dockerSocketPath,
+    stageVolumeName,
+    jobImage,
+    maxConcurrentJobs,
+    maxTimeoutMs,
+    dependencyLockDigest
+  });
+  // 이전 process가 강제 종료된 뒤 남은 동일 supervisor label job은 새 request를 받기 전
+  // 제거한다. recovery 실패는 runner readiness를 열지 않는 startup failure다.
+  await executor.recoverOrphans();
   const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots });
   const stageFreshnessValidator = new UnixSocketStageFreshnessValidator({ socketPath: stageFreshnessSocket });
   const verificationBatchExecutor = new FixedVerificationBatchExecutor({ stageRoot, commandVerifierExecutor: executor, workspaceFileVerifierExecutor, stageFreshnessValidator });
@@ -48,6 +66,7 @@ async function main(): Promise<void> {
     enableLegacyVerifierOperations: false,
     readinessProbe: async () => {
       await assertStageFreshnessServerReady(stageFreshnessSocket);
+      await executor.assertAvailable();
       return true;
     },
     maxConcurrentJobs,
@@ -60,8 +79,26 @@ async function main(): Promise<void> {
   const close = (): void => {
     if (closing) return;
     closing = true;
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(1), 10_000).unref();
+    // listener를 먼저 닫아 새 job을 막고, 실행 중인 Docker create/wait 경로와 force-remove
+    // cleanup이 끝날 때까지 기다린다. daemon 장애는 bounded non-zero exit로 남기고 다음
+    // startup의 orphan recovery가 동일-label job을 다시 회수한다.
+    const serverClosed = new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    const forcedExit = setTimeout(() => process.exit(1), RUNNER_SHUTDOWN_TIMEOUT_MS);
+    forcedExit.unref();
+    void (async () => {
+      let failed = false;
+      try {
+        await executor.shutdown();
+        server.closeAllConnections();
+        await serverClosed;
+      } catch (error: unknown) {
+        failed = true;
+        console.error("runner 종료 cleanup 실패", redactText(error instanceof Error ? error.message : String(error)));
+      } finally {
+        clearTimeout(forcedExit);
+        process.exit(failed ? 1 : 0);
+      }
+    })();
   };
   process.once("SIGTERM", close);
   process.once("SIGINT", close);

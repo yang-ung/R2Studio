@@ -39,6 +39,10 @@ export const RUNNER_TOKEN_FILE_ENV = "R2STUDIO_RUNNER_TOKEN_FILE";
 export const RUNNER_STARTUP_WAIT_MS_ENV = "R2STUDIO_RUNNER_STARTUP_WAIT_MS";
 
 const RUNNER_TOKEN_MIN_BYTES = 32;
+// Docker job timeout 뒤 stop/kill/log/cleanup과 HTTP response 전달이 남는다. client가
+// verifier의 정상 timeout을 transport 오류로 오인하지 않도록 command마다 여유를 둔다.
+export const RUNNER_COMMAND_VERIFIER_TRANSPORT_GRACE_MS = 45_000;
+const RUNNER_VERIFICATION_BATCH_STARTUP_GRACE_MS = 30_000;
 
 export interface RunnerClient {
   assertAvailable(operation: IsolatedRunnerOperation): void;
@@ -145,7 +149,7 @@ export class HttpRunnerClient implements RunnerClient {
   }
 
   public async runCommandVerifier(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult> {
-    const result = await this.post("command_verifier", input, Math.max(input.timeoutMs + 10_000, 10_000));
+    const result = await this.post("command_verifier", input, Math.max(input.timeoutMs + RUNNER_COMMAND_VERIFIER_TRANSPORT_GRACE_MS, 10_000));
     try {
       return parseRunnerCommandVerifierResult(result);
     } catch (error: unknown) {
@@ -165,7 +169,14 @@ export class HttpRunnerClient implements RunnerClient {
   public async runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
     // batch는 source-controlled criterion을 순차 실행하므로 단일 command 최대 시간보다
     // 짧은 client timeout으로 정상 evidence를 끊지 않는다.
-    const result = await this.post("verification_batch", input, Math.max(input.criteria.length * MAX_COMMAND_VERIFIER_TIMEOUT_MS + 10_000, 10_000));
+    const result = await this.post(
+      "verification_batch",
+      input,
+      Math.max(
+        input.criteria.length * (MAX_COMMAND_VERIFIER_TIMEOUT_MS + RUNNER_COMMAND_VERIFIER_TRANSPORT_GRACE_MS) + RUNNER_VERIFICATION_BATCH_STARTUP_GRACE_MS,
+        10_000
+      )
+    );
     try {
       return parseRunnerVerificationBatchResult(result);
     } catch (error: unknown) {
