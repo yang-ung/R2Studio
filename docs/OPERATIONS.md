@@ -120,6 +120,7 @@ Docker build의 `R2STUDIO_BUILD_REVISION`은 API·Worker·Web·trusted runner/ru
 | `R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS` | runner | `1` | 동시에 실행할 verification batch job 수. 1~16 정수다. |
 | `R2STUDIO_RUNNER_MAX_TIMEOUT_MS` | runner | `300000` | runner가 수락할 fixed command verifier timeout 상한. 현재 registry 최대 timeout 이상인 300000~600000ms 정수다. |
 | `OPENAI_API_KEY` | OpenAI Runtime | 해당 Runtime 사용 시 필수 | API key |
+| `R2STUDIO_PLANNER_MODEL` | API 자연어 Planner | `OPENAI_API_KEY`와 함께 설정 시 활성 | OpenAI model ID |
 | `LLM_RUNTIME_URL` | HTTP Runtime | 해당 Runtime 사용 시 필수 | HTTPS JSON endpoint. origin이 allowlist에 정확히 일치해야 한다. |
 | `LLM_RUNTIME_TOKEN` | HTTP Runtime | 선택 | bearer token |
 | `R2STUDIO_HTTP_RUNTIME_ORIGINS` | HTTP Runtime | `[]` | exact canonical HTTPS origin JSON 배열. 비어 있으면 HTTP Runtime은 fail-closed로 비활성화된다. |
@@ -137,6 +138,16 @@ Docker build의 `R2STUDIO_BUILD_REVISION`은 API·Worker·Web·trusted runner/ru
 1. Worker 환경에 `OPENAI_API_KEY`를 설정한다.
 2. 직원의 `runtimeType`을 `openai_responses`, `model`을 실제 사용 모델로 설정한다.
 3. 작은 검증 Issue로 schema 응답과 예산 차감을 확인한다.
+
+### 자연어 Planner
+
+1. API 환경에 `OPENAI_API_KEY`와 `R2STUDIO_PLANNER_MODEL`을 함께 설정한다. Compose에서는 두 값을 `api` service에만 전달한다.
+2. Web 상단의 **한 줄 지시**로 목표와 첫 업무가 생성되는지 확인한다.
+3. 생성된 Issue의 실행 계약이 `evidence_only`, `low`, `filesystem`, 외부 action `0`으로 고정됐는지 확인한다.
+
+Planner credential이나 모델 응답을 Wiki, checkpoint, activity payload, 로그에 기록하지 않는다. 두 설정 중 하나라도 비어 있으면 `/api/commands`는 `503`으로 중단하며, 생산 환경에서 무의미한 자동 초안을 만들지 않는다.
+
+macOS host의 Codex OAuth를 사용할 경우에는 `R2STUDIO_PLANNER_BRIDGE_TOKEN`에 32자 이상 무작위 값을 넣고 `R2STUDIO_PLANNER_BRIDGE_URL=http://host.docker.internal:3004`를 API에 설정한다. host에서는 같은 token과 선택적 `R2STUDIO_PLANNER_CODEX_MODEL`을 설정한 뒤 `npm run planner-bridge`를 실행한다. 브리지는 `127.0.0.1`만 listen해야 하며, Cloudflare Tunnel이나 public port로 노출하지 않는다.
 
 ### Command verifier runner
 

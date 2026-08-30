@@ -47,6 +47,7 @@ Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/members
 | `GET` | `/session` | 현재 Bearer token으로 확정된 principal, company, membership role 조회 |
 | `GET` | `/verifiers` | source-controlled verifier catalog 조회 |
 | `GET` | `/dashboard` | 회사, 직원, Task 집계, 기억 후보, 최근 실행 조회 |
+| `POST` | `/commands` | 자연어 지시를 LLM으로 Goal과 첫 Issue로 구조화 |
 
 `GET /health`는 `SELECT 1`이 성공하면 `200`과 `{ "ok": true, "now": "..." }`를 반환한다. migration 집합, usable 인증 주체, build revision은 검사하지 않는다.
 
@@ -82,6 +83,18 @@ Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/members
   "displayName": "Operations On-call"
 }
 ```
+
+### 자연어 회사 지시
+
+`POST /commands`는 `owner` 또는 `operator`만 호출할 수 있다. 본문은 아래처럼 사람의 자연어 지시 하나다.
+
+```json
+{ "instruction": "다음 분기 신규 고객 확보를 위한 목표를 세우고 첫 조사 업무를 적절한 직원에게 배정해." }
+```
+
+API는 활성 직원의 ID·이름·역할만 Planner에 제공하고, 응답을 schema로 재검증한 다음 Goal 하나와 첫 Issue 하나를 같은 transaction으로 저장한다. Planner는 등록된 활성 직원에게만 배정할 수 있다. LLM은 실행 도구, 예산, 위험 등급을 결정하지 못한다. 서버는 생성 Issue에 `filesystem`만 허용하는 `low` / `evidence_only` 계약, 외부 action 0, 최대 2회·300초의 예산을 고정한다. 외부 발송·배포·결제·삭제·권한 변경은 이 endpoint로 실행되지 않는다.
+
+`OPENAI_API_KEY` 또는 `R2STUDIO_PLANNER_MODEL`이 없거나 모델 응답이 계약 형식과 맞지 않으면 API는 `503`으로 실패하며, 임의의 초안으로 대체하지 않는다.
 
 ### Goal
 

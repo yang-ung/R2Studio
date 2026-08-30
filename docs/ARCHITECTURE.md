@@ -119,6 +119,14 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 
 직원별 model과 `OPENAI_API_KEY`를 사용한다. 응답 text를 Runtime schema로 검증한다. 현재 실제 token 사용량과 공급자 청구액 수집은 없다.
 
+### 자연어 Planner
+
+Web의 한 줄 지시는 API의 `POST /api/commands`로 들어간다. API는 활성 직원 목록을 최소 문맥으로 전달해 OpenAI Chat Completions의 JSON 응답을 받고 Goal·첫 Issue·담당자·다음 행동만 schema로 검증한다. Planner 모델 설정이 없거나 응답이 유효하지 않으면 fail-closed로 `503`을 반환한다. 데이터 저장과 activity 기록은 하나의 DB transaction이다.
+
+OpenAI API key가 없을 때에는 macOS host의 `planner-bridge`가 localhost-only로 실행하는 Codex OAuth 경로를 사용할 수 있다. Compose API는 `host.docker.internal`의 브리지와 token으로만 통신하며, 브리지는 `codex exec --ephemeral --ignore-user-config --sandbox read-only`를 고정한다. 브리지는 DB·API session·Runner credential을 받지 않고 plan JSON만 반환한다.
+
+Planner는 실행 계약을 생성할 권한이 없다. API가 조사·계획 전용 `evidence_only`, `filesystem`, `low`, 외부 action 0 계약을 고정한다. 따라서 한 줄 지시는 운영 계획을 만들고 기존 Worker에게 checkout 가능한 첫 업무를 제공하지만, 외부 행동이나 source 변경 권한을 자동으로 넓히지 않는다. 실제 수행 가능 여부는 직원 Runtime·workspace·runner preflight가 별도로 판정한다.
+
 ### Codex CLI
 
 `codex_cli` 선택은 `RunnerCodexRuntime`으로 연결된다. Worker는 Codex binary를 설치하거나 `spawn`하지 않고, logical workspace·축소된 Agent 정책·redacted prompt만 `RunnerClient`의 trusted runner job API로 전달한다. `R2STUDIO_RUNNER_URL`/token, 인증된 `GET /v1/health`의 `ready=true`, `codex` capability가 모두 필요하며 하나라도 없으면 Builder와 Legacy Task는 heartbeat run, lease, 비용 예약 전에 `isolated_runner_unavailable`으로 `blocked`된다. 현재 bundled `runner` profile은 `codex`, candidate receipt, candidate writer capability를 제공하지 않는다. P0-4b.2는 preconfigured internal receipt consumer/evidence path만 제공하며 live candidate producer, Codex credential·egress는 P0-4c 승인 후 범위다. `task`, Wiki, Skill의 별도 객체와 raw canonical workspace path, Codex home, DB/API credential은 runner payload에 포함하지 않는다.

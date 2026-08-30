@@ -15,6 +15,7 @@ import { inspectApiReadiness, type ApiReadinessConfig } from "./readiness.js";
 import { createBoundedRateLimitMiddleware, createCorsAllowlistMiddleware, loadApiEdgeSecurityConfig, type ApiEdgeSecurityConfig } from "./edge-security.js";
 import { unconfiguredApiRuntimeConfig } from "./runtime-config.js";
 import { promptProfileContentSha256, type PromptProfileStatus } from "../shared/prompt-profile.js";
+import { createCompanyPlan, PlannerUnavailableError, type PlannerAgent } from "./company-planner.js";
 
 const taskInput = z.object({
   title: z.string().min(3).max(180),
@@ -52,6 +53,7 @@ const issueExecutionContractUpdateInput = z.object({ executionContract: executio
 const issueStatusInput = z.object({ status: z.enum(["todo", "in_progress", "blocked", "failed", "paused", "cancelled"]), expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
 const issueReviewInput = z.object({ decision: z.enum(["approve", "reject"]), expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000) }).strict();
 const goalStatusInput = z.object({ status: z.enum(["draft", "active", "paused", "achieved", "cancelled"]), comment: z.string().min(3).max(5_000) });
+const companyCommandInput = z.object({ instruction: z.string().trim().min(10).max(5_000) }).strict();
 
 const requestAuthStorage = new AsyncLocalStorage<AuthenticatedRequest>();
 type Queryable = DatabaseQueryable;
@@ -164,6 +166,49 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
   app.get("/api/goals", async (_request, response) => {
     const result = await pool.query("SELECT g.id, g.parent_goal_id AS \"parentGoalId\", g.title, g.description, g.acceptance_criteria AS \"acceptanceCriteria\", g.status, g.target_at AS \"targetAt\", g.updated_at AS \"updatedAt\", a.name AS \"ownerName\", (SELECT count(*)::int FROM issues i WHERE i.goal_id = g.id) AS \"issueCount\", (SELECT count(*)::int FROM issues i WHERE i.goal_id = g.id AND i.status = 'done') AS \"doneIssueCount\", (SELECT count(*)::int FROM work_products wp JOIN issues i ON i.id = wp.issue_id WHERE i.goal_id = g.id) AS \"workProductCount\" FROM goals g LEFT JOIN agents a ON a.id = g.owner_agent_id WHERE g.company_id = $1 ORDER BY g.status, g.updated_at DESC", [currentCompanyId()]);
     response.json(result.rows);
+  });
+  app.post("/api/commands", async (request, response) => {
+    requireAnyRole("owner", "operator");
+    const input = companyCommandInput.parse(request.body);
+    const agents = await pool.query<PlannerAgent>("SELECT id, name, role FROM agents WHERE company_id = $1 AND status = 'active' ORDER BY role, name", [currentCompanyId()]);
+    let plan;
+    try {
+      plan = await createCompanyPlan(input.instruction, agents.rows);
+    } catch (error: unknown) {
+      if (error instanceof PlannerUnavailableError) return response.status(503).json({ error: error.message });
+      throw error;
+    }
+    const result = await withTransaction(pool, async (client) => {
+      const createdGoal = await client.query<{ id: string; title: string; status: string }>("INSERT INTO goals (company_id, title, description, acceptance_criteria, owner_agent_id) VALUES ($1, $2, $3, $4, $5) RETURNING id, title, status", [currentCompanyId(), plan.goal.title, plan.goal.description, JSON.stringify(plan.goal.acceptanceCriteria), plan.issue.assigneeAgentId]);
+      const goal = createdGoal.rows[0];
+      if (!goal) throw new Error("생성한 Goal을 읽지 못했습니다.");
+      const sequence = await client.query<{ next: string }>("SELECT nextval('issue_identifier_sequence')::text AS next");
+      const next = sequence.rows[0]?.next;
+      if (!next) throw new Error("Issue identifier sequence에서 다음 값을 읽지 못했습니다.");
+      const criteria = criteriaFromInput(plan.issue.acceptanceCriteria);
+      const createdIssue = await client.query<{ id: string; identifier: string; title: string; criteriaRevision: number; executionContractRevision: number }>("INSERT INTO issues (company_id, goal_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority, execution_contract_revision) VALUES ($1, $2, $3, $4, $5, $6, $7, 2, 1) RETURNING id, identifier, title, criteria_revision AS \"criteriaRevision\", execution_contract_revision AS \"executionContractRevision\"", [currentCompanyId(), goal.id, plan.issue.assigneeAgentId, `R2-${next}`, plan.issue.title, plan.issue.description, JSON.stringify(criteria.map((criterion) => criterion.description))]);
+      const issue = createdIssue.rows[0];
+      if (!issue) throw new Error("생성한 Issue를 읽지 못했습니다.");
+      await insertIssueCriteria(client, issue.id, issue.criteriaRevision, criteria);
+      const contract = await insertIssueExecutionContract(client, {
+        issueId: issue.id,
+        revision: issue.executionContractRevision,
+        contract: {
+          scope: { includePaths: ["."], excludePaths: [], summary: "LLM이 만든 첫 업무의 조사·계획 범위만 다루며, 변경·외부 행동은 사람 검토 뒤 별도 Issue로 분리한다." },
+          allowedTools: ["filesystem"],
+          riskClass: "low",
+          deliveryMode: "evidence_only",
+          budget: { maxIterations: 2, maxRuntimeSeconds: 300, maxCostCents: 100, maxFailures: 1, maxExternalActions: 0 },
+          stopConditions: { stopOnScopeViolation: true, stopOnSensitiveInput: true, stopOnApprovalRequired: true, stopOnVerifierConflict: true },
+          rollbackPlan: { strategy: "not_applicable", instructions: "조사·계획 업무는 외부 상태나 소스 변경을 수행하지 않는다." },
+          escalationOwner: currentAuth().displayName
+        }
+      });
+      await activity(client, null, "human", null, "planner.command.created", { goalId: goal.id, issueId: issue.id, instruction: input.instruction });
+      await activity(client, issue.id, "human", null, "issue.created", { identifier: issue.identifier, executionContractRevision: contract.revision, executionContractDigest: contract.digest, deliveryMode: contract.contract.deliveryMode, plannerNextAction: plan.issue.nextAction });
+      return { goal, issue, assigneeAgentId: plan.issue.assigneeAgentId, nextAction: plan.issue.nextAction };
+    });
+    response.status(201).json(result);
   });
   app.post("/api/goals", async (request, response) => {
     requireAnyRole("owner", "operator");
