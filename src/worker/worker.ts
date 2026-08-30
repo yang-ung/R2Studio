@@ -263,10 +263,12 @@ export class CompanyWorker {
       const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
       const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
       const workspace = canEvaluate ? this.logicalWorkspaceReference(executionAgent) : null;
+      const candidateRequired = contract.contract.deliveryMode === "candidate_required";
       const candidateReceipt = canEvaluate && workspace
         ? await this.resolveTrustedCandidateReceipt({ issue, runId, contract, workspace })
         : null;
-      const verificationBatch = canEvaluate
+      const candidateReceiptMissing = candidateRequired && canEvaluate && candidateReceipt === null;
+      const verificationBatch = canEvaluate && !candidateReceiptMissing
         ? candidateReceipt
           ? await evaluateVerificationBatch({
             criteria,
@@ -277,7 +279,8 @@ export class CompanyWorker {
           : await evaluateVerificationBatch({ criteria, workspace, runnerClient: this.runnerClient })
         : undefined;
       const evidenceComplete = Boolean(
-        verificationBatch
+        !candidateReceiptMissing
+        && verificationBatch
         && hasVerificationGeneration(verificationBatch)
         && hasResolvedVerificationTarget(verificationBatch)
         && (!candidateReceipt
@@ -303,12 +306,21 @@ export class CompanyWorker {
         let persistedStatus = issue.status;
         let persistedStatusVersion = issue.statusVersion;
         let nextAction = result.taskPatch?.nextAction ?? "다음 checkpoint에서 수락 조건과 실행 계약을 다시 확인합니다.";
+        const completionBlockerCode = candidateReceiptMissing
+          ? "candidate_receipt_missing"
+          : completionRequested && !evidenceComplete
+            ? "verification_evidence_incomplete"
+            : null;
         if (result.taskPatch) {
           const approvalRequested = requestedStatus === "needs_approval";
           let targetStatus: IssueStatus | undefined = requestedStatus;
           if (completionRequested) {
             targetStatus = evidenceComplete ? "in_review" : "blocked";
-            if (!evidenceComplete) nextAction = "완료 후보에는 blocker 없는 checkpoint와 현재 criterion revision의 등록 verifier PASS 결과가 모두 필요합니다.";
+            if (!evidenceComplete) {
+              nextAction = candidateReceiptMissing
+                ? "이 Issue는 후보 변경본이 필수입니다. 신뢰된 candidate producer가 현재 Issue/run/계약/workspace/scope에 결속된 sealed receipt를 제공한 뒤 todo로 재개하십시오."
+                : "완료 후보에는 blocker 없는 checkpoint와 현재 criterion revision의 등록 verifier PASS 결과가 모두 필요합니다.";
+            }
           } else if (approvalRequested) {
             targetStatus = "blocked";
             nextAction = "Issue 승인 흐름이 아직 구현되지 않았습니다. 필요한 승인 대상과 해제 조건을 기록한 뒤 재개하십시오.";
@@ -330,9 +342,12 @@ export class CompanyWorker {
             }
           }
         }
-        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: persistedStatus, statusVersion: persistedStatusVersion, evidenceComplete, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationRunId, verificationOutcome: verificationBatch?.outcome ?? null, verificationTargetKind: verificationBatch?.resolvedVerificationTarget?.kind ?? null, ...publicActivityGeneration(verificationBatch), nextAction })]);
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: persistedStatus, statusVersion: persistedStatusVersion, evidenceComplete, completionBlockerCode, deliveryMode: contract.contract.deliveryMode, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationRunId, verificationOutcome: verificationBatch?.outcome ?? null, verificationTargetKind: verificationBatch?.resolvedVerificationTarget?.kind ?? null, ...publicActivityGeneration(verificationBatch), nextAction })]);
         if (result.checkpoint) {
-          await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [issue.id, agent.id, runId, result.summary, JSON.stringify(result.checkpoint.artifacts), JSON.stringify(result.checkpoint.verification), JSON.stringify(result.checkpoint.blockers), nextAction]);
+          const checkpointBlockers = candidateReceiptMissing
+            ? [...new Set([...result.checkpoint.blockers, "candidate_receipt_missing"])]
+            : result.checkpoint.blockers;
+          await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [issue.id, agent.id, runId, result.summary, JSON.stringify(result.checkpoint.artifacts), JSON.stringify(result.checkpoint.verification), JSON.stringify(checkpointBlockers), nextAction]);
           for (const reference of result.checkpoint.artifacts) {
             const kind = reference.startsWith("http://") || reference.startsWith("https://") ? "url" : reference.endsWith(".md") ? "document" : "file";
             await client.query(
@@ -346,7 +361,7 @@ export class CompanyWorker {
         await this.persistMemoryCandidates(client, agent.id, null, result.memoryCandidates);
         const verifierRejectedCompletion = completionRequested && !evidenceComplete;
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
-        await client.query("UPDATE heartbeat_runs SET status = $1, summary = $2, error_message = $3, finished_at = now() WHERE id = $4", [verifierRejectedCompletion ? "failed" : "succeeded", result.summary, verifierRejectedCompletion ? "완료 요청이 현재 verifier evidence를 통과하지 못했습니다." : null, runId]);
+        await client.query("UPDATE heartbeat_runs SET status = $1, summary = $2, error_message = $3, finished_at = now() WHERE id = $4", [verifierRejectedCompletion ? "failed" : "succeeded", result.summary, verifierRejectedCompletion ? candidateReceiptMissing ? "candidate_required Issue에 sealed candidate receipt가 없습니다." : "완료 요청이 현재 verifier evidence를 통과하지 못했습니다." : null, runId]);
         await this.releaseIssueLease(client, issue.id, runId);
         await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, $3, $4)", [COMPANY_ID, agent.id, verifierRejectedCompletion ? "heartbeat.issue.verification_failed" : "heartbeat.succeeded", JSON.stringify({ runId, issueId: issue.id, executionContractRevision: contract.revision })]);
       });
@@ -609,6 +624,13 @@ export class CompanyWorker {
   ): Promise<CheckoutBlocker | undefined> {
     const contractBlocker = this.findExecutionContractPreflightBlocker(contract);
     if (contractBlocker) return contractBlocker;
+    if (contract.contract.deliveryMode === "candidate_required" && !this.trustedCandidateReceiptProvider) {
+      return {
+        code: "candidate_receipt_provider_unavailable",
+        message: "이 실행 계약은 sealed candidate receipt를 요구하지만 Worker에 신뢰된 candidate producer/provider가 연결되지 않았습니다.",
+        nextAction: "candidate workspace만 쓰는 trusted producer/provider를 Worker에 연결하고, Issue/run/계약/workspace/scope binding을 검증한 sealed receipt를 제공한 뒤 todo로 재개하십시오."
+      };
+    }
     const unavailableTools = contract.contract.allowedTools.filter((tool) => !policy.allowedTools.includes(tool));
     if (unavailableTools.length > 0) return { code: "tool_policy_mismatch", message: `실행 계약이 요구한 도구(${unavailableTools.join(", ")})가 담당 Agent 정책에 없습니다.`, nextAction: "Agent 정책을 확장하거나 실행 계약의 allowedTools를 담당 Agent 권한의 부분집합으로 수정하십시오." };
     const runnerBlocker = await this.runnerPreflightBlocker(agent, criteria, this.fallbackRuntime === undefined);
@@ -786,6 +808,7 @@ export class CompanyWorker {
       `scope exclude: ${contract.scope.excludePaths.join(", ") || "없음"}`,
       `scope summary: ${contract.scope.summary}`,
       `allowed tools: ${contract.allowedTools.join(", ")}`,
+      `delivery mode: ${contract.deliveryMode}`,
       `risk class: ${contract.riskClass}`,
       `budget: iterations=${contract.budget.maxIterations}, runtimeSeconds=${contract.budget.maxRuntimeSeconds}, costCents=${contract.budget.maxCostCents}, failures=${contract.budget.maxFailures}, externalActions=${contract.budget.maxExternalActions}`,
       `stop conditions: ${JSON.stringify(contract.stopConditions)}`,
@@ -832,7 +855,7 @@ export class CompanyWorker {
   /**
    * Runtime이 주장한 값이 아니라 Worker가 방금 claim한 Issue/run/계약으로만 receipt를
    * 조회하고, sealed pin의 모든 Worker-visible binding을 다시 확인한다. provider가
-   * 없거나 receipt를 제공하지 않으면 기존 current-stage 검증만 계속 허용한다.
+   * 없거나 receipt를 제공하지 않을 때 current-stage fallback은 evidence_only 계약에만 허용한다.
    */
   private async resolveTrustedCandidateReceipt(input: {
     issue: IssueRow;

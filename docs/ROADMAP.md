@@ -33,9 +33,9 @@
 
 현재 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, timeout, 예산 예약이 구현되어 있다.
 
-- 새 Issue는 scope, 허용 도구, risk class, 반복·시간·예약 비용·실패·외부 action 상한, stop condition, rollback, escalation owner를 가진 API-level append-only 실행 계약 revision/SHA-256 snapshot을 필수로 저장한다.
-- Builder checkout은 계약 누락·무결성 실패, Agent 도구 불일치, `high` risk, `web` 도구, `maxExternalActions > 0`, 같은 Issue·계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산을 Runtime 전에 차단한다. 차단 시 비용을 예약하거나 Runtime을 호출하지 않고 Issue를 `blocked`로 기록한다.
-- `codex_cli`, `npm.*`, `workspace.file.v1` verifier는 Worker가 직접 process로 실행하지 않고 `RunnerClient`로만 요청한다. 등록 criterion은 단일 `verification_batch`로 요청하며 Worker는 source mount·physical resolution·fingerprint·artifact capture를 수행하지 않는다. Builder는 current-stage branch에서 runner current generation을 one batch에 고정하고 raw source/current pointer freshness를 전후 확인한다. internal `TrustedCandidateReceiptProvider`가 full sealed receipt를 제공한 경우에만 candidate branch를 선택하며 Runtime·checkpoint·일반 API는 candidate pin을 전달할 수 없다. endpoint/token 부재, authenticated runner health 오류, `ready=false`, 필요한 capability 또는 registry digest 부재·불일치는 Builder·Reviewer·Legacy Task를 run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단한다. health는 Issue preflight마다 live probe하며 bundled runner는 persistent stager control probe 실패 시 `ready=false`와 빈 capability를 반환한다. bundled runner는 verification batch만 제공하므로 Codex와 legacy direct verifier는 정상적으로 차단된다.
+- 새 Issue는 scope, 허용 도구, `candidate_required | evidence_only` delivery mode, risk class, 반복·시간·예약 비용·실패·외부 action 상한, stop condition, rollback, escalation owner를 가진 API-level append-only 실행 계약 revision/SHA-256 snapshot을 필수로 저장한다. v1 `delivery_mode = NULL` snapshot은 기존 SHA-256을 보존하고 API/UI에서 후보 요구 미기록으로 구분한다.
+- Builder checkout은 계약 누락·무결성 실패, `candidate_required` 계약의 trusted receipt provider 부재, Agent 도구 불일치, `high` risk, `web` 도구, `maxExternalActions > 0`, 같은 Issue·계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산을 Runtime 전에 차단한다. provider 부재는 `candidate_receipt_provider_unavailable`으로 비용·heartbeat·Runtime 호출 없이 `blocked`된다.
+- `codex_cli`, `npm.*`, `workspace.file.v1` verifier는 Worker가 직접 process로 실행하지 않고 `RunnerClient`로만 요청한다. 등록 criterion은 단일 `verification_batch`로 요청하며 Worker는 source mount·physical resolution·fingerprint·artifact capture를 수행하지 않는다. Builder는 current-stage branch에서 runner current generation을 one batch에 고정하고 raw source/current pointer freshness를 전후 확인한다. internal `TrustedCandidateReceiptProvider`가 full sealed receipt를 제공한 경우에만 candidate branch를 선택하며 Runtime·checkpoint·일반 API는 candidate pin을 전달할 수 없다. `candidate_required` completion에서 receipt가 없으면 `candidate_receipt_missing`으로 `blocked`되고 current-stage fallback은 없다. `evidence_only`와 v1 legacy snapshot만 receipt 부재에서 current-stage branch를 사용한다. endpoint/token 부재, authenticated runner health 오류, `ready=false`, 필요한 capability 또는 registry digest 부재·불일치는 Builder·Reviewer·Legacy Task를 run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단한다. health는 Issue preflight마다 live probe하며 bundled runner는 persistent stager control probe 실패 시 `ready=false`와 빈 capability를 반환한다. bundled runner는 verification batch만 제공하므로 Codex와 legacy direct verifier는 정상적으로 차단된다.
 - Builder Runtime은 계약 도구 집합으로 축소되고 timeout은 Agent/계약 상한 중 작은 값이 된다. scope include/exclude는 prompt/checkpoint 정책이며 아직 OS containment가 아니다.
 - Builder와 Reviewer는 `FOR UPDATE SKIP LOCKED` 선택 후 Agent/Issue lease를 claim한다. 저장 시 lease·status/version·계약 revision이 달라지면 결과는 `superseded` run으로 보존된다.
 - 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 외부 action accounting과 Issue Approval이 없으므로 그러한 계약은 자동 실행하지 않는다.
@@ -109,8 +109,8 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 추가 구현:
 
 - **P0-4b.1 tagged candidate verifier (구현):** `verification_batch` request는 `current_stage`, `stage_pin`, full sealed `candidate` pin의 strict tagged `verificationTarget` union이며 response는 exact stage/candidate pin을 `resolvedVerificationTarget`으로 반환한다. candidate target은 sealed manifest·producer binding·parent source pin·scope/change digest·fingerprint를 재검사하고, current pointer fallback 없이 candidate volume의 `candidates/<executionId>/workspace` exact read-only subpath만 verifier에 전달한다. freshness는 `current_stage`에만 적용한다.
-- **P0-4b.2 Worker/Reviewer provenance binding (구현: consumer/evidence slice):** Worker 생성자에 직접 주입된 trusted receipt provider만 full candidate pin을 전달할 수 있다. Worker는 현재 Issue·Builder heartbeat·실행 계약 binding, logical workspace, normalized contract scope hash를 재검증하고 exact candidate target을 batch로 보낸다. `issue_verification_runs`와 review source는 target kind, candidate full pin(부모 generation·scope/change·contract 포함), local verifier image ID를 저장한다. Reviewer는 같은 target과 image ID만 재실행한다. foreign replay·tamper·partial/legacy provenance·target/image mismatch·timeout은 `in_review` 또는 approve를 열지 않는다. receipt provider가 없거나 `null`이면 기존 current-stage branch만 수행하며, candidate receipt를 Runtime/checkpoint/일반 API 또는 runner health capability로 받지 않는다.
-- **P0-4c provider execution gate (needs_approval):** live candidate producer/provider wiring, non-root per-run writable job, provider-only egress proxy, broker가 발급한 short-lived credential, reviewed image digest/attestation, credential revocation·cleanup E2E와 민감정보 처리 정책에 대한 운영자 승인이 필요하다. P0-4b.2는 이 writer/credential 권한을 열지 않으며 이 전에는 `codex` capability를 광고하지 않는다.
+- **P0-4b.2 Worker/Reviewer provenance binding 및 completion delivery gate (구현: consumer/evidence slice):** Worker 생성자에 직접 주입된 trusted receipt provider만 full candidate pin을 전달할 수 있다. Worker는 현재 Issue·Builder heartbeat·실행 계약 binding, logical workspace, normalized contract scope hash를 재검증하고 exact candidate target을 batch로 보낸다. `issue_verification_runs`와 review source는 target kind, candidate full pin(부모 generation·scope/change·contract 포함), local verifier image ID를 저장한다. Reviewer는 같은 target과 image ID만 재실행한다. foreign replay·tamper·partial/legacy provenance·target/image mismatch·timeout은 `in_review` 또는 approve를 열지 않는다. 새 v2 `candidate_required`는 provider 부재를 `candidate_receipt_provider_unavailable`, completion receipt 부재를 `candidate_receipt_missing`으로 차단하고 stage fallback을 허용하지 않는다. `evidence_only`와 v1 legacy snapshot만 receipt 부재에서 current-stage branch를 수행하며, candidate receipt를 Runtime/checkpoint/일반 API 또는 runner health capability로 받지 않는다.
+- **P0-4c provider execution gate (needs_approval):** live candidate producer/provider wiring, non-root per-run writable job, provider-only egress proxy, broker가 발급한 short-lived credential, reviewed image digest/attestation, credential revocation·cleanup E2E, 읽기 전용 candidate diff/review bundle과 민감정보 처리 정책에 대한 운영자 승인이 필요하다. P0-4b.2는 이 writer/credential 권한을 열지 않으며 이 전에는 `codex` capability를 광고하지 않는다. source apply는 이 slice와 별도의 승인형 기능으로 여전히 미구현이다.
 - secret manager 연동, redaction coverage/retention 검증
 - DNS-aware egress proxy/firewall과 Runtime별 network policy
 - Docker command-job baseline 위의 VM/host hardening, per-agent volume, `workspace.file.v1`·Codex·일반 Runtime 격리, credential/egress broker, WORM evidence store·retention/GC, source descriptor traversal을 포함한 physical runner isolation. local runner의 health/capability/registry probe·Runner-owned verification batch·sanitized append-only generation/atomic current pointer·Builder batch 전후 raw source freshness·Builder→Reviewer original logical workspace/generation/fingerprint pin·stage content/lockfile fingerprint·Docker command job은 구현됐지만, local Compose control-plane build는 reviewed immutable external artifact가 아니라 same-repository build context를 신뢰한다. 포함된 sanitized tree 변경은 manual republish가 필요하고, pin은 immutable evidence를 제공하지 않는다.
@@ -142,12 +142,13 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 
 - 각 수락 조건이 verifier 결과 하나 이상과 식별자로 연결된다.
 - 모델 자기보고만으로 `in_review`에 갈 수 없다.
+- `candidate_required` Issue가 provider 또는 sealed receipt 없이 current-stage evidence로 `in_review`에 갈 수 없다는 통합 테스트가 있다.
 - verifier 실패·timeout·서로 모순되는 결과가 구분되고 WORM evidence copy로 재현된다.
 - tsconfig 은폐, candidate Vite config 대체, profile 보호 verifier reference 변조는 negative fixture에서 FAIL이며 workspace.file-only batch도 baseline 없이 PASS할 수 없다. candidate test의 skip·약한 assertion은 여전히 기능 coverage 약화로 남으므로 external evaluator 범위에서 보완한다.
 
 ### TaskContract v1 — 부분 구현
 
-- Runtime 결과 schema, criterion ID/verification 구조화, Issue 실행 계약 revision/digest와 Runtime 유효 도구·timeout 축소는 구현되어 있다.
+- Runtime 결과 schema, criterion ID/verification 구조화, Issue 실행 계약 revision/digest·delivery mode와 Runtime 유효 도구·timeout 축소는 구현되어 있다.
 
 추가 구현:
 
@@ -261,15 +262,16 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 
 ## 권장 구현 순서
 
-1. P0-4b.0/4b.1 candidate seal·strict target과 P0-4b.2 consumer/evidence binding의 unit·PostgreSQL/API integration·Compose E2E 검증을 유지하고, P0-4c live producer는 승인 뒤에만 착수
-2. 인증·권한과 secret/sandbox 통제
-3. Issue Approval·외부 action accounting·scope의 OS 수준 집행
-4. P0-4c provider credential/egress 승인 후 실제 Codex 실행 경계
-5. error fingerprint·stagnation·backoff·dead-letter를 포함한 루프 제어
-6. verifier WORM evidence·generation retention/GC와 TaskContract v1
-7. lease recovery·dependency·Wiki revision 무결성
-8. telemetry와 benchmark suite
-9. queue/HA와 backup/restore
-10. versioned API와 승인형 외부 tool 확장
+1. P0-4b.0/4b.1 candidate seal·strict target, P0-4b.2 consumer/evidence binding, `candidate_required` no-fallback gate와 v1 SHA 호환성의 unit·PostgreSQL/API integration·Compose E2E 검증을 유지
+2. 코드 변경 Issue의 live producer를 열기 전에 P0-4c 운영 승인을 받아 non-root writer, credential/egress broker, revocation·cleanup E2E, 읽기 전용 candidate diff/review bundle의 수락 기준을 확정
+3. 인증·권한과 secret/sandbox 통제
+4. Issue Approval·외부 action accounting·scope의 OS 수준 집행
+5. P0-4c 승인 후 실제 Codex candidate writer/provider 경계; source apply는 별도 승인형 단계로 유지
+6. error fingerprint·stagnation·backoff·dead-letter를 포함한 루프 제어
+7. verifier WORM evidence·generation retention/GC와 TaskContract v1
+8. lease recovery·dependency·Wiki revision 무결성
+9. telemetry와 benchmark suite
+10. queue/HA와 backup/restore
+11. versioned API와 승인형 외부 tool 확장
 
 각 단계는 앞 단계의 제어와 측정 기반을 재사용한다. 새로운 자율 기능을 먼저 추가하고 나중에 guardrail을 붙이는 순서는 허용하지 않는다.

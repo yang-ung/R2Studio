@@ -9,6 +9,7 @@ import test, { after, before } from "node:test";
 import { hashAccessToken, type CompanyMembershipRole } from "../src/server/auth.js";
 import { createApp } from "../src/server/app.js";
 import { COMPANY_ID } from "../src/server/db.js";
+import { loadIssueExecutionContract } from "../src/server/issue-execution-contract.js";
 import {
   RunnerUnavailableError,
   UnavailableRunnerClient,
@@ -132,6 +133,7 @@ function executionContract(overrides: Partial<Record<string, unknown>> = {}): ob
   const base = {
     scope: { includePaths: ["."], excludePaths: [], summary: "이 Issue의 수락 조건과 관련된 workspace 파일만 변경한다." },
     allowedTools: ["filesystem", "git", "test"],
+    deliveryMode: "evidence_only",
     riskClass: "low",
     budget: { maxIterations: 8, maxRuntimeSeconds: 300, maxCostCents: 10_000, maxFailures: 3, maxExternalActions: 0 },
     stopConditions: { stopOnScopeViolation: true, stopOnSensitiveInput: true, stopOnApprovalRequired: true, stopOnVerifierConflict: true },
@@ -370,6 +372,22 @@ test("candidate verification provenance migration은 target·full pin·image dig
       "issue_verification_runs_resolved_target_evidence_check",
       "issue_verification_runs_verification_target_kind_check"
     ]);
+  } finally {
+    await pool.end();
+  }
+});
+
+test("execution contract delivery mode migration은 기존 snapshot digest를 바꾸지 않는 nullable 열을 설치한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  try {
+    const [migration, column, constraint] = await Promise.all([
+      pool.query<{ name: string }>("SELECT name FROM schema_migrations WHERE name = '015_execution_contract_delivery_mode.sql'"),
+      pool.query<{ columnName: string; isNullable: string; columnDefault: string | null }>("SELECT column_name AS \"columnName\", is_nullable AS \"isNullable\", column_default AS \"columnDefault\" FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'issue_execution_contracts' AND column_name = 'delivery_mode'"),
+      pool.query<{ conname: string }>("SELECT conname FROM pg_constraint WHERE conname = 'issue_execution_contracts_delivery_mode_check'")
+    ]);
+    assert.equal(migration.rowCount, 1);
+    assert.deepEqual(column.rows, [{ columnName: "delivery_mode", isNullable: "YES", columnDefault: null }]);
+    assert.deepEqual(constraint.rows, [{ conname: "issue_execution_contracts_delivery_mode_check" }]);
   } finally {
     await pool.end();
   }
@@ -734,6 +752,9 @@ test("Issue 계약 API는 실행 계약·criterion revision·dependency를 함�
     assert.equal(missingExecutionContract.status, 400);
     const malformedExecutionContract = await issueRequest("POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "잘못된 실행 계약", description: "정의되지 않은 tool은 실행 계약에서 거부되어야 합니다.", acceptanceCriteria: [workspaceCriterion()], executionContract: executionContract({ allowedTools: ["filesystem", "shell"] }) });
     assert.equal(malformedExecutionContract.status, 400);
+    const { deliveryMode: _deliveryMode, ...contractWithoutDeliveryMode } = executionContract() as Record<string, unknown>;
+    const missingDeliveryMode = await issueRequest("POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "산출 방식 없는 실행 계약", description: "새 Issue는 검토 진입 증거 정책을 명시해야 합니다.", acceptanceCriteria: [workspaceCriterion()], executionContract: contractWithoutDeliveryMode });
+    assert.equal(missingDeliveryMode.status, 400);
 
     const legacy = await request<{ id: string; statusVersion: number; criteriaRevision: number; executionContractRevision: number; executionReady: boolean }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "Legacy 수락 조건", description: "문자열 수락 조건도 실행 계약과 함께 저장합니다.", acceptanceCriteria: ["예전 기준도 조회되어야 한다"], priority: 3 });
     issueIds.push(legacy.id);
@@ -743,13 +764,15 @@ test("Issue 계약 API는 실행 계약·criterion revision·dependency를 함�
     const upgraded = await request<{ criteriaRevision: number; statusVersion: number }>(`/api/issues/${legacy.id}/acceptance-criteria`, "PUT", { expectedStatusVersion: legacy.statusVersion, acceptanceCriteria: [workspaceCriterion("report", "report.md")], comment: "legacy 계약을 registry verifier로 교체한다." });
     assert.equal(upgraded.criteriaRevision, 2);
     assert.equal(upgraded.statusVersion, 2);
-    const issues = await request<Array<{ id: string; acceptanceCriteria: string[]; criteriaRevision: number; executionContractRevision: number | null; executionReady: boolean; executionContract: { riskClass: string; budget: { maxIterations: number } } | null; criteria: Array<{ id: string; verifierKey: string | null; legacy: boolean }> }>>("/api/issues", "GET");
+    const issues = await request<Array<{ id: string; acceptanceCriteria: string[]; criteriaRevision: number; executionContractRevision: number | null; executionReady: boolean; executionContract: { riskClass: string; deliveryMode: string | null; formatVersion: number; budget: { maxIterations: number } } | null; criteria: Array<{ id: string; verifierKey: string | null; legacy: boolean }> }>>("/api/issues", "GET");
     const listedLegacy = issues.find((issue) => issue.id === legacy.id);
     assert.deepEqual(listedLegacy?.acceptanceCriteria, ["등록된 보고서 파일이 workspace 내부에 존재한다."]);
     assert.equal(listedLegacy?.criteriaRevision, 2);
     assert.equal(listedLegacy?.executionContractRevision, 1);
     assert.equal(listedLegacy?.executionReady, true);
     assert.equal(listedLegacy?.executionContract?.riskClass, "low");
+    assert.equal(listedLegacy?.executionContract?.deliveryMode, "evidence_only");
+    assert.equal(listedLegacy?.executionContract?.formatVersion, 2);
     assert.equal(listedLegacy?.executionContract?.budget.maxIterations, 8);
     assert.deepEqual(listedLegacy?.criteria, [{ id: "report", description: "등록된 보고서 파일이 workspace 내부에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "report.md" }, legacy: false }]);
 
@@ -759,8 +782,14 @@ test("Issue 계약 API는 실행 계약·criterion revision·dependency를 함�
     assert.equal(contractUpdated.executionReady, true);
     const staleContractUpdate = await fetch(`${apiBase}/api/issues/${legacy.id}/execution-contract`, { method: "PUT", headers: authenticatedHeaders(), body: JSON.stringify({ expectedStatusVersion: upgraded.statusVersion, executionContract: executionContract(), comment: "오래된 version은 거부된다." }) });
     assert.equal(staleContractUpdate.status, 409);
-    const contractHistory = await request<{ executionContracts: Array<{ executionContractRevision: number }>; comments: Array<{ bodyMarkdown: string }> }>(`/api/issues/${legacy.id}/activity`, "GET");
+    const { deliveryMode: _legacyDeliveryMode, ...historicalContract } = executionContract() as Record<string, unknown>;
+    await pool.query("UPDATE issue_execution_contracts SET delivery_mode = NULL, contract_sha256 = $1 WHERE issue_id = $2 AND execution_contract_revision = 1", [sha256(stableJson(historicalContract)), legacy.id]);
+    const loadedLegacySnapshot = await loadIssueExecutionContract(pool, legacy.id, 1);
+    assert.equal(loadedLegacySnapshot?.formatVersion, 1);
+    assert.equal(loadedLegacySnapshot?.contract.deliveryMode, "evidence_only");
+    const contractHistory = await request<{ executionContracts: Array<{ executionContractRevision: number; deliveryMode: string | null; formatVersion: number }>; comments: Array<{ bodyMarkdown: string }> }>(`/api/issues/${legacy.id}/activity`, "GET");
     assert.deepEqual(contractHistory.executionContracts.map((contract) => contract.executionContractRevision), [2, 1]);
+    assert.deepEqual(contractHistory.executionContracts.map((contract) => [contract.deliveryMode, contract.formatVersion]), [["evidence_only", 2], [null, 1]]);
     assert.equal(contractHistory.comments.some((comment) => comment.bodyMarkdown.includes("새 계약 revision")), true);
 
     const blocker = await request<{ id: string }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "차단 이슈", description: "후속 이슈가 시작되기 전에 완료되어야 합니다.", acceptanceCriteria: [workspaceCriterion("blocker", "blocker.md")], priority: 1 });
@@ -944,6 +973,32 @@ test("실행 계약 checkout gate는 Runtime 비용 전에 누락 계약과 도�
     const externalEvent = await pool.query<{ reasonCode: string }>("SELECT payload->>'reasonCode' AS \"reasonCode\" FROM activity_events WHERE issue_id = $1 AND event_type = 'issue.checkout.blocked' ORDER BY created_at DESC LIMIT 1", [externalBudget.id]);
     assert.equal(runtime.calls, 0);
     assert.equal(externalEvent.rows[0]?.reasonCode, "external_action_budget_unsupported");
+
+    await pool.query("UPDATE agents SET last_heartbeat_at = NULL, allowed_tools = $2 WHERE id = $1", [builderAgentId, JSON.stringify(["filesystem", "git", "test"])]);
+    const candidateRequired = await request<{ id: string }>("/api/issues", "POST", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: builderAgentId,
+      title: "candidate producer 없는 코드 변경 checkout",
+      description: "후보 변경본을 요구한 Issue는 provider가 없으면 Runtime보다 먼저 차단되어야 합니다.",
+      acceptanceCriteria: [workspaceCriterion()],
+      executionContract: executionContract({ allowedTools: ["filesystem"], deliveryMode: "candidate_required" }),
+      priority: 1
+    });
+    issueIds.push(candidateRequired.id);
+    assert.equal(await workerWithTestRunner(pool, runtime).tick(), 1);
+    const [candidateRequiredState, candidateRequiredRuns, candidateRequiredCheckpoint, candidateRequiredEvent] = await Promise.all([
+      pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [candidateRequired.id]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE issue_id = $1", [candidateRequired.id]),
+      pool.query<{ blockers: string[] }>("SELECT blockers FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1", [candidateRequired.id]),
+      pool.query<{ reasonCode: string }>("SELECT payload->>'reasonCode' AS \"reasonCode\" FROM activity_events WHERE issue_id = $1 AND event_type = 'issue.checkout.blocked' ORDER BY created_at DESC LIMIT 1", [candidateRequired.id])
+    ]);
+    assert.equal(runtime.calls, 0);
+    assert.deepEqual(candidateRequiredState.rows[0], { status: "blocked", statusVersion: 2 });
+    assert.equal(candidateRequiredRuns.rows[0]?.count, 0);
+    assert.deepEqual(candidateRequiredCheckpoint.rows[0]?.blockers, ["candidate_receipt_provider_unavailable"]);
+    assert.equal(candidateRequiredEvent.rows[0]?.reasonCode, "candidate_receipt_provider_unavailable");
   } finally {
     if (issueIds.length) await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = ANY($1::uuid[])", [issueIds]);
     if (issueIds.length) await pool.query("DELETE FROM issues WHERE id = ANY($1::uuid[])", [issueIds]);
@@ -1223,7 +1278,7 @@ test("trusted candidate receipt은 Builder·Reviewer의 exact full pin/image evi
       title: "Trusted candidate receipt evidence",
       description: "Runtime 결과가 아닌 내부 provider receipt만 candidate verification target으로 사용한다.",
       acceptanceCriteria: [workspaceCriterion("report", "report.md")],
-      executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 4, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 2, maxExternalActions: 0 } }),
+      executionContract: executionContract({ allowedTools: ["filesystem"], deliveryMode: "candidate_required", budget: { maxIterations: 4, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 2, maxExternalActions: 0 } }),
       priority: 1
     });
     issueIds.push(issue.id);
@@ -1231,11 +1286,12 @@ test("trusted candidate receipt은 Builder·Reviewer의 exact full pin/image evi
     assert.equal(await workerWithTestRunner(pool, runtime, runner, validProvider).tick(), 1);
     const builderState = await pool.query<{ status: string }>("SELECT status::text AS status FROM issues WHERE id = $1", [issue.id]);
     const builderEvidence = await pool.query<{
+      id: string;
       heartbeatRunId: string | null;
       targetKind: string | null;
       candidateProvenance: { pin: CandidateGenerationPin; verifierImageDigest: string } | null;
       verifierImageDigest: string | null;
-    }>("SELECT heartbeat_run_id AS \"heartbeatRunId\", verification_target_kind AS \"targetKind\", candidate_provenance AS \"candidateProvenance\", verifier_image_digest AS \"verifierImageDigest\" FROM issue_verification_runs WHERE issue_id = $1 AND source = 'worker'", [issue.id]);
+    }>("SELECT id, heartbeat_run_id AS \"heartbeatRunId\", verification_target_kind AS \"targetKind\", candidate_provenance AS \"candidateProvenance\", verifier_image_digest AS \"verifierImageDigest\" FROM issue_verification_runs WHERE issue_id = $1 AND source = 'worker'", [issue.id]);
     assert.equal(builderState.rows[0]?.status, "in_review");
     assert.equal(receiptRequests.length, 1);
     assert.deepEqual(receiptRequests[0]?.scope, { includePaths: ["."], excludePaths: [] });
@@ -1304,11 +1360,27 @@ test("trusted candidate receipt은 Builder·Reviewer의 exact full pin/image evi
 
     const reviewState = await pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [issue.id]);
     const reviewStatusVersion = reviewState.rows[0]?.statusVersion;
+    const builderEvidenceId = builderEvidence.rows[0]?.id;
     const reviewerEvidenceId = reviewerEvidence.rows[0]?.id;
     assert.equal(reviewState.rows[0]?.status, "in_review");
     assert.ok(reviewStatusVersion);
     assert.ok(reviewerEvidenceId);
-    if (!reviewStatusVersion || !reviewerEvidenceId) throw new Error("candidate review source와 Reviewer evidence ID가 필요합니다.");
+    if (!reviewStatusVersion || !builderEvidenceId || !reviewerEvidenceId) throw new Error("candidate review source와 Builder/Reviewer evidence ID가 필요합니다.");
+
+    await pool.query(
+      "UPDATE issue_verification_runs SET verification_target_kind = 'stage_pin', candidate_provenance = NULL WHERE id = $1",
+      [builderEvidenceId]
+    );
+    const stageDowngradeApproval = await fetch(`${apiBase}/api/issues/${issue.id}/review`, {
+      method: "POST",
+      headers: authenticatedHeaders(),
+      body: JSON.stringify({ decision: "approve", expectedStatusVersion: reviewStatusVersion, comment: "candidate_required 계약의 stage source는 승인할 수 없다." })
+    });
+    assert.equal(stageDowngradeApproval.status, 409);
+    await pool.query(
+      "UPDATE issue_verification_runs SET verification_target_kind = 'candidate', candidate_provenance = $1::jsonb WHERE id = $2",
+      [JSON.stringify(builderEvidence.rows[0]?.candidateProvenance), builderEvidenceId]
+    );
 
     const tamperedImageDigest = "d".repeat(64);
     await pool.query(
@@ -1358,7 +1430,7 @@ test("trusted candidate receipt은 Builder·Reviewer의 exact full pin/image evi
       title: "Mismatched candidate receipt binding",
       description: "다른 Issue binding을 가진 receipt는 verifier 실행 전에 fail-closed 해야 한다.",
       acceptanceCriteria: [workspaceCriterion("report", "report.md")],
-      executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 4, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 2, maxExternalActions: 0 } }),
+      executionContract: executionContract({ allowedTools: ["filesystem"], deliveryMode: "candidate_required", budget: { maxIterations: 4, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 2, maxExternalActions: 0 } }),
       priority: 1
     });
     issueIds.push(invalidIssue.id);
@@ -1376,6 +1448,40 @@ test("trusted candidate receipt은 Builder·Reviewer의 exact full pin/image evi
     assert.equal(invalidState.rows[0]?.status, "blocked");
     assert.equal(invalidEvidence.rows[0]?.count, 0);
     assert.equal(invalidHeartbeat.rows[0]?.status, "failed");
+    assert.equal(candidateTargets.length, 2);
+
+    const missingReceiptIssue = await request<{ id: string }>("/api/issues", "POST", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: builderAgentId,
+      title: "Missing candidate receipt",
+      description: "candidate_required Issue는 provider가 receipt를 내지 않으면 stage fallback으로 완료될 수 없다.",
+      acceptanceCriteria: [workspaceCriterion("report", "report.md")],
+      executionContract: executionContract({ allowedTools: ["filesystem"], deliveryMode: "candidate_required", budget: { maxIterations: 4, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 2, maxExternalActions: 0 } }),
+      priority: 1
+    });
+    issueIds.push(missingReceiptIssue.id);
+    await pool.query("UPDATE agents SET last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
+    const noReceiptProvider: TrustedCandidateReceiptProvider = {
+      async resolveBuilderCandidateReceipt() {
+        return null;
+      }
+    };
+    assert.equal(await workerWithTestRunner(pool, runtime, runner, noReceiptProvider).tick(), 1);
+    const [missingReceiptState, missingReceiptEvidence, missingReceiptHeartbeat, missingReceiptCheckpoint, missingReceiptEvent] = await Promise.all([
+      pool.query<{ status: string }>("SELECT status::text AS status FROM issues WHERE id = $1", [missingReceiptIssue.id]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM issue_verification_runs WHERE issue_id = $1", [missingReceiptIssue.id]),
+      pool.query<{ status: string; errorMessage: string | null }>("SELECT status, error_message AS \"errorMessage\" FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 1", [missingReceiptIssue.id]),
+      pool.query<{ blockers: string[] }>("SELECT blockers FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1", [missingReceiptIssue.id]),
+      pool.query<{ completionBlockerCode: string | null }>("SELECT payload->>'completionBlockerCode' AS \"completionBlockerCode\" FROM activity_events WHERE issue_id = $1 AND event_type = 'issue.heartbeat.updated' ORDER BY created_at DESC LIMIT 1", [missingReceiptIssue.id])
+    ]);
+    assert.equal(missingReceiptState.rows[0]?.status, "blocked");
+    assert.equal(missingReceiptEvidence.rows[0]?.count, 0);
+    assert.equal(missingReceiptHeartbeat.rows[0]?.status, "failed");
+    assert.equal(missingReceiptHeartbeat.rows[0]?.errorMessage, "candidate_required Issue에 sealed candidate receipt가 없습니다.");
+    assert.deepEqual(missingReceiptCheckpoint.rows[0]?.blockers, ["candidate_receipt_missing"]);
+    assert.equal(missingReceiptEvent.rows[0]?.completionBlockerCode, "candidate_receipt_missing");
     assert.equal(candidateTargets.length, 2);
   } finally {
     if (issueIds.length) {

@@ -243,10 +243,12 @@ export async function pinIssueReviewSource(client: pg.PoolClient, input: {
   const criteriaRevision = issue?.criteriaRevision;
   if (!criteriaRevision || !issue?.executionContractRevision) throw new Error("in_review Issue의 criteria 또는 execution contract revision을 찾지 못했습니다.");
   let executionContractDigest: string;
+  let candidateRequired = false;
   try {
     const contract = await loadIssueExecutionContract(client, input.issueId, issue.executionContractRevision);
     if (!contract) throw new Error("Issue execution contract snapshot을 찾지 못했습니다.");
     executionContractDigest = contract.digest;
+    candidateRequired = contract.contract.deliveryMode === "candidate_required";
   } catch (error: unknown) {
     throw new Error(`in_review Issue execution contract을 검증하지 못했습니다: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -265,6 +267,7 @@ export async function pinIssueReviewSource(client: pg.PoolClient, input: {
     || !source
     || sourceRun.executionContractRevision !== issue.executionContractRevision
     || sourceRun.executionContractDigest !== executionContractDigest
+    || (candidateRequired && source.target.kind !== "candidate")
     || !(await isStoredRunCompletePassing(client, criteria, sourceRun))
   ) {
     throw new Error("in_review Issue에 pin할 완전한 Builder verifier provenance evidence가 없습니다.");
@@ -302,6 +305,14 @@ export async function loadPinnedReviewSource(
 ): Promise<PinnedReviewSource | undefined> {
   const criteria = await loadIssueCriteria(client, input.issueId, input.criteriaRevision);
   if (criteria.length === 0) return undefined;
+  let candidateRequired = false;
+  try {
+    const contract = await loadIssueExecutionContract(client, input.issueId, input.executionContractRevision);
+    if (!contract || contract.digest !== input.executionContractDigest) return undefined;
+    candidateRequired = contract.contract.deliveryMode === "candidate_required";
+  } catch {
+    return undefined;
+  }
   const result = await client.query<VerificationRunRow>(
     `SELECT ${verificationRunSelectColumns}
      FROM issue_verification_runs
@@ -311,7 +322,7 @@ export async function loadPinnedReviewSource(
   );
   const run = result.rows[0];
   const source = run ? pinnedReviewSourceFromRun(run) : undefined;
-  if (!run || !source || !(await isStoredRunCompletePassing(client, criteria, run))) return undefined;
+  if (!run || !source || (candidateRequired && source.target.kind !== "candidate") || !(await isStoredRunCompletePassing(client, criteria, run))) return undefined;
   return source;
 }
 
@@ -336,10 +347,12 @@ export async function hasCurrentPinnedReviewerVerificationBatch(client: Queryabl
   const current = issue.rows[0];
   if (!current?.executionContractRevision || !current.reviewSourceVerificationRunId) return false;
   let executionContractDigest: string;
+  let candidateRequired = false;
   try {
     const contract = await loadIssueExecutionContract(client, issueId, current.executionContractRevision);
     if (!contract) return false;
     executionContractDigest = contract.digest;
+    candidateRequired = contract.contract.deliveryMode === "candidate_required";
   } catch {
     // 승인 경로는 저장된 snapshot을 다시 해시할 수 없으면 evidence를 신뢰하지 않는다.
     return false;
@@ -351,7 +364,7 @@ export async function hasCurrentPinnedReviewerVerificationBatch(client: Queryabl
     executionContractRevision: current.executionContractRevision,
     executionContractDigest
   });
-  if (!source) return false;
+  if (!source || (candidateRequired && source.target.kind !== "candidate")) return false;
   const criteria = await loadIssueCriteria(client, issueId, current.criteriaRevision);
   const sourceGeneration = generationPinFromTarget(source.target);
   const sourceCandidateProvenance = source.target.kind === "candidate"

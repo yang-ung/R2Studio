@@ -38,7 +38,7 @@ Company
 | `projects` | logical workspace와 Goal 연결 | 회사 내 slug 고유, `{workspace_root_key, workspace_relative_path}`는 함께 설정 |
 | `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, 비어 있지 않은 호환용 문자열 배열, `criteria_revision`, nullable `execution_contract_revision`, priority 1–5, `status_version` CAS, nullable `review_source_verification_run_id` |
 | `issue_acceptance_criteria` | Issue 수락 조건의 revision별 권위 계약 | `(issue, revision, criterion_id)`와 position 고유; legacy row는 verifier가 없어 PASS 불가 |
-| `issue_execution_contracts` | Issue 실행 범위·도구·위험·예산·중단·복구·이관의 revision snapshot | `(issue, execution_contract_revision)` PK, 정규화한 계약의 SHA-256 digest 보존; API는 기존 row를 수정하지 않고 새 revision만 insert |
+| `issue_execution_contracts` | Issue 실행 범위·도구·완료 산출 방식·위험·예산·중단·복구·이관의 revision snapshot | `(issue, execution_contract_revision)` PK, 정규화한 계약의 SHA-256 digest 보존; v2 row는 `delivery_mode`를 기록하고 API는 기존 row를 수정하지 않고 새 revision만 insert |
 | `issue_verification_runs` | 한 revision 전체를 평가한 Builder/Reviewer batch | criterion/실행 계약 revision과 digest, registry/workspace fingerprint, original logical workspace, generation ID/content SHA-256/stage format, resolved target kind, candidate full pin+image provenance, 환경 fingerprint, artifact manifest, outcome을 함께 저장 |
 | `issue_verification_results` | batch 안의 criterion별 고정 verifier 결과 | batch당 criterion 하나, 현재 revision criterion FK, outcome/exit code/duration/output·artifact hash 저장 |
 | `issue_dependencies` | Issue blocker 그래프 | 자기 참조 금지, pair 고유; cycle은 아직 DB에서 차단하지 않음 |
@@ -77,14 +77,17 @@ Issue 상태 갱신은 `status_version`과 현재 `status`를 WHERE 조건으로
 
 - scope JSON (`includePaths`, `excludePaths`, `summary`)
 - Agent에 전달할 `allowed_tools`, `risk_class`
+- v2의 `delivery_mode` (`evidence_only | candidate_required`)
 - iteration, runtime, cost, failure, external-action 상한
 - 고정 stop condition object
 - rollback strategy와 지침, escalation owner
 - 순서가 정규화된 계약 JSON의 SHA-256 digest와 생성 시각
 
+`015_execution_contract_delivery_mode.sql` 이전 snapshot은 `delivery_mode = NULL`로 남는다. migration은 기존 row, heartbeat, verification evidence의 SHA-256을 다시 쓰지 않는다. loader는 이 row를 **v1 canonical form(산출 방식 필드 제외)** 으로 hash 검증한 뒤 실행 동작에서만 `evidence_only`로 처리한다. API/UI는 이를 명시적 `evidence_only`가 아니라 `deliveryMode: null`, `formatVersion: 1`인 “후보 요구 미기록”으로 표시한다. 새 API 생성·갱신 snapshot은 v2이며 non-null mode가 digest에 포함된다.
+
 API 경로는 append-only revision 모델을 사용한다. 즉 새 계약은 과거 snapshot을 갱신하지 않고 `(issue_id, revision)` 새 row를 insert하고 `issues.execution_contract_revision`을 이동시킨다. 다만 DB에는 row `UPDATE`/`DELETE`를 직접 금지하는 trigger나 RLS가 아직 없으므로, 직접 DB 쓰기가 가능한 운영자는 이 audit 성질을 훼손할 수 있다. `approve` 경로는 현재 snapshot을 다시 canonical hash로 검증해 digest 없는 단순 변조는 거부하지만, DB write 권한 분리를 대체하지는 않는다.
 
-Worker는 Runtime을 호출하기 전에 현재 계약의 SHA-256을 재계산해 검증하고, 담당 Agent 정책과의 도구 부분집합, Agent 월 예산, 같은 Issue·계약 revision의 Reviewer가 아닌 run/실패/예약 비용 합계를 확인한다. `high` risk, `web` 도구와 `maxExternalActions: 0`의 조합, `maxExternalActions > 0`, 계약 누락 또는 무결성 오류, 필요한 `RunnerClient` URL/token 부재 또는 인증된 runner health의 `ready`/`verification_batch` capability 부재는 checkout을 즉시 `blocked`로 끝낸다. 이 preflight에는 `heartbeat_runs` row를 만들지 않지만, checkpoint와 `issue.checkout.blocked` activity/audit event를 남긴다. 통과한 run과 verifier batch는 모두 계약 revision/digest를 외래 키와 함께 저장한다.
+Worker는 Runtime을 호출하기 전에 현재 계약의 SHA-256을 재계산해 검증하고, 담당 Agent 정책과의 도구 부분집합, Agent 월 예산, 같은 Issue·계약 revision의 Reviewer가 아닌 run/실패/예약 비용 합계를 확인한다. `candidate_required`인데 Worker에 trusted candidate receipt provider가 없으면 `candidate_receipt_provider_unavailable`으로 heartbeat run·lease·비용 예약·Runtime 호출 없이 checkout을 `blocked`로 끝낸다. provider가 연결되어도 완료 후보에서 현재 Issue/run/계약/workspace/scope에 결속된 sealed receipt가 없으면 `candidate_receipt_missing`으로 `blocked`이며 current-stage fallback은 없다. `high` risk, `web` 도구와 `maxExternalActions: 0`의 조합, `maxExternalActions > 0`, 계약 누락 또는 무결성 오류, 필요한 `RunnerClient` URL/token 부재 또는 인증된 runner health의 `ready`/`verification_batch` capability 부재도 checkout을 즉시 `blocked`로 끝낸다. `evidence_only`와 v1 legacy snapshot만 receipt 부재에서 current-stage branch를 사용할 수 있다. 이 preflight에는 `heartbeat_runs` row를 만들지 않지만, checkpoint와 `issue.checkout.blocked` activity/audit event를 남긴다. 통과한 run과 verifier batch는 모두 계약 revision/digest를 외래 키와 함께 저장한다.
 
 계약의 `scope`와 stop condition은 현재 형식 검증 후 prompt에 전달·기록되는 값일 뿐이다. 파일시스템 경계나 경로별 sandbox가 아니며, 실제 변경 path·scope 위반·stop condition 신호를 DB나 Worker가 감시하지 않는다. `maxExternalActions`도 호출 단위 계수·승인 기록이 구현될 때까지 0이 아닌 값이면 실행을 막는 fail-closed 스위치다. `web`은 네트워크 접근을 열 수 있어 action accounting이 없는 현재 구현에서는 0 예산과도 양립하지 않는다.
 
@@ -132,12 +135,15 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 
 `014_candidate_verification_provenance.sql`은 `issue_verification_runs`에 nullable `verification_target_kind`, `candidate_provenance`, `verifier_image_digest`를 additive하게 추가한다. 새 resolved target은 stage pin 또는 candidate여야 하며 image digest는 64자리 lowercase SHA-256이다. candidate JSONB는 top-level `pin`과 `verifierImageDigest`만 허용하고 별도 image column·Issue/계약·generic generation/workspace/fingerprint와 CHECK로 결속된다. Builder worker row는 candidate producer heartbeat도 같아야 한다. Reviewer는 자신만의 heartbeat로 Builder candidate를 재현하므로 그 heartbeat equality는 source worker row에만 적용한다. migration은 기존 row를 추측해 backfill하지 않는다. 그러므로 기존 run은 unresolved evidence이며 review source load와 approve lookup에서 fail-closed한다. 파일 단위 transaction 안에서 CHECK를 검증하고 non-concurrent lookup/unique index도 같은 transaction으로 만든다. 실패 시 migration runner가 해당 파일의 DDL을 rollback한다.
 
+`015_execution_contract_delivery_mode.sql`은 `issue_execution_contracts.delivery_mode`를 nullable additive column과 `NULL | evidence_only | candidate_required` CHECK로 추가한다. `NULL`은 migration 이전 v1 snapshot의 표식이며, default/backfill을 넣지 않아 기존 contract SHA-256과 이를 참조하는 heartbeat·verification evidence를 보존한다. application loader는 `NULL` row를 v1 canonical serialization으로만 검증하고, 새 v2 row는 mode를 포함한 canonical serialization으로 검증한다. DB CHECK만으로 새 row의 non-null mode를 강제하지 않고 API input/insert 경로가 이를 강제한다.
+
 ## 알려진 데이터 위험
 
 - dependency cycle 검사가 없다.
 - dependency를 `in_review` 또는 `done` Issue에 추가하는 정책과 cycle 검사가 아직 없다.
 - Runtime 실행 중 checkout lease 또는 계약 revision이 바뀌면 heartbeat는 `superseded`로 남기지만, 그 Runtime의 checkpoint·산출물·verifier 결과는 현재 Issue 상태에 저장하지 않는다. 실행 시작 뒤 계약을 바꿔도 이미 수행된 모델 호출을 취소하거나 격리하지는 못한다.
 - scope는 prompt 값일 뿐 OS/filesystem sandbox가 아니다. Agent가 실행 workspace 밖을 읽거나 쓰지 못하게 하는 경계, 변경 path의 독립 검증, 읽기 전용 verifier workspace는 아직 없다.
+- `candidate_required`는 후보 receipt가 없는 완료 요청을 막지만 live candidate producer/provider는 기본 Worker·bundled runner에 연결되어 있지 않다. public API/UI에는 candidate full pin·manifest 또는 파일 diff를 열람·승인하는 bundle이 없고 source apply도 구현되지 않았다.
 - 실행 계약의 `allowed_tools`는 Worker가 Runtime에 전달하는 정책 목록이다. API 인증/RBAC와 logical workspace selection, command verifier의 Docker job boundary는 적용됐지만, adapter 수준의 도구 권한, credential 분리, 모든 Runtime의 physical runner isolation이 없으므로 적대적 Runtime을 차단하는 완전한 보안 경계가 아니다.
 - `maxExternalActions`는 0보다 크면 fail-closed 하고, `web` 도구도 0 예산에서 네트워크를 열 수 있어 현재 checkout할 수 없다. action별 idempotency key·승인 범위·실제 action count·실제 공급자 비용 정산은 없다. iteration/failure/reserved-cost 집계는 같은 Issue·계약 revision의 Reviewer가 아닌 Agent run을 합산하지만 새 계약 revision은 누적 한도를 새로 시작한다.
 - verifier registry의 고정 command는 Worker가 아니라 bundled runner가 선택한 sanitized generation에서 실행된다. raw source는 trusted persistent stager만 읽고 runner는 read-only stage를 받으며 Worker에는 source mount가 없다. stage는 자동 동기화되지 않지만 새 generation은 atomic pointer publish로 current가 된다. Builder가 source/current pointer freshness를 전후 확인하므로 포함된 sanitized tree 변경은 Builder PASS가 아니라 fail-closed batch 오류가 되며 운영자가 재publish해야 한다. Reviewer는 원래 Builder workspace와 generation을 pin했으므로 이후 raw source 변경이 Reviewer evidence를 바꾸지는 않는다. command criterion은 workspace package script가 아니라 image-owned harness의 disposable Docker job에서 실행되고, job은 selected generation subpath 하나만 read-only로 mount한 non-root·network-none boundary다. `npm.typecheck.v1`과 `npm.build.v1`은 fixed profile config/suite를 사용하고, `npm.test.v1`은 profile suite 뒤 candidate test corpus를 실행한다. profile은 candidate config 우회를 줄이지만 test assertion strength·제품 coverage·job image provenance를 독립 보증하지 않는다. source path의 concurrent symlink replacement TOCTOU는 descriptor-based no-follow traversal 전까지 남으므로 raw source는 publish 중 mutation하지 않는 operator-owned tree여야 한다. WORM evidence, VM backend, per-agent volume, credential/egress broker, Docker-socket supervisor와 control-plane build context의 TCB 분리는 아직 구현되지 않았다.

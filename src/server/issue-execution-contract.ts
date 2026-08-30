@@ -5,6 +5,8 @@ import { z } from "zod";
 
 export const executionToolValues = ["filesystem", "git", "test", "web"] as const;
 export type ExecutionTool = (typeof executionToolValues)[number];
+export const executionDeliveryModeValues = ["evidence_only", "candidate_required"] as const;
+export type ExecutionDeliveryMode = (typeof executionDeliveryModeValues)[number];
 
 const workspaceRelativePathSchema = z.string().trim().min(1).max(500).superRefine((value, context) => {
   const segments = value.split("/");
@@ -16,7 +18,7 @@ const workspaceRelativePathSchema = z.string().trim().min(1).max(500).superRefin
 const uniqueValues = (values: readonly string[]): boolean => new Set(values).size === values.length;
 const isSameOrDescendant = (candidate: string, parent: string): boolean => parent === "." || candidate === parent || candidate.startsWith(`${parent}/`);
 
-export const executionContractInputSchema = z.object({
+const executionContractBaseSchema = z.object({
   scope: z.object({
     includePaths: z.array(workspaceRelativePathSchema).min(1).max(40),
     excludePaths: z.array(workspaceRelativePathSchema).max(40).default([]),
@@ -42,7 +44,11 @@ export const executionContractInputSchema = z.object({
     instructions: z.string().trim().min(3).max(5_000)
   }).strict(),
   escalationOwner: z.string().trim().min(3).max(180)
-}).strict().superRefine((contract, context) => {
+}).strict();
+
+type ExecutionContractBase = z.output<typeof executionContractBaseSchema>;
+
+function validateExecutionContract(contract: ExecutionContractBase, context: z.RefinementCtx): void {
   if (!uniqueValues(contract.scope.includePaths)) context.addIssue({ code: "custom", path: ["scope", "includePaths"], message: "scope includePaths에 중복 경로가 있습니다." });
   if (!uniqueValues(contract.scope.excludePaths)) context.addIssue({ code: "custom", path: ["scope", "excludePaths"], message: "scope excludePaths에 중복 경로가 있습니다." });
   if (!uniqueValues(contract.allowedTools)) context.addIssue({ code: "custom", path: ["allowedTools"], message: "allowedTools에 중복 도구가 있습니다." });
@@ -53,14 +59,23 @@ export const executionContractInputSchema = z.object({
       break;
     }
   }
-});
+}
+
+/** deliveryMode가 없던 snapshot은 migration 뒤에도 원래 SHA-256으로 읽어야 한다. */
+const legacyExecutionContractInputSchema = executionContractBaseSchema.superRefine(validateExecutionContract);
+
+export const executionContractInputSchema = executionContractBaseSchema.extend({
+  deliveryMode: z.enum(executionDeliveryModeValues)
+}).superRefine(validateExecutionContract);
 
 export type ExecutionContract = z.output<typeof executionContractInputSchema>;
+type LegacyExecutionContract = z.output<typeof legacyExecutionContractInputSchema>;
 
 export interface StoredExecutionContract {
   revision: number;
   digest: string;
   contract: ExecutionContract;
+  formatVersion: 1 | 2;
   createdAt: Date;
 }
 
@@ -80,12 +95,21 @@ interface ContractRow {
   rollbackStrategy: unknown;
   rollbackInstructions: unknown;
   escalationOwner: unknown;
+  deliveryMode: unknown;
   digest: string;
   createdAt: Date;
 }
 
 export function executionContractDigest(contract: ExecutionContract): string {
   return sha256(stableJson(normalizeExecutionContract(contract)));
+}
+
+/**
+ * 기존 DB snapshot의 무결성 검증 전용이다. 새 계약을 이 형식으로 저장하면 delivery
+ * mode가 digest에서 빠져 산출물 정책이 약화될 수 있으므로 insert 경로에서는 사용하지 않는다.
+ */
+function legacyExecutionContractDigest(contract: LegacyExecutionContract): string {
+  return sha256(stableJson(normalizeLegacyExecutionContract(contract)));
 }
 
 export function executionContractForResponse(contract: ExecutionContract): ExecutionContract {
@@ -99,14 +123,14 @@ export async function loadIssueExecutionContract(client: Queryable, issueId: str
             max_iterations AS "maxIterations", max_runtime_seconds AS "maxRuntimeSeconds", max_cost_cents AS "maxCostCents",
             max_failures AS "maxFailures", max_external_actions AS "maxExternalActions", stop_conditions AS "stopConditions",
             rollback_strategy AS "rollbackStrategy", rollback_instructions AS "rollbackInstructions", escalation_owner AS "escalationOwner",
-            contract_sha256 AS "digest", created_at AS "createdAt"
+            delivery_mode AS "deliveryMode", contract_sha256 AS "digest", created_at AS "createdAt"
      FROM issue_execution_contracts
      WHERE issue_id = $1 AND execution_contract_revision = $2`,
     [issueId, revision]
   );
   const row = result.rows[0];
   if (!row) return undefined;
-  const parsed = executionContractInputSchema.safeParse({
+  const baseContract = {
     scope: row.scope,
     allowedTools: row.allowedTools,
     riskClass: row.riskClass,
@@ -120,10 +144,23 @@ export async function loadIssueExecutionContract(client: Queryable, issueId: str
     stopConditions: row.stopConditions,
     rollbackPlan: { strategy: row.rollbackStrategy, instructions: row.rollbackInstructions },
     escalationOwner: row.escalationOwner
-  });
+  };
+  if (row.deliveryMode === null) {
+    const parsed = legacyExecutionContractInputSchema.safeParse(baseContract);
+    if (!parsed.success) throw new Error(`Issue 실행 계약 ${issueId}/${revision}이 저장 형식과 맞지 않습니다: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`);
+    if (legacyExecutionContractDigest(parsed.data) !== row.digest) throw new Error(`Issue 실행 계약 ${issueId}/${revision}의 SHA-256 무결성이 일치하지 않습니다.`);
+    return {
+      revision: row.revision,
+      digest: row.digest,
+      contract: { ...parsed.data, deliveryMode: "evidence_only" },
+      formatVersion: 1,
+      createdAt: row.createdAt
+    };
+  }
+  const parsed = executionContractInputSchema.safeParse({ ...baseContract, deliveryMode: row.deliveryMode });
   if (!parsed.success) throw new Error(`Issue 실행 계약 ${issueId}/${revision}이 저장 형식과 맞지 않습니다: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`);
   if (executionContractDigest(parsed.data) !== row.digest) throw new Error(`Issue 실행 계약 ${issueId}/${revision}의 SHA-256 무결성이 일치하지 않습니다.`);
-  return { revision: row.revision, digest: row.digest, contract: parsed.data, createdAt: row.createdAt };
+  return { revision: row.revision, digest: row.digest, contract: parsed.data, formatVersion: 2, createdAt: row.createdAt };
 }
 
 export async function insertIssueExecutionContract(client: pg.PoolClient, input: { issueId: string; revision: number; contract: ExecutionContract }): Promise<StoredExecutionContract> {
@@ -132,8 +169,8 @@ export async function insertIssueExecutionContract(client: pg.PoolClient, input:
     `INSERT INTO issue_execution_contracts (
        issue_id, execution_contract_revision, scope, allowed_tools, risk_class,
        max_iterations, max_runtime_seconds, max_cost_cents, max_failures, max_external_actions,
-       stop_conditions, rollback_strategy, rollback_instructions, escalation_owner, contract_sha256
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+       stop_conditions, rollback_strategy, rollback_instructions, escalation_owner, delivery_mode, contract_sha256
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
      RETURNING created_at AS "createdAt"`,
     [
       input.issueId,
@@ -150,15 +187,28 @@ export async function insertIssueExecutionContract(client: pg.PoolClient, input:
       input.contract.rollbackPlan.strategy,
       input.contract.rollbackPlan.instructions,
       input.contract.escalationOwner,
+      input.contract.deliveryMode,
       digest
     ]
   );
   const createdAt = inserted.rows[0]?.createdAt;
   if (!createdAt) throw new Error("Issue 실행 계약 snapshot을 저장하지 못했습니다.");
-  return { revision: input.revision, digest, contract: input.contract, createdAt };
+  return { revision: input.revision, digest, contract: input.contract, formatVersion: 2, createdAt };
 }
 
 function normalizeExecutionContract(contract: ExecutionContract): ExecutionContract {
+  return {
+    ...contract,
+    scope: {
+      ...contract.scope,
+      includePaths: [...contract.scope.includePaths].sort(),
+      excludePaths: [...contract.scope.excludePaths].sort()
+    },
+    allowedTools: [...contract.allowedTools].sort() as ExecutionTool[]
+  };
+}
+
+function normalizeLegacyExecutionContract(contract: LegacyExecutionContract): LegacyExecutionContract {
   return {
     ...contract,
     scope: {
