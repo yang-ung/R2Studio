@@ -1991,6 +1991,68 @@ test("만료된 Issue lease의 Runtime 오류는 현재 상태를 덮지 않고 
   }
 });
 
+test("실행 중인 Issue는 같은 run·계약·agent lock이 유지될 때만 lease를 갱신한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const priorAgents = await snapshotAgents(pool);
+  let issueId: string | undefined;
+  class LeaseRenewingRuntime implements LlmRuntime {
+    public leaseExtended = false;
+
+    public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
+      const issue = input.task as { id: string };
+      await pool.query("UPDATE issues SET execution_lock_expires_at = now() + interval '1 second' WHERE id = $1", [issue.id]);
+      await pool.query("UPDATE agent_execution_locks SET expires_at = now() + interval '1 second' WHERE agent_id = $1", [builderAgentId]);
+      await new Promise<void>((resolve) => setTimeout(resolve, 800));
+      const renewed = await pool.query<{ issueRemaining: number; agentRemaining: number }>(
+        `SELECT EXTRACT(EPOCH FROM i.execution_lock_expires_at - now())::double precision AS "issueRemaining",
+                EXTRACT(EPOCH FROM lock.expires_at - now())::double precision AS "agentRemaining"
+           FROM issues i
+           JOIN agent_execution_locks lock ON lock.agent_id = $2
+          WHERE i.id = $1`,
+        [issue.id, builderAgentId]
+      );
+      this.leaseExtended = (renewed.rows[0]?.issueRemaining ?? 0) > 300 && (renewed.rows[0]?.agentRemaining ?? 0) > 300;
+      return {
+        summary: "장기 실행 중 lease 갱신을 확인했습니다.",
+        taskPatch: { status: "in_progress", nextAction: "수락 기준 검증 전에는 현재 Issue를 계속 진행합니다." },
+        checkpoint: { artifacts: [], verification: [], blockers: [], nextAction: "lease 갱신 후 다음 작업을 계속합니다." }
+      };
+    }
+  }
+  try {
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await activateAgentForWorker(pool, builderAgentId, ["filesystem"]);
+    const issue = await request<{ id: string }>("/api/issues", "POST", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: builderAgentId,
+      title: "장기 Issue lease 갱신",
+      description: "실행 중인 동일 claim만 Issue와 Agent lock을 함께 연장해야 합니다.",
+      acceptanceCriteria: [workspaceCriterion()],
+      executionContract: executionContract({ allowedTools: ["filesystem"] }),
+      priority: 1
+    });
+    issueId = issue.id;
+    const runtime = new LeaseRenewingRuntime();
+    assert.equal(await workerWithTestRunner(pool, runtime).tick(), 1);
+    const [state, heartbeat] = await Promise.all([
+      pool.query<{ status: string; lockId: string | null }>("SELECT status::text AS status, execution_lock_id AS \"lockId\" FROM issues WHERE id = $1", [issueId]),
+      pool.query<{ status: string }>("SELECT status FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 1", [issueId])
+    ]);
+    assert.equal(runtime.leaseExtended, true);
+    assert.deepEqual(state.rows[0], { status: "in_progress", lockId: null });
+    assert.equal(heartbeat.rows[0]?.status, "succeeded");
+  } finally {
+    if (issueId) {
+      await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = $1", [issueId]);
+      await pool.query("DELETE FROM issues WHERE id = $1", [issueId]);
+    }
+    await restoreAgents(pool, priorAgents);
+    await pool.end();
+  }
+});
+
 test("운영자 취소는 실행 중 Issue lease를 무효화하고 늦은 Runtime 결과를 superseded로 격리한다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const priorAgents = await snapshotAgents(pool);

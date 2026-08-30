@@ -99,19 +99,23 @@ interface CheckoutBlocked {
 
 interface IssueExecutionClaim {
   kind: "claimed";
+  agentId: string;
   issue: IssueRow;
   criteria: IssueCriterionContract[];
   contract: StoredExecutionContract;
   runId: string;
+  leaseSeconds: number;
   executionAgent: AgentRow;
 }
 
 interface ReviewExecutionClaim {
   kind: "claimed";
+  agentId: string;
   issue: IssueRow;
   criteria: IssueCriterionContract[];
   contract: StoredExecutionContract;
   runId: string;
+  leaseSeconds: number;
   reviewSource: PinnedReviewSource;
 }
 
@@ -313,7 +317,7 @@ export class CompanyWorker {
     try {
       const work = this.issueWork(issue, criteria, contract.contract);
       const context = await this.loadRuntimeContext(agent, executionAgent, work, "issue", issue.id);
-      const result = redactRuntimeResult(await this.runIssueRuntimeWithCancellationWatch(claim, context.runtime, { prompt: context.prompt, agent: executionAgent, task: work, wiki: context.wiki, skills: context.skills }));
+      const result = redactRuntimeResult(await this.runIssueRuntimeWithCancellationWatch(agent.id, claim, context.runtime, { prompt: context.prompt, agent: executionAgent, task: work, wiki: context.wiki, skills: context.skills }));
       const requestedStatus = result.taskPatch?.status;
       const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
       const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
@@ -431,9 +435,9 @@ export class CompanyWorker {
     }
   }
 
-  private async runIssueRuntimeWithCancellationWatch(claim: IssueExecutionClaim, runtime: LlmRuntime, input: Omit<Parameters<LlmRuntime["run"]>[0], "signal">): Promise<RuntimeResult> {
+  private async runIssueRuntimeWithCancellationWatch(agentId: string, claim: IssueExecutionClaim, runtime: LlmRuntime, input: Omit<Parameters<LlmRuntime["run"]>[0], "signal">): Promise<RuntimeResult> {
     const controller = new AbortController();
-    const watch = this.watchIssueCancellation(claim, controller);
+    const watch = this.watchIssueExecution(agentId, claim, controller);
     try {
       return await runtime.run({ ...input, signal: controller.signal });
     } finally {
@@ -442,7 +446,7 @@ export class CompanyWorker {
     }
   }
 
-  private watchIssueCancellation(claim: IssueExecutionClaim, controller: AbortController): { stop: () => void; done: Promise<void> } {
+  private watchIssueExecution(agentId: string, claim: IssueExecutionClaim, controller: AbortController): { stop: () => void; done: Promise<void> } {
     let stopped = false;
     const stopController = new AbortController();
     const wait = (milliseconds: number): Promise<void> => new Promise((resolve) => {
@@ -461,16 +465,20 @@ export class CompanyWorker {
         await wait(ISSUE_CANCELLATION_POLL_MS);
         if (stopped || controller.signal.aborted) break;
         try {
-          const observed = await this.pool.query<{ heartbeatStatus: string; issueStatus: IssueStatus; executionLockId: string | null }>(
-            `SELECT h.status AS "heartbeatStatus", i.status::text AS "issueStatus", i.execution_lock_id AS "executionLockId"
+          const observed = await this.pool.query<{ heartbeatStatus: string; issueStatus: IssueStatus; executionLockId: string | null; executionLockExpiresAt: Date | null; agentLockRunId: string | null; agentLockExpiresAt: Date | null }>(
+            `SELECT h.status AS "heartbeatStatus", i.status::text AS "issueStatus", i.execution_lock_id AS "executionLockId",
+                    i.execution_lock_expires_at AS "executionLockExpiresAt", lock.run_id AS "agentLockRunId", lock.expires_at AS "agentLockExpiresAt"
                FROM heartbeat_runs h
                JOIN issues i ON i.id = h.issue_id
+               LEFT JOIN agent_execution_locks lock ON lock.agent_id = $3
               WHERE h.id = $1 AND i.company_id = $2`,
-            [claim.runId, COMPANY_ID]
+            [claim.runId, COMPANY_ID, agentId]
           );
           const state = observed.rows[0];
-          if (!state || state.heartbeatStatus !== "started" || state.issueStatus === "paused" || state.issueStatus === "cancelled" || state.executionLockId !== claim.runId) {
+          if (!state || state.heartbeatStatus !== "started" || state.issueStatus === "paused" || state.issueStatus === "cancelled" || state.executionLockId !== claim.runId || state.agentLockRunId !== claim.runId || !state.executionLockExpiresAt || !state.agentLockExpiresAt || state.executionLockExpiresAt.getTime() <= Date.now() || state.agentLockExpiresAt.getTime() <= Date.now()) {
             controller.abort(new Error("Issue 실행이 운영자 pause/cancel 또는 lease 대체로 중단되었습니다."));
+          } else if (this.shouldRenewIssueLease(state.executionLockExpiresAt, state.agentLockExpiresAt, claim.leaseSeconds) && !(await this.renewIssueLease(agentId, claim))) {
+            controller.abort(new Error("Issue 실행 lease를 안전하게 갱신하지 못했습니다."));
           }
         } catch (error: unknown) {
           // 관측 인프라의 일시 오류는 실행 취소 근거가 아니다. 결과 저장 직전 lease 재검증이 최종 fail-closed gate다.
@@ -607,7 +615,7 @@ export class CompanyWorker {
         if (reservedCents === undefined) throw new Error("월 실행 예산이 checkout 사이에 소진되었습니다.");
         await client.query("UPDATE heartbeat_runs SET reserved_cents = $1 WHERE id = $2", [reservedCents, runId]);
         await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'heartbeat.issue.claimed', $3)", [COMPANY_ID, agent.id, JSON.stringify({ runId, issueId: issue.id, executionContractRevision: contract.revision, executionContractDigest: contract.digest, leaseSeconds })]);
-        return { kind: "claimed", issue: { ...issue, status: claim.status, statusVersion: claim.statusVersion, executionLockId: runId }, criteria, contract, runId, executionAgent };
+        return { kind: "claimed", agentId: agent.id, issue: { ...issue, status: claim.status, statusVersion: claim.statusVersion, executionLockId: runId }, criteria, contract, runId, leaseSeconds, executionAgent };
       });
     } catch (error: unknown) {
       if (error instanceof IssueLeaseLostError) return undefined;
@@ -691,7 +699,7 @@ export class CompanyWorker {
         );
         if (!claimed.rowCount) throw new IssueLeaseLostError("Reviewer Issue checkout claim이 다른 실행과 충돌했습니다.");
         await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'heartbeat.review.claimed', $3)", [COMPANY_ID, agent.id, JSON.stringify({ runId, issueId: issue.id, executionContractRevision: contract.revision, executionContractDigest: contract.digest, leaseSeconds })]);
-        return { kind: "claimed", issue: { ...issue, executionLockId: runId }, criteria, contract, runId, reviewSource };
+        return { kind: "claimed", agentId: agent.id, issue: { ...issue, executionLockId: runId }, criteria, contract, runId, leaseSeconds, reviewSource };
       });
     } catch (error: unknown) {
       if (error instanceof IssueLeaseLostError) return undefined;
@@ -808,14 +816,73 @@ export class CompanyWorker {
   }
 
   private async assertIssueLease(client: pg.PoolClient, claim: IssueExecutionClaim | ReviewExecutionClaim): Promise<void> {
-    const current = await client.query<{ status: IssueStatus; statusVersion: number; executionContractRevision: number | null; executionLockId: string | null; executionLockExpiresAt: Date | null }>(
-      `SELECT status::text AS status, status_version AS "statusVersion", execution_contract_revision AS "executionContractRevision",
-              execution_lock_id AS "executionLockId", execution_lock_expires_at AS "executionLockExpiresAt"
-       FROM issues WHERE id = $1 AND company_id = $2 FOR UPDATE`,
-      [claim.issue.id, COMPANY_ID]
+    const current = await client.query<{ status: IssueStatus; statusVersion: number; executionContractRevision: number | null; executionLockId: string | null; executionLockExpiresAt: Date | null; heartbeatStatus: string | null; agentLockRunId: string | null; agentLockExpiresAt: Date | null }>(
+      `SELECT issues.status::text AS status, issues.status_version AS "statusVersion", issues.execution_contract_revision AS "executionContractRevision",
+              issues.execution_lock_id AS "executionLockId", issues.execution_lock_expires_at AS "executionLockExpiresAt",
+              h.status AS "heartbeatStatus", lock.run_id AS "agentLockRunId", lock.expires_at AS "agentLockExpiresAt"
+       FROM issues
+       JOIN heartbeat_runs h ON h.id = issues.execution_lock_id
+       JOIN agent_execution_locks lock ON lock.agent_id = $3
+       WHERE issues.id = $1 AND issues.company_id = $2
+       FOR UPDATE OF issues, h, lock`,
+      [claim.issue.id, COMPANY_ID, claim.agentId]
     );
     const issue = current.rows[0];
-    if (!issue || issue.status !== claim.issue.status || issue.statusVersion !== claim.issue.statusVersion || issue.executionContractRevision !== claim.contract.revision || issue.executionLockId !== claim.runId || !issue.executionLockExpiresAt || issue.executionLockExpiresAt.getTime() <= Date.now()) throw new IssueLeaseLostError("Issue checkout lease가 만료되었거나 상태·계약 revision이 변경되었습니다.");
+    if (!issue || issue.status !== claim.issue.status || issue.statusVersion !== claim.issue.statusVersion || issue.executionContractRevision !== claim.contract.revision || issue.executionLockId !== claim.runId || issue.heartbeatStatus !== "started" || issue.agentLockRunId !== claim.runId || !issue.executionLockExpiresAt || !issue.agentLockExpiresAt || issue.executionLockExpiresAt.getTime() <= Date.now() || issue.agentLockExpiresAt.getTime() <= Date.now()) throw new IssueLeaseLostError("Issue checkout lease가 만료되었거나 상태·계약 revision·Agent lock이 변경되었습니다.");
+  }
+
+  /**
+   * 실행 시간이 계약 상한보다 길어지는 순간에도, 살아 있는 같은 claim만 lock을 연장한다.
+   * Issue·run·agent lock을 한 transaction에서 잠가 pause/cancel 또는 다른 worker claim과
+   * 경쟁하면 연장 대신 false를 돌려 실행 결과가 저장되지 않게 한다.
+   */
+  private async renewIssueLease(agentId: string, claim: IssueExecutionClaim): Promise<boolean> {
+    return withTransaction(this.pool, async (client) => {
+      const current = await client.query<{
+        heartbeatStatus: string;
+        issueStatus: IssueStatus;
+        statusVersion: number;
+        executionContractRevision: number | null;
+        executionLockId: string | null;
+        executionLockExpiresAt: Date | null;
+        agentLockRunId: string | null;
+        agentLockExpiresAt: Date | null;
+      }>(
+        `SELECT h.status AS "heartbeatStatus", i.status::text AS "issueStatus", i.status_version AS "statusVersion",
+                i.execution_contract_revision AS "executionContractRevision", i.execution_lock_id AS "executionLockId",
+                i.execution_lock_expires_at AS "executionLockExpiresAt", lock.run_id AS "agentLockRunId",
+                lock.expires_at AS "agentLockExpiresAt"
+           FROM issues i
+           JOIN heartbeat_runs h ON h.id = i.execution_lock_id
+           JOIN agent_execution_locks lock ON lock.agent_id = $1
+          WHERE i.id = $2 AND i.company_id = $3
+          FOR UPDATE OF i, h, lock`,
+        [agentId, claim.issue.id, COMPANY_ID]
+      );
+      const state = current.rows[0];
+      if (!state
+        || state.heartbeatStatus !== "started"
+        || state.issueStatus !== claim.issue.status
+        || state.statusVersion !== claim.issue.statusVersion
+        || state.executionContractRevision !== claim.contract.revision
+        || state.executionLockId !== claim.runId
+        || state.agentLockRunId !== claim.runId
+        || !state.executionLockExpiresAt
+        || !state.agentLockExpiresAt
+        || state.executionLockExpiresAt.getTime() <= Date.now()
+        || state.agentLockExpiresAt.getTime() <= Date.now()
+      ) return false;
+
+      await client.query("UPDATE issues SET execution_lock_expires_at = now() + $1 * interval '1 second' WHERE id = $2 AND execution_lock_id = $3", [claim.leaseSeconds, claim.issue.id, claim.runId]);
+      await client.query("UPDATE agent_execution_locks SET expires_at = now() + $1 * interval '1 second' WHERE agent_id = $2 AND run_id = $3", [claim.leaseSeconds, agentId, claim.runId]);
+      return true;
+    });
+  }
+
+  private shouldRenewIssueLease(issueExpiresAt: Date, agentExpiresAt: Date, leaseSeconds: number): boolean {
+    const thresholdMs = Math.max(1_000, Math.floor(leaseSeconds * 1_000 / 3));
+    const remainingMs = Math.min(issueExpiresAt.getTime(), agentExpiresAt.getTime()) - Date.now();
+    return remainingMs <= thresholdMs;
   }
 
   private async releaseIssueLease(client: pg.PoolClient, issueId: string, runId: string): Promise<void> {
