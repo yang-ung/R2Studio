@@ -57,6 +57,8 @@ Builder checkout은 Runtime 전에 계약 누락·무결성 실패, Agent 허용
 
 command criterion은 sanitized runner generation에서만 실행할 수 있다. persistent stager는 새 tree를 `.publishing/<uuid>`에 완성한 뒤 `generations/<uuid>`로 publish하고 `current.v1.json` pointer를 원자적으로 교체한다. source directory entry는 bounded iterator로 소비하며 기본 50,000개(제외 이름 포함), included regular file 512 MiB, publish 전체 30초를 초과하면 partial tree를 제거하고 기존 pointer를 유지한다. Builder는 pointer가 가리키는 generation을 batch 하나에 고정하고 raw source/current pointer freshness를 전후 확인하므로, 포함된 tree 또는 pointer 변경은 runner `422`와 Issue `blocked`로 귀결된다. Builder PASS가 `in_review`를 열면 Worker는 original logical workspace·generation ID/content SHA-256/stage format·workspace fingerprint를 source run에 pin한다. Reviewer는 현재 Agent/Project workspace를 다시 해석하거나 raw source freshness를 요구하지 않고 이 pin만 재현한다. command criterion마다 Docker-socket runner supervisor는 selected generation subpath 하나만 `/input:ro`로 mount한 disposable non-root Docker job을 만들며, image-owned harness는 `npm run`/workspace lifecycle script를 호출하지 않는다. job은 `network=none`, read-only root filesystem, capability 없음, private tmpfs와 resource limit을 가지며 create 뒤 inspect가 invariant를 만족할 때만 시작하고 timeout/오류 뒤 force-remove한다. `workspace.file.v1`은 trusted supervisor에서 직접 read-only 검증한다. control socket health와 runner readiness는 stale inode가 아닌 protocol probe와 Docker API·seccomp·job image·stage volume 확인으로 판단하고 source hash 요청은 유한 connection/queue와 absolute deadline을 넘기면 `422`로 fail-closed 한다. raw source는 publish 중 path 교체가 없는 operator-owned trusted tree여야 하며 concurrent symlink replacement를 막는 descriptor-based no-follow traversal은 아직 없다. generation은 append-only provenance일 뿐 WORM evidence가 아니고 자동 GC·retention·quota도 없다. Docker supervisor/control-plane image build는 trusted TCB이며 VM backend·per-agent volume·credential/egress broker는 아직 없다. 안전한 재publish 절차는 [운영 가이드](OPERATIONS.md#command-verifier-runner)를 따른다.
 
+모든 `verification_batch`는 `r2studio.project.v1`의 `npm.typecheck.v1` baseline을 먼저 실행한다. typecheck는 candidate `tsconfig` 없이 생성 compiler config와 baked suite를, build는 candidate Vite config 없이 고정 entry와 suite를 사용한다. test는 suite 뒤 candidate test corpus를 실행하므로 후보 assertion 약화는 기능 signal을 약하게 만들 수 있지만 profile receipt의 독립 근거는 아니다. Builder와 Reviewer는 profile 네 필드가 같고 각 receipt가 자기 generation/workspace fingerprint에 결속될 때만 gate를 통과한다. local Compose build의 trust level은 `self_hosted_untrusted`이며 signed external evaluator가 아니다.
+
 모호한 “개선한다”, “완벽하게 만든다”를 그대로 종료 조건으로 사용하지 않는다. 예: “API를 개선한다” 대신 “OpenAPI lint 0건, 계약 테스트 통과, 기존 endpoint 호환성 유지”로 쓴다.
 
 ## 3. 반복 단위
@@ -97,7 +99,7 @@ summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact�
 
 | 관찰 결과 | 상태 | 다음 처리 |
 |---|---|---|
-| 현재 revision의 모든 등록 verifier PASS, blocker 없음, Builder generation·logical workspace·fingerprint를 pin 가능 | `in_review` | exact pinned generation에서 Reviewer verifier 재실행 후 사람에게 인계 |
+| 현재 revision의 모든 등록 verifier·control-profile baseline PASS, blocker 없음, Builder generation·logical workspace·fingerprint·profile receipt를 pin 가능 | `in_review` | exact pinned generation과 profile에서 Reviewer verifier 재실행 후 사람에게 인계 |
 | 미충족 조건이 있고 다음 행동이 명확하며 예산 잔여 | `in_progress` | 다음 heartbeat |
 | 사람 입력, credential, 외부 시스템을 기다림 | `blocked` | blocker와 해제 조건 기록 |
 | Builder checkout의 고위험·`web` 계약 또는 `maxExternalActions > 0` | `blocked` | Issue Approval·action accounting 구현 전에는 자동 실행하지 않음 |
@@ -106,6 +108,8 @@ summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact�
 | Reviewer batch PASS 뒤 인증된 `owner` 또는 `reviewer`가 모든 근거를 수락 | `done` | Goal 집계 및 지식 후보 검토 |
 
 ### 현재 Issue 상태 경계
+
+Builder가 `in_review`로 올리려면 non-null control profile과 현재 `npm.typecheck.v1` digest·동일 generation/workspace fingerprint·`pass/exitCode 0`을 가진 receipt가 필요하다. Reviewer는 Builder profile 네 필드와 정확히 같고 자신의 receipt도 자기 run과 결속될 때만 승인 가능한 PASS evidence를 만든다.
 
 R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 현재 criterion revision과 실행 계약 revision/digest 전체의 등록 verifier PASS batch와 Builder generation provenance가 있는 완료 후보만 `in_review`로 올리고 source run ID를 pin한다. Reviewer Worker는 자신의 현재 logical workspace가 아니라 Builder가 저장한 original logical workspace·generation·workspace fingerprint에서 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 batch를 별도 heartbeat로 다시 실행한다. 최종 `done`은 그 exact Reviewer PASS batch와 review comment를 가진 전용 review action만 수행한다. pin 없는 legacy `in_review` 또는 source run의 criterion/contract/generation 값이 더 이상 유효하지 않은 Issue는 `review_generation_pin_missing`으로 `blocked`다. API caller는 동일 company의 `owner` 또는 `reviewer`여야 하며 human actor principal이 기록된다. 이 application-level RBAC는 PostgreSQL RLS/service role이나 Worker identity를 대체하지 않는다.
 
@@ -203,6 +207,8 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 - [ ] Generator와 분리된 Reviewer 또는 사람이 승인했다.
 
 ## 11. 구현에 필요한 제어 기능
+
+현재 local control profile은 candidate configuration 우회를 줄이는 self-hosted control이며 image provenance, 제품 기능 coverage, candidate test assertion의 독립 평가는 다음 P0 범위다.
 
 현재 R2Studio에는 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, 실행 계약 revision/digest, 계약별 반복·실패·시간·비용 preflight가 있다. Codex·등록 verifier는 `RunnerClient`를 통해서만 요청하며 endpoint/token 부재 또는 authenticated health의 `ready`/capability 부재는 checkout 전 차단한다. bundled runner는 Worker 경로용 `verification_batch`만 제공하므로 Codex와 legacy direct verifier는 정상적으로 blocked된다. Worker에는 source workspace mount가 없고 logical reference와 runner response binding만 처리한다. stager는 atomic current generation pointer를 publish하며 Builder는 batch 전후 raw source/current pointer freshness를, Reviewer는 Builder source run의 logical workspace·generation·fingerprint pin을 검증한다. lease를 잃은 결과는 상태를 덮어쓰지 않고 `superseded` run으로 보존한다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
 

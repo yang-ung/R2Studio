@@ -125,21 +125,21 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 - Worker/Reviewer가 별도 batch로 exit code, duration, stdout/stderr hash, environment/workspace/contract/registry fingerprint, artifact manifest와 original logical workspace/generation provenance를 남긴다.
 - Runtime의 `checkpoint.verification`은 관찰 메모로 분리했고, legacy 문자열 criterion은 fail-closed 한다.
 - execution contract revision/digest가 현재 Issue와 일치할 때만 verifier batch를 완료 근거로 재사용한다. command와 workspace-file Builder batch는 Runner current generation content fingerprint를 쓰고 Worker가 response request ID/digest/result set/manifest SHA-256을 재검증한다. persistent stager가 batch 전후 raw source/current pointer 불일치를 error로 무효화한다. snapshot은 directory entry 50,000개(제외 이름 포함), included regular file 512 MiB, 전체 30초를 넘기면 partial publish를 제거하고 기존 pointer를 유지한다. Reviewer batch는 Builder source run의 original logical workspace·generation·fingerprint와 완전히 일치해야 한다. excluded file, batch 뒤 변경, host-level generation tampering은 감지하지 않으며, provenance pin도 immutable evidence store는 아니다.
-- `npm.*` key는 image-owned watchdog·harness mode를 선택하고 workspace `npm run`/lifecycle script를 호출하지 않는다. command criterion은 selected generation subpath만 mount한 disposable Docker job에서 실행되며, job create 후 empty entrypoint/inspect invariant와 cleanup failure fail-closed를 적용한다. 그러나 TypeScript/Vite config와 source test가 대상 선택·assertion을 결정하므로 이 baseline은 source-configured check의 재현성이지 독립 verifier 의미 보장은 아니다.
+- 모든 `verification_batch`는 profile `r2studio.project.v1`의 `npm.typecheck.v1` baseline을 먼저 실행하고 profile 네 필드와 실제 execution receipt를 evidence로 남긴다. `npm.typecheck.v1`은 candidate `tsconfig` 없이 생성 compiler config·baked suite를, `npm.build.v1`은 fixed Vite config·entry·suite를 사용한다. `npm.test.v1`은 suite 뒤 candidate test corpus를 실행한다. command criterion은 selected generation subpath만 mount한 disposable Docker job에서 실행되며, job create 후 empty entrypoint/inspect invariant와 cleanup failure fail-closed를 적용한다.
 
 추가 구현:
 
 - schema/HTTP/SQL verifier 표준 interface와 typed result artifact 확장
 - WORM evidence copy, generation retention/GC/quota, source descriptor traversal, timeout/exit fixture 확장
 - registry 변경 RBAC, immutable signed verifier image/evidence provenance, VM backend와 Docker-socket supervisor hardening
-- control-plane 소유 verifier manifest로 필수 source root·test corpus·expected build artifact를 고정하고, tsconfig/Vite config/plugin 및 test discovery가 criterion별 의미를 축소하지 않는 독립 evaluator 추가
+- signed external job image·OCI digest/attestation·broad evaluator suite로 local `self_hosted_untrusted` profile을 독립 provenance로 승격
 
 완료 기준:
 
 - 각 수락 조건이 verifier 결과 하나 이상과 식별자로 연결된다.
 - 모델 자기보고만으로 `in_review`에 갈 수 없다.
 - verifier 실패·timeout·서로 모순되는 결과가 구분되고 WORM evidence copy로 재현된다.
-- source가 tsconfig exclude, Vite plugin/entry 교체, 빈·skip test 또는 assertion monkey-patch로 exit 0을 만들어도 control-plane manifest와 negative fixture가 criterion별 FAIL로 판정한다.
+- tsconfig 은폐, candidate Vite config 대체, profile 보호 verifier reference 변조는 negative fixture에서 FAIL이며 workspace.file-only batch도 baseline 없이 PASS할 수 없다. candidate test의 skip·약한 assertion은 여전히 기능 coverage 약화로 남으므로 external evaluator 범위에서 보완한다.
 
 ### TaskContract v1 — 부분 구현
 

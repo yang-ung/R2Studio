@@ -310,12 +310,18 @@ export class CompanyWorker {
         criteria,
         workspace: claim.reviewSource.generation.workspace,
         pinnedGeneration: claim.reviewSource.generation,
+        pinnedControlProfile: claim.reviewSource.controlProfile,
         runnerClient: this.runnerClient
       });
       const evidenceComplete = hasVerificationGeneration(batch)
         && batch.generation.generationId === claim.reviewSource.generation.generationId
         && batch.generation.contentSha256 === claim.reviewSource.generation.contentSha256
         && batch.workspaceFingerprint === claim.reviewSource.generation.workspaceFingerprint
+        && batch.controlProfile !== null
+        && batch.controlProfile.id === claim.reviewSource.controlProfile.id
+        && batch.controlProfile.digest === claim.reviewSource.controlProfile.digest
+        && batch.controlProfile.suiteDigest === claim.reviewSource.controlProfile.suiteDigest
+        && batch.controlProfile.trustLevel === claim.reviewSource.controlProfile.trustLevel
         && isCompletePassingBatch(criteria, batch, batch.results);
       await withTransaction(this.pool, async (client) => {
         await this.assertIssueLease(client, claim);

@@ -13,6 +13,7 @@ import {
   type DockerJobSpec
 } from "../src/runner/docker-job-executor.js";
 import { RunnerRequestError } from "../src/runner/contracts.js";
+import { CONTROL_PLANE_VERIFIER_PROFILE_ENVIRONMENT } from "../src/runner/control-plane-verifier-profile.js";
 import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 import { verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
 import type { RunnerCommandVerifierRequest } from "../src/shared/runner-contract.js";
@@ -281,7 +282,8 @@ function safeInspect(spec: DockerJobSpec, imageId: string): Record<string, unkno
         "CI=true",
         "FORCE_COLOR=0",
         "R2STUDIO_VERIFIER_INPUT_ROOT=/input",
-        "R2STUDIO_VERIFIER_WORKSPACE_ROOT=/tmp/workspace"
+        "R2STUDIO_VERIFIER_WORKSPACE_ROOT=/tmp/workspace",
+        ...Object.entries(CONTROL_PLANE_VERIFIER_PROFILE_ENVIRONMENT).map(([name, value]) => `${name}=${value}`)
       ],
       Labels: {
         "com.r2studio.sandbox": "verifier-v1",

@@ -25,7 +25,7 @@ import { DeterministicRuntime, type LlmRuntime, type RuntimeInvocation, type Run
 import { CompanyWorker } from "../src/worker/worker.js";
 import { captureVerifierArtifact, VerifierArtifactError } from "../src/shared/verifier-artifact.js";
 import { runnerVerificationBatchResultSchema } from "../src/shared/runner-contract.js";
-import { VERIFIER_REGISTRY_DIGEST } from "../src/shared/verifier-registry.js";
+import { VERIFIER_REGISTRY_DIGEST, verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
 import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 import { resolveWorkspaceReference } from "../src/worker/workspace-policy.js";
 
@@ -36,6 +36,22 @@ const builderAgentId = "00000000-0000-4000-8000-000000000012";
 const reviewerAgentId = "00000000-0000-4000-8000-000000000013";
 const sharedWorkerWorkspaceRelativePath = `r2studio-integration-${randomUUID()}`;
 const sharedWorkerWorkspacePath = join(process.cwd(), "runtime", "agents", sharedWorkerWorkspaceRelativePath);
+const integrationControlProfile = {
+  id: "integration-runner-profile.v1",
+  digest: "a".repeat(64),
+  suiteDigest: "b".repeat(64),
+  trustLevel: "self_hosted_untrusted" as const
+};
+
+function integrationControlProfileReceipt(workspaceFingerprint: string, generation: { generationId: string; contentSha256: string; stageFormatVersion: number }) {
+  return {
+    verifierKey: "npm.typecheck.v1" as const,
+    verifierDefinitionDigest: verifierDefinitionDigest("npm.typecheck.v1")!,
+    workspaceFingerprint,
+    generation,
+    result: { outcome: "pass" as const, exitCode: 0 as const, durationMs: 1, stdoutSha256: sha256(""), stderrSha256: sha256(""), outputExcerpt: "integration control profile baseline pass" }
+  };
+}
 
 interface AgentSnapshot {
   id: string;
@@ -233,6 +249,8 @@ function integrationRunner(): RunnerClient {
         criteriaContractDigest: input.criteriaContractDigest,
         workspaceFingerprint,
         generation,
+        controlProfile: integrationControlProfile,
+        controlProfileReceipt: integrationControlProfileReceipt(workspaceFingerprint, generation),
         environmentFingerprint: { runner: "integration-runner", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
         artifactManifest,
         artifactManifestSha256: sha256(stableJson(artifactManifest)),
@@ -1130,7 +1148,7 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
     await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [builderAgentId]);
     await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [reviewerAgentId, basename(reviewerWorkspace), JSON.stringify(["filesystem", "git", "test"])]);
     assert.equal(await workerWithTestRunner(pool, new FixedRuntime(runtimeCheckpoint), runner).tick(), 1);
-    const reviewerEvidence = await pool.query<{ id: string; outcome: string; count: number; generationId: string | null; generationContentSha256: string | null; generationStageFormatVersion: number | null; generationWorkspaceRootKey: string | null; generationWorkspaceRelativePath: string | null }>("SELECT r.id, r.outcome, r.workspace_generation_id AS \"generationId\", r.workspace_generation_content_sha256 AS \"generationContentSha256\", r.workspace_generation_stage_format_version AS \"generationStageFormatVersion\", r.workspace_generation_root_key AS \"generationWorkspaceRootKey\", r.workspace_generation_relative_path AS \"generationWorkspaceRelativePath\", (SELECT count(*)::int FROM issue_verification_results v WHERE v.verification_run_id = r.id) AS count FROM issue_verification_runs r WHERE r.issue_id = $1 AND r.source = 'reviewer'", [candidate.id]);
+    const reviewerEvidence = await pool.query<{ id: string; outcome: string; count: number; workspaceFingerprint: string; generationId: string | null; generationContentSha256: string | null; generationStageFormatVersion: number | null; generationWorkspaceRootKey: string | null; generationWorkspaceRelativePath: string | null }>("SELECT r.id, r.outcome, r.workspace_fingerprint_sha256 AS \"workspaceFingerprint\", r.workspace_generation_id AS \"generationId\", r.workspace_generation_content_sha256 AS \"generationContentSha256\", r.workspace_generation_stage_format_version AS \"generationStageFormatVersion\", r.workspace_generation_root_key AS \"generationWorkspaceRootKey\", r.workspace_generation_relative_path AS \"generationWorkspaceRelativePath\", (SELECT count(*)::int FROM issue_verification_results v WHERE v.verification_run_id = r.id) AS count FROM issue_verification_runs r WHERE r.issue_id = $1 AND r.source = 'reviewer'", [candidate.id]);
     assert.equal(reviewerEvidence.rows[0]?.outcome, "passed");
     assert.equal(reviewerEvidence.rows[0]?.count, 1);
     assert.equal(reviewerEvidence.rows[0]?.generationId, workerEvidence.rows[0]?.generationId);
@@ -1141,12 +1159,24 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
 
     const reviewerEvidenceId = reviewerEvidence.rows[0]?.id;
     const reviewerGenerationContentSha256 = reviewerEvidence.rows[0]?.generationContentSha256;
+    const reviewerWorkspaceFingerprint = reviewerEvidence.rows[0]?.workspaceFingerprint;
     assert.ok(reviewerEvidenceId);
     assert.ok(reviewerGenerationContentSha256);
+    assert.match(reviewerWorkspaceFingerprint ?? "", /^[0-9a-f]{64}$/);
     await pool.query("UPDATE issue_verification_runs SET workspace_generation_content_sha256 = $1 WHERE id = $2", [sha256("tampered-review-generation"), reviewerEvidenceId]);
     const mismatchedGenerationApprove = await fetch(`${apiBase}/api/issues/${candidate.id}/review`, { method: "POST", headers: authenticatedHeaders(), body: JSON.stringify({ decision: "approve", expectedStatusVersion: builderState.rows[0]?.statusVersion, comment: "Builder와 다른 Reviewer generation은 완료를 승인할 수 없다." }) });
     assert.equal(mismatchedGenerationApprove.status, 409);
     await pool.query("UPDATE issue_verification_runs SET workspace_generation_content_sha256 = $1 WHERE id = $2", [reviewerGenerationContentSha256, reviewerEvidenceId]);
+
+    await pool.query("UPDATE issue_verification_runs SET environment_fingerprint = jsonb_set(environment_fingerprint, '{controlProfile,digest}', to_jsonb($1::text), false) WHERE id = $2", [sha256("tampered-review-control-profile"), reviewerEvidenceId]);
+    const mismatchedProfileApprove = await fetch(`${apiBase}/api/issues/${candidate.id}/review`, { method: "POST", headers: authenticatedHeaders(), body: JSON.stringify({ decision: "approve", expectedStatusVersion: builderState.rows[0]?.statusVersion, comment: "Builder와 다른 control-plane profile은 완료를 승인할 수 없다." }) });
+    assert.equal(mismatchedProfileApprove.status, 409);
+    await pool.query("UPDATE issue_verification_runs SET environment_fingerprint = jsonb_set(environment_fingerprint, '{controlProfile,digest}', to_jsonb($1::text), false) WHERE id = $2", [integrationControlProfile.digest, reviewerEvidenceId]);
+
+    await pool.query("UPDATE issue_verification_runs SET environment_fingerprint = jsonb_set(environment_fingerprint, '{controlProfileReceipt,workspaceFingerprint}', to_jsonb($1::text), false) WHERE id = $2", ["0".repeat(64), reviewerEvidenceId]);
+    const mismatchedReceiptApprove = await fetch(`${apiBase}/api/issues/${candidate.id}/review`, { method: "POST", headers: authenticatedHeaders(), body: JSON.stringify({ decision: "approve", expectedStatusVersion: builderState.rows[0]?.statusVersion, comment: "현재 Reviewer generation과 다른 control-plane baseline receipt는 완료를 승인할 수 없다." }) });
+    assert.equal(mismatchedReceiptApprove.status, 409);
+    await pool.query("UPDATE issue_verification_runs SET environment_fingerprint = jsonb_set(environment_fingerprint, '{controlProfileReceipt,workspaceFingerprint}', to_jsonb($1::text), false) WHERE id = $2", [reviewerWorkspaceFingerprint, reviewerEvidenceId]);
 
     const rejectedAfterPass = await request<{ status: string; statusVersion: number }>(`/api/issues/${candidate.id}/review`, "POST", { decision: "reject", expectedStatusVersion: builderState.rows[0]?.statusVersion, comment: "동일 계약의 재실행과 Reviewer freshness를 검증하기 위해 반려한다." });
     assert.equal(rejectedAfterPass.status, "blocked");

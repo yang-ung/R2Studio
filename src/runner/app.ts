@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { runnerHealthSchema, type IsolatedRunnerOperation, type RunnerCommandVerifierRequest, type RunnerVerificationBatchRequest, type RunnerWorkspaceFileVerifierRequest } from "../shared/runner-contract.js";
 import { VERIFIER_REGISTRY_DIGEST } from "../shared/verifier-registry.js";
+import { CONTROL_PLANE_VERIFIER_PROFILE_EVIDENCE } from "./control-plane-verifier-profile.js";
 import { RunnerRequestError, runnerJobRequestSchema } from "./contracts.js";
 import type { CommandVerifierExecutor } from "./verifier-executor.js";
 import type { VerificationBatchExecutor } from "./verification-batch-executor.js";
@@ -52,6 +53,7 @@ export function createRunnerApp(options: RunnerAppOptions): express.Express {
       ready,
       capabilities,
       verifierRegistryDigest: VERIFIER_REGISTRY_DIGEST,
+      controlProfile: CONTROL_PLANE_VERIFIER_PROFILE_EVIDENCE,
       limits: { maxConcurrentJobs: options.maxConcurrentJobs, maxTimeoutMs: options.maxTimeoutMs }
     }));
   });

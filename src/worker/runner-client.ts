@@ -9,6 +9,7 @@ import {
   type RunnerCodexRequest,
   type RunnerCommandVerifierRequest,
   type RunnerCommandVerifierResult,
+  type RunnerControlProfile,
   type RunnerVerificationBatchRequest,
   type RunnerVerificationBatchResult,
   type RunnerWorkspaceFileVerifierRequest,
@@ -37,6 +38,10 @@ export const RUNNER_URL_ENV = "R2STUDIO_RUNNER_URL";
 export const RUNNER_TOKEN_ENV = "R2STUDIO_RUNNER_TOKEN";
 export const RUNNER_TOKEN_FILE_ENV = "R2STUDIO_RUNNER_TOKEN_FILE";
 export const RUNNER_STARTUP_WAIT_MS_ENV = "R2STUDIO_RUNNER_STARTUP_WAIT_MS";
+export const RUNNER_REQUIRED_PROFILE_ID_ENV = "R2STUDIO_RUNNER_REQUIRED_PROFILE_ID";
+export const RUNNER_REQUIRED_PROFILE_DIGEST_ENV = "R2STUDIO_RUNNER_REQUIRED_PROFILE_DIGEST";
+export const RUNNER_REQUIRED_PROFILE_SUITE_DIGEST_ENV = "R2STUDIO_RUNNER_REQUIRED_PROFILE_SUITE_DIGEST";
+export const RUNNER_REQUIRED_PROFILE_TRUST_LEVEL_ENV = "R2STUDIO_RUNNER_REQUIRED_PROFILE_TRUST_LEVEL";
 
 const RUNNER_TOKEN_MIN_BYTES = 32;
 // Docker job timeout 뒤 stop/kill/log/cleanup과 HTTP response 전달이 남는다. client가
@@ -118,7 +123,8 @@ export class HttpRunnerClient implements RunnerClient {
   public constructor(
     endpoint: string,
     private readonly token: string,
-    private readonly fetchImplementation: RunnerFetch = fetch
+    private readonly fetchImplementation: RunnerFetch = fetch,
+    private readonly requiredControlProfile: RunnerControlProfile | undefined = undefined
   ) {
     this.jobsEndpoint = runnerEndpoint(endpoint, "v1/jobs");
     this.healthEndpoint = runnerEndpoint(endpoint, "v1/health");
@@ -167,18 +173,18 @@ export class HttpRunnerClient implements RunnerClient {
   }
 
   public async runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
-    // batch는 source-controlled criterion을 순차 실행하므로 단일 command 최대 시간보다
-    // 짧은 client timeout으로 정상 evidence를 끊지 않는다.
+    // 모든 batch는 criterion 목록과 무관하게 control-plane baseline을 먼저 실행한다.
+    // 따라서 criterion 수만으로 계산하면 artifact-only 또는 단일 typecheck batch의
+    // 정상 baseline까지 Worker transport timeout이 먼저 끊을 수 있다.
     const result = await this.post(
       "verification_batch",
       input,
-      Math.max(
-        input.criteria.length * (MAX_COMMAND_VERIFIER_TIMEOUT_MS + RUNNER_COMMAND_VERIFIER_TRANSPORT_GRACE_MS) + RUNNER_VERIFICATION_BATCH_STARTUP_GRACE_MS,
-        10_000
-      )
+      verificationBatchTransportTimeoutMs(input.criteria.length)
     );
     try {
-      return parseRunnerVerificationBatchResult(result);
+      const parsed = parseRunnerVerificationBatchResult(result);
+      this.assertExpectedControlProfile(parsed.controlProfile, "verification_batch");
+      return parsed;
     } catch (error: unknown) {
       throw new RunnerUnavailableError("verification_batch", redactText(`runner verification batch 응답 계약 위반: ${error instanceof Error ? error.message : String(error)}`));
     }
@@ -199,7 +205,16 @@ export class HttpRunnerClient implements RunnerClient {
     this.assertAvailable(operation);
     const health = await this.getHealth(operation);
     if (!health.ready) throw new RunnerUnavailableError(operation, "runner health가 ready=false입니다.");
+    this.assertExpectedControlProfile(health.controlProfile, operation);
     return health;
+  }
+
+  private assertExpectedControlProfile(actual: RunnerControlProfile, operation: IsolatedRunnerOperation): void {
+    const required = this.requiredControlProfile;
+    if (!required) return;
+    if (actual.id !== required.id || actual.digest !== required.digest || actual.suiteDigest !== required.suiteDigest || actual.trustLevel !== required.trustLevel) {
+      throw new RunnerUnavailableError(operation, "runner control-plane profile receipt가 운영 profile pin과 일치하지 않습니다.");
+    }
   }
 
   private async fetchHealth(operation: IsolatedRunnerOperation): Promise<RunnerHealth> {
@@ -256,6 +271,13 @@ export class HttpRunnerClient implements RunnerClient {
   }
 }
 
+/** control-plane baseline 한 슬롯과 request criterion별 보수적 슬롯을 함께 예약한다. */
+export function verificationBatchTransportTimeoutMs(criteriaCount: number): number {
+  if (!Number.isInteger(criteriaCount) || criteriaCount < 1) throw new Error("verification batch criterion 수가 올바르지 않습니다.");
+  const verifierSlotMs = MAX_COMMAND_VERIFIER_TIMEOUT_MS + RUNNER_COMMAND_VERIFIER_TRANSPORT_GRACE_MS;
+  return Math.max((criteriaCount + 1) * verifierSlotMs + RUNNER_VERIFICATION_BATCH_STARTUP_GRACE_MS, 10_000);
+}
+
 export function createRunnerClientFromEnvironment(
   environment: Readonly<Record<string, string | undefined>> = process.env,
   fetchImplementation: RunnerFetch = fetch
@@ -270,10 +292,28 @@ export function createRunnerClientFromEnvironment(
   }
   if (!token) return new UnavailableRunnerClient(`${RUNNER_TOKEN_ENV} 또는 ${RUNNER_TOKEN_FILE_ENV}이 설정되지 않았습니다.`);
   try {
-    return new HttpRunnerClient(endpoint, token, fetchImplementation);
+    return new HttpRunnerClient(endpoint, token, fetchImplementation, requiredControlProfileFromEnvironment(environment));
   } catch (error: unknown) {
     return new UnavailableRunnerClient(redactText(error instanceof Error ? error.message : String(error)));
   }
+}
+
+function requiredControlProfileFromEnvironment(environment: Readonly<Record<string, string | undefined>>): RunnerControlProfile | undefined {
+  const id = environment[RUNNER_REQUIRED_PROFILE_ID_ENV]?.trim();
+  const digest = environment[RUNNER_REQUIRED_PROFILE_DIGEST_ENV]?.trim();
+  const suiteDigest = environment[RUNNER_REQUIRED_PROFILE_SUITE_DIGEST_ENV]?.trim();
+  const trustLevel = environment[RUNNER_REQUIRED_PROFILE_TRUST_LEVEL_ENV]?.trim();
+  const supplied = [id, digest, suiteDigest, trustLevel].filter((value) => value !== undefined && value !== "");
+  if (supplied.length === 0) return undefined;
+  if (supplied.length !== 4) throw new Error("runner control-plane profile pin은 id, digest, suite digest, trust level을 모두 설정해야 합니다.");
+  if (trustLevel !== "self_hosted_untrusted" && trustLevel !== "separated_local_image" && trustLevel !== "independent") {
+    throw new Error(`${RUNNER_REQUIRED_PROFILE_TRUST_LEVEL_ENV} 값이 올바르지 않습니다.`);
+  }
+  if (!id || !digest || !suiteDigest) throw new Error("runner control-plane profile pin 값이 비어 있습니다.");
+  if (!/^[a-z][a-z0-9._-]{0,119}$/u.test(id) || !/^[a-f0-9]{64}$/u.test(digest) || !/^[a-f0-9]{64}$/u.test(suiteDigest)) {
+    throw new Error("runner control-plane profile pin 형식이 올바르지 않습니다.");
+  }
+  return { id, digest, suiteDigest, trustLevel };
 }
 
 export interface RunnerStartupWaitOptions {

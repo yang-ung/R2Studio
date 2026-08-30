@@ -22,11 +22,11 @@ export type VerifierDefinition = WorkspaceFileVerifierDefinition | CommandVerifi
 
 const verifierRegistry: Readonly<Record<VerifierKey, VerifierDefinition>> = Object.freeze({
   "workspace.file.v1": { key: "workspace.file.v1", kind: "workspace_file", description: "등록된 workspace 상대 경로의 일반 파일과 SHA-256을 확인한다." },
-  "npm.typecheck.v1": { key: "npm.typecheck.v1", kind: "command", description: "image-owned harness가 workspace npm lifecycle script를 거치지 않고 TypeScript 검사를 실행한다.", command: "r2studio-verifier", args: ["typecheck"], timeoutMs: 120_000 },
+  "npm.typecheck.v1": { key: "npm.typecheck.v1", kind: "command", description: "모든 batch가 먼저 실행하는 image-owned control-plane profile이다. source tsconfig 없이 TypeScript 검사와 baked reference suite를 실행한다.", command: "r2studio-verifier", args: ["typecheck"], timeoutMs: 120_000 },
   // Docker job은 pids_limit 안에서 test file 동시성을 제한한다. 전체 suite의 정상 실행
   // 예산은 typecheck/build보다 길게 잡되, Worker가 임의 timeout을 주입할 수는 없다.
-  "npm.test.v1": { key: "npm.test.v1", kind: "command", description: "image-owned harness가 workspace npm lifecycle script를 거치지 않고 제한된 동시성으로 TypeScript test 파일을 실행한다.", command: "r2studio-verifier", args: ["test"], timeoutMs: 300_000 },
-  "npm.build.v1": { key: "npm.build.v1", kind: "command", description: "image-owned harness가 workspace npm lifecycle script를 거치지 않고 Vite build를 실행한다.", command: "r2studio-verifier", args: ["build"], timeoutMs: 120_000 }
+  "npm.test.v1": { key: "npm.test.v1", kind: "command", description: "image-owned harness가 candidate TypeScript test corpus를 제한된 동시성으로 실행한다. profile baseline과 달리 candidate assertion은 기능 test 신호다.", command: "r2studio-verifier", args: ["test"], timeoutMs: 300_000 },
+  "npm.build.v1": { key: "npm.build.v1", kind: "command", description: "image-owned control-plane Vite config와 고정 entry로 build한 뒤 baked reference suite를 실행한다.", command: "r2studio-verifier", args: ["build"], timeoutMs: 120_000 }
 });
 
 const registryDigestPayload = Object.values(verifierRegistry)

@@ -12,6 +12,7 @@ import {
 import { MAX_COMMAND_VERIFIER_TIMEOUT_MS } from "../shared/verifier-registry.js";
 import { redactText } from "../shared/redaction.js";
 import { RunnerRequestError } from "./contracts.js";
+import { CONTROL_PLANE_VERIFIER_PROFILE_ENVIRONMENT } from "./control-plane-verifier-profile.js";
 import {
   assertDependencyLockDigest,
   fixedDefinitionFor,
@@ -49,7 +50,8 @@ const JOB_ENVIRONMENT = Object.freeze([
   "CI=true",
   "FORCE_COLOR=0",
   "R2STUDIO_VERIFIER_INPUT_ROOT=/input",
-  "R2STUDIO_VERIFIER_WORKSPACE_ROOT=/tmp/workspace"
+  "R2STUDIO_VERIFIER_WORKSPACE_ROOT=/tmp/workspace",
+  ...Object.entries(CONTROL_PLANE_VERIFIER_PROFILE_ENVIRONMENT).map(([name, value]) => `${name}=${value}`)
 ]);
 const MAX_DOCKER_RESPONSE_BYTES = 256 * 1024;
 const MAX_DOCKER_LOG_FRAME_BYTES = 1 * 1024 * 1024;

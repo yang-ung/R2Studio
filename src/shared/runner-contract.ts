@@ -62,6 +62,17 @@ export const runnerVerificationBatchCriterionSchema = z.discriminatedUnion("veri
 
 export type RunnerVerificationBatchCriterion = z.infer<typeof runnerVerificationBatchCriterionSchema>;
 
+export const runnerControlProfileSchema = z.object({
+  id: z.string().regex(/^[a-z][a-z0-9._-]{0,119}$/),
+  digest: sha256Schema,
+  suiteDigest: sha256Schema,
+  // local same-worktree build는 source stage와 실행 image를 runtime에서 분리해도 build
+  // provenance까지 독립적이지 않다. independent는 외부 signed image/profile 도입 뒤에만 쓴다.
+  trustLevel: z.enum(["self_hosted_untrusted", "separated_local_image", "independent"])
+}).strict();
+
+export type RunnerControlProfile = z.infer<typeof runnerControlProfileSchema>;
+
 export const runnerVerificationBatchRequestSchema = z.object({
   requestId: verificationBatchRequestIdSchema,
   criteriaContractDigest: sha256Schema,
@@ -98,6 +109,17 @@ export type RunnerCommandVerifierResult = z.infer<typeof runnerCommandVerifierRe
 export function parseRunnerCommandVerifierResult(value: unknown): RunnerCommandVerifierResult {
   return runnerCommandVerifierResultSchema.parse(value);
 }
+
+/** 모든 batch가 먼저 통과해야 하는 image-owned control-plane baseline의 실행 receipt다. */
+export const runnerControlProfileReceiptSchema = z.object({
+  verifierKey: z.literal("npm.typecheck.v1"),
+  verifierDefinitionDigest: sha256Schema,
+  workspaceFingerprint: sha256Schema,
+  generation: runnerGenerationSchema,
+  result: commandVerifierResultBaseSchema.extend({ outcome: z.literal("pass"), exitCode: z.literal(0) })
+}).strict();
+
+export type RunnerControlProfileReceipt = z.infer<typeof runnerControlProfileReceiptSchema>;
 
 const workspaceFileVerifierResultBaseSchema = z.object({
   durationMs: z.number().int().nonnegative().max(10 * 60 * 1_000),
@@ -153,6 +175,8 @@ export const runnerVerificationBatchResultSchema = z.object({
   criteriaContractDigest: sha256Schema,
   workspaceFingerprint: sha256Schema,
   generation: runnerGenerationSchema,
+  controlProfile: runnerControlProfileSchema,
+  controlProfileReceipt: runnerControlProfileReceiptSchema,
   environmentFingerprint: z.object({
     runner: z.string().min(1).max(120),
     node: z.string().min(1).max(120),
@@ -188,6 +212,7 @@ export const runnerHealthSchema = z.object({
   ready: z.boolean(),
   capabilities: runnerCapabilitiesSchema,
   verifierRegistryDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  controlProfile: runnerControlProfileSchema,
   limits: z.object({
     maxConcurrentJobs: z.number().int().positive().max(16),
     maxTimeoutMs: z.number().int().positive().max(10 * 60 * 1_000)

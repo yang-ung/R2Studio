@@ -1,11 +1,13 @@
 import type pg from "pg";
 import { loadIssueExecutionContract } from "./issue-execution-contract.js";
 import { RUNNER_STAGE_FORMAT_VERSION, type RunnerGenerationPin } from "../shared/runner-generation.js";
+import { runnerControlProfileReceiptSchema, runnerControlProfileSchema, type RunnerControlProfile, type RunnerControlProfileReceipt } from "../shared/runner-contract.js";
 import {
   VERIFIER_REGISTRY_DIGEST,
   criteriaContractDigest,
   getVerifierDefinition,
   isCompletePassingBatch,
+  verifierDefinitionDigest,
   type IssueCriterionContract,
   type VerificationBatch,
   type VerificationResult
@@ -36,6 +38,8 @@ interface VerificationRunRow {
   generationStageFormatVersion: number | null;
   generationWorkspaceRootKey: string | null;
   generationWorkspaceRelativePath: string | null;
+  controlProfile: unknown;
+  controlProfileReceipt: unknown;
 }
 
 interface VerificationResultRow {
@@ -54,6 +58,7 @@ interface VerificationResultRow {
 export interface PinnedReviewSource {
   verificationRunId: string;
   generation: RunnerGenerationPin;
+  controlProfile: RunnerControlProfile;
 }
 
 export async function loadIssueCriteria(client: Queryable, issueId: string, criteriaRevision: number): Promise<IssueCriterionContract[]> {
@@ -111,7 +116,11 @@ export async function persistVerificationBatch(client: pg.PoolClient, input: { c
       generation?.stageFormatVersion ?? null,
       generation && workspace ? workspace.rootKey : null,
       generation && workspace ? workspace.relativePath : null,
-      JSON.stringify(input.batch.environmentFingerprint),
+      JSON.stringify({
+        ...input.batch.environmentFingerprint,
+        controlProfile: input.batch.controlProfile,
+        controlProfileReceipt: input.batch.controlProfileReceipt
+      }),
       JSON.stringify(input.batch.artifactManifest),
       input.batch.artifactManifestSha256,
       input.batch.startedAt,
@@ -172,6 +181,9 @@ export async function pinIssueReviewSource(client: pg.PoolClient, input: {
        AND vr.workspace_generation_stage_format_version = $5
        AND vr.workspace_generation_root_key IS NOT NULL
        AND vr.workspace_generation_relative_path IS NOT NULL
+       AND jsonb_typeof(vr.environment_fingerprint -> 'controlProfile') = 'object'
+       AND jsonb_typeof(vr.environment_fingerprint -> 'controlProfileReceipt') = 'object'
+       AND vr.environment_fingerprint -> 'controlProfileReceipt' -> 'result' ->> 'outcome' = 'pass'
      RETURNING i.id`,
     [input.verificationRunId, input.issueId, input.companyId, input.openingStatusVersion, RUNNER_STAGE_FORMAT_VERSION]
   );
@@ -199,6 +211,8 @@ export async function loadPinnedReviewSource(
             workspace_generation_stage_format_version AS "generationStageFormatVersion",
             workspace_generation_root_key AS "generationWorkspaceRootKey",
             workspace_generation_relative_path AS "generationWorkspaceRelativePath",
+            environment_fingerprint -> 'controlProfile' AS "controlProfile",
+            environment_fingerprint -> 'controlProfileReceipt' AS "controlProfileReceipt",
             artifact_manifest AS "artifactManifest", artifact_manifest_sha256 AS "artifactManifestSha256"
      FROM issue_verification_runs
      WHERE id = $1::uuid AND issue_id = $2 AND criteria_revision = $3 AND source = 'worker' AND outcome = 'passed'
@@ -206,7 +220,8 @@ export async function loadPinnedReviewSource(
     [input.verificationRunId, input.issueId, input.criteriaRevision, input.executionContractRevision, input.executionContractDigest]
   );
   const run = result.rows[0];
-  if (!run || !hasRunGeneration(run) || !(await isStoredRunCompletePassing(client, criteria, run))) return undefined;
+  const controlProfile = run ? controlProfileFromRow(run) : undefined;
+  if (!run || !controlProfile || !hasRunGeneration(run) || !(await isStoredRunCompletePassing(client, criteria, run))) return undefined;
   return {
     verificationRunId: run.id,
     generation: {
@@ -218,7 +233,8 @@ export async function loadPinnedReviewSource(
         relativePath: run.generationWorkspaceRelativePath
       },
       workspaceFingerprint: run.workspaceFingerprint
-    }
+    },
+    controlProfile
   };
 }
 
@@ -267,6 +283,8 @@ export async function hasCurrentPinnedReviewerVerificationBatch(client: Queryabl
             workspace_generation_stage_format_version AS "generationStageFormatVersion",
             workspace_generation_root_key AS "generationWorkspaceRootKey",
             workspace_generation_relative_path AS "generationWorkspaceRelativePath",
+            environment_fingerprint -> 'controlProfile' AS "controlProfile",
+            environment_fingerprint -> 'controlProfileReceipt' AS "controlProfileReceipt",
             artifact_manifest AS "artifactManifest", artifact_manifest_sha256 AS "artifactManifestSha256"
      FROM issue_verification_runs
      WHERE issue_id = $1 AND criteria_revision = $2 AND source = 'reviewer' AND issue_status_version = $3
@@ -291,11 +309,28 @@ export async function hasCurrentPinnedReviewerVerificationBatch(client: Queryabl
     ]
   );
   const run = reviewer.rows[0];
-  return Boolean(run && hasRunGeneration(run) && await isStoredRunCompletePassing(client, criteria, run));
+  return Boolean(
+    run
+    && hasRunGeneration(run)
+    && sameControlProfile(controlProfileFromRow(run), source.controlProfile)
+    && await isStoredRunCompletePassing(client, criteria, run)
+  );
 }
 
 async function isStoredRunCompletePassing(client: Queryable, criteria: readonly IssueCriterionContract[], run: VerificationRunRow): Promise<boolean> {
   if (run.registryDigest !== VERIFIER_REGISTRY_DIGEST || run.contractDigest !== criteriaContractDigest(criteria)) return false;
+  const controlProfileReceipt = controlProfileReceiptFromRow(run);
+  const controlProfileVerifierDigest = verifierDefinitionDigest("npm.typecheck.v1");
+  if (
+    !controlProfileReceipt
+    || !controlProfileVerifierDigest
+    || !hasRunGeneration(run)
+    || controlProfileReceipt.verifierDefinitionDigest !== controlProfileVerifierDigest
+    || controlProfileReceipt.workspaceFingerprint !== run.workspaceFingerprint
+    || controlProfileReceipt.generation.generationId !== run.generationId
+    || controlProfileReceipt.generation.contentSha256 !== run.generationContentSha256
+    || controlProfileReceipt.generation.stageFormatVersion !== run.generationStageFormatVersion
+  ) return false;
   const result = await client.query<VerificationResultRow>(
     `SELECT criterion_id AS "criterionId", verifier_key AS "verifierKey", verifier_definition_sha256 AS "verifierDefinitionDigest",
             outcome, exit_code AS "exitCode", duration_ms AS "durationMs", stdout_sha256 AS "stdoutSha256", stderr_sha256 AS "stderrSha256",
@@ -316,9 +351,28 @@ async function isStoredRunCompletePassing(client: Queryable, criteria: readonly 
     outcome: run.outcome,
     registryDigest: run.registryDigest,
     contractDigest: run.contractDigest,
+    controlProfile: controlProfileFromRow(run) ?? null,
+    controlProfileReceipt,
     artifactManifest: run.artifactManifest,
     artifactManifestSha256: run.artifactManifestSha256
   }, result.rows);
+}
+
+function controlProfileFromRow(run: Pick<VerificationRunRow, "controlProfile">): RunnerControlProfile | undefined {
+  const parsed = runnerControlProfileSchema.safeParse(run.controlProfile);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function controlProfileReceiptFromRow(run: Pick<VerificationRunRow, "controlProfileReceipt">): RunnerControlProfileReceipt | undefined {
+  const parsed = runnerControlProfileReceiptSchema.safeParse(run.controlProfileReceipt);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function sameControlProfile(left: RunnerControlProfile | undefined, right: RunnerControlProfile): boolean {
+  return left?.id === right.id
+    && left.digest === right.digest
+    && left.suiteDigest === right.suiteDigest
+    && left.trustLevel === right.trustLevel;
 }
 
 function hasRunGeneration(run: VerificationRunRow): run is VerificationRunRow & {

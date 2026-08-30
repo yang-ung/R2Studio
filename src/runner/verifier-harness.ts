@@ -1,13 +1,21 @@
-import { access, cp, mkdir, readdir, symlink } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import {
+  assertControlPlaneVerifierProfile,
+  assertControlPlaneVerifierProfileEnvironment,
+  controlPlaneVerifierSuitePath,
+  writeControlPlaneTypecheckConfig
+} from "./control-plane-verifier-profile.js";
 
 type VerifierMode = "typecheck" | "test" | "build";
 
 interface FixedProgram {
   executable: string;
   args: string[];
+  environment?: Readonly<Record<string, string>>;
 }
 
 const CHILD_TERMINATION_GRACE_MS = 3_000;
@@ -19,11 +27,18 @@ const CHILD_TERMINATION_GRACE_MS = 3_000;
 async function main(): Promise<void> {
   const mode = parseMode(process.argv[2]);
   const workspace = await prepareWorkspace();
-  const programs = await programsFor(mode, workspace);
-  for (const program of programs) {
-    const exitCode = await runProgram(program, workspace);
-    if (exitCode !== 0) process.exitCode = exitCode;
-    if (exitCode !== 0) return;
+  const profileRoot = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "r2studio-control-profile-"));
+  try {
+    assertControlPlaneVerifierProfileEnvironment(process.env);
+    assertControlPlaneVerifierProfile(workspace);
+    const programs = await programsFor(mode, workspace, profileRoot);
+    for (const program of programs) {
+      const exitCode = await runProgram(program, workspace);
+      if (exitCode !== 0) process.exitCode = exitCode;
+      if (exitCode !== 0) return;
+    }
+  } finally {
+    await rm(profileRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
   }
 }
 
@@ -70,16 +85,31 @@ function parseMode(value: string | undefined): VerifierMode {
   throw new Error("image-owned verifier harness mode가 올바르지 않습니다.");
 }
 
-async function programsFor(mode: VerifierMode, workspace: string): Promise<FixedProgram[]> {
-  const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+async function programsFor(mode: VerifierMode, workspace: string, profileRoot: string): Promise<FixedProgram[]> {
+  const appRoot = controlPlaneRoot();
   const binary = (name: "tsc" | "vite"): string => join(appRoot, "node_modules", ".bin", process.platform === "win32" ? `${name}.cmd` : name);
+  const suite = controlPlaneSuiteProgram(appRoot, workspace);
   if (mode === "typecheck") {
+    const backendConfig = join(profileRoot, "backend.tsconfig.json");
+    const webConfig = join(profileRoot, "web.tsconfig.json");
+    writeControlPlaneTypecheckConfig("backend", workspace, backendConfig);
+    writeControlPlaneTypecheckConfig("web", workspace, webConfig);
     return [
-      { executable: binary("tsc"), args: ["--noEmit"] },
-      { executable: binary("tsc"), args: ["--noEmit", "-p", "web/tsconfig.json"] }
+      { executable: binary("tsc"), args: ["--noEmit", "--project", backendConfig] },
+      { executable: binary("tsc"), args: ["--noEmit", "--project", webConfig] },
+      suite
     ];
   }
-  if (mode === "build") return [{ executable: binary("vite"), args: ["build", "--config", "web/vite.config.ts"] }];
+  if (mode === "build") {
+    return [{
+      executable: binary("vite"),
+      args: ["build", "--config", join(appRoot, "src", "runner", "control-plane-vite-config.mjs")],
+      environment: {
+        R2STUDIO_VERIFIER_WORKSPACE_ROOT: workspace,
+        R2STUDIO_VERIFIER_BUILD_OUTPUT: join(profileRoot, "build")
+      }
+    }, suite];
+  }
   const testDirectory = join(workspace, "test");
   const entries = await readdir(testDirectory, { withFileTypes: true }).catch(() => {
     throw new Error("image-owned verifier harness가 workspace test 디렉터리를 읽을 수 없습니다.");
@@ -89,12 +119,25 @@ async function programsFor(mode: VerifierMode, workspace: string): Promise<Fixed
     .map((entry) => join("test", entry.name))
     .sort((left, right) => left.localeCompare(right));
   if (testFiles.length === 0) throw new Error("image-owned verifier harness는 workspace test 파일이 하나 이상 필요합니다.");
-  return [{
+  // profile suite는 candidate test보다 먼저 실행한다. 후보 test의 skip·assertion 약화는
+  // 기능 regression에 대한 약한 신호일 뿐 control-plane baseline을 우회할 수 없다.
+  return [suite, {
     executable: process.execPath,
     // Node test runner의 파일별 병렬 child가 pids_limit를 무제한 소진하지 않도록
     // sandbox 내부에서는 동시성을 2로 고정한다. 각 파일은 같은 immutable toolchain을 사용한다.
     args: ["--import", join(appRoot, "node_modules", "tsx", "dist", "loader.mjs"), "--test", "--test-concurrency=2", ...testFiles]
   }];
+}
+
+function controlPlaneSuiteProgram(appRoot: string, workspace: string): FixedProgram {
+  return {
+    executable: process.execPath,
+    args: ["--import", join(appRoot, "node_modules", "tsx", "dist", "loader.mjs"), controlPlaneVerifierSuitePath(), workspace]
+  };
+}
+
+function controlPlaneRoot(): string {
+  return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 }
 
 async function runProgram(program: FixedProgram, workspace: string): Promise<number> {
@@ -118,9 +161,18 @@ async function runProgram(program: FixedProgram, workspace: string): Promise<num
       killTimer.unref();
     };
     try {
+      // Node의 test runner가 설정하는 이 내부 marker를 inherited child에 넘기면
+      // candidate test runner가 재귀 실행으로 판단해 file 실행 자체를 건너뛸 수 있다.
+      const { NODE_TEST_CONTEXT: _nodeTestContext, ...baseEnvironment } = process.env;
       child = spawn(program.executable, program.args, {
         cwd: workspace,
-        env: process.env,
+        env: {
+          ...baseEnvironment,
+          ...program.environment,
+          // profile regression fixture가 candidate test corpus 안에서 다시 harness를 기동해
+          // 무한 재귀하지 않도록, nested control-plane test만 식별하는 비밀 아닌 marker다.
+          R2STUDIO_CONTROL_PLANE_HARNESS_ACTIVE: "1"
+        },
         stdio: "inherit",
         shell: false,
         // watchdog이 harness에 TERM을 주면 source test/build가 만든 보통의 descendant도

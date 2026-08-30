@@ -15,11 +15,28 @@ import type {
   RunnerWorkspaceFileVerifierRequest,
   RunnerWorkspaceFileVerifierResult
 } from "../src/worker/runner-client.js";
-import { VERIFIER_REGISTRY_DIGEST, criteriaFromInput, evaluateVerificationBatch, isCompletePassingBatch, structuredIssueCriterionSchema } from "../src/worker/verifiers.js";
+import { VERIFIER_REGISTRY_DIGEST, criteriaFromInput, evaluateVerificationBatch, isCompletePassingBatch, structuredIssueCriterionSchema, verifierDefinitionDigest } from "../src/worker/verifiers.js";
 import { ensureWorkspaceReference } from "../src/worker/workspace-policy.js";
 import { captureVerifierArtifact, VerifierArtifactError } from "../src/shared/verifier-artifact.js";
 import { runnerVerificationBatchResultSchema } from "../src/shared/runner-contract.js";
 import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
+
+const testControlProfile = {
+  id: "evidence-gate-test.v1",
+  digest: "a".repeat(64),
+  suiteDigest: "b".repeat(64),
+  trustLevel: "self_hosted_untrusted" as const
+};
+
+function controlProfileReceipt(workspaceFingerprint: string, generation: { generationId: string; contentSha256: string; stageFormatVersion: number }) {
+  return {
+    verifierKey: "npm.typecheck.v1" as const,
+    verifierDefinitionDigest: verifierDefinitionDigest("npm.typecheck.v1")!,
+    workspaceFingerprint,
+    generation,
+    result: { outcome: "pass" as const, exitCode: 0 as const, durationMs: 1, stdoutSha256: sha256(""), stderrSha256: sha256(""), outputExcerpt: "control profile baseline pass" }
+  };
+}
 
 function workspaceFileCriterion(id: string, artifactPath: string): ReturnType<typeof structuredIssueCriterionSchema.parse> {
   return structuredIssueCriterionSchema.parse({ id, description: "등록된 산출물 파일이 workspace 안에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath } });
@@ -87,6 +104,7 @@ test("legacy criterion, 누락 결과, registry fingerprint 불일치는 PASS를
     const criteria = criteriaFromInput([workspaceFileCriterion("report", "report.md")]);
     const batch = await evaluateVerificationBatch({ criteria, workspace: approvedWorkspace, runnerClient: workspaceFileRunner(approvedWorkspace.path) });
     assert.equal(isCompletePassingBatch(criteria, { ...batch, registryDigest: "0".repeat(64) }, batch.results), false);
+    assert.equal(isCompletePassingBatch(criteria, { ...batch, controlProfileReceipt: null }, batch.results), false);
     assert.equal(isCompletePassingBatch(criteria, batch, []), false);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -193,16 +211,19 @@ function workspaceFileRunner(workspacePath: string): RunnerClient {
         return { criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, ...result };
       }));
       const artifactManifest = results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+      const generation = {
+        generationId: "00000000-0000-4000-8000-000000000101",
+        contentSha256: sha256("evidence-gate-generation"),
+        stageFormatVersion: 1
+      };
       return runnerVerificationBatchResultSchema.parse({
         requestId: input.requestId,
         registryDigest: VERIFIER_REGISTRY_DIGEST,
         criteriaContractDigest: input.criteriaContractDigest,
         workspaceFingerprint,
-        generation: {
-          generationId: "00000000-0000-4000-8000-000000000101",
-          contentSha256: sha256("evidence-gate-generation"),
-          stageFormatVersion: 1
-        },
+        generation,
+        controlProfile: testControlProfile,
+        controlProfileReceipt: controlProfileReceipt(workspaceFingerprint, generation),
         environmentFingerprint: { runner: "evidence-gate-test", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
         artifactManifest,
         artifactManifestSha256: sha256(stableJson(artifactManifest)),

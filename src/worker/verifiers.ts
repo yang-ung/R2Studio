@@ -4,7 +4,7 @@ import { createRunnerClientFromEnvironment, parseRunnerVerificationBatchResult, 
 import { redactText } from "../shared/redaction.js";
 import { relativeArtifactPathSchema, type ArtifactManifestEntry as SharedArtifactManifestEntry } from "../shared/verifier-artifact.js";
 import { sameRunnerGeneration, type RunnerGeneration, type RunnerGenerationPin } from "../shared/runner-generation.js";
-import type { RunnerVerificationBatchCriterion, RunnerVerificationBatchCriterionResult, RunnerWorkspaceReference } from "../shared/runner-contract.js";
+import type { RunnerControlProfile, RunnerControlProfileReceipt, RunnerVerificationBatchCriterion, RunnerVerificationBatchCriterionResult, RunnerWorkspaceReference } from "../shared/runner-contract.js";
 import {
   VERIFIER_REGISTRY_DIGEST,
   getVerifierDefinition,
@@ -90,6 +90,8 @@ export interface VerificationBatch {
   workspace: RunnerWorkspaceReference | null;
   workspaceFingerprint: string;
   generation: RunnerGeneration | null;
+  controlProfile: RunnerControlProfile | null;
+  controlProfileReceipt: RunnerControlProfileReceipt | null;
   environmentFingerprint: Record<string, string>;
   artifactManifest: ArtifactManifestEntry[];
   artifactManifestSha256: string;
@@ -113,7 +115,7 @@ export function criteriaContractDigest(criteria: readonly IssueCriterionContract
  * verification batch의 source 접근·fingerprint·artifact capture는 Runner만 한다.
  * Worker는 source-controlled criterion 계약과 Runner 응답의 상호 결속만 검증한다.
  */
-export async function evaluateVerificationBatch(input: { criteria: readonly IssueCriterionContract[]; workspace: RunnerWorkspaceReference | null; pinnedGeneration?: RunnerGenerationPin; runnerClient?: RunnerClient }): Promise<VerificationBatch> {
+export async function evaluateVerificationBatch(input: { criteria: readonly IssueCriterionContract[]; workspace: RunnerWorkspaceReference | null; pinnedGeneration?: RunnerGenerationPin; pinnedControlProfile?: RunnerControlProfile; runnerClient?: RunnerClient }): Promise<VerificationBatch> {
   const localStartedAt = new Date();
   const startedAtMs = localStartedAt.getTime();
   const contractDigest = criteriaContractDigest(input.criteria);
@@ -138,6 +140,8 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
 
   let workspaceFingerprint = sha256(workspace ? "unavailable:runner-verification-batch" : "unavailable:workspace");
   let generation: RunnerGeneration | null = null;
+  let controlProfile: RunnerControlProfile | null = null;
+  let controlProfileReceipt: RunnerControlProfileReceipt | null = null;
   let environmentFingerprint: Record<string, string> = { runner: "unavailable", registryDigest: VERIFIER_REGISTRY_DIGEST };
   let artifactManifest: ArtifactManifestEntry[] = [];
   let artifactManifestSha256 = sha256(stableJson(artifactManifest));
@@ -154,9 +158,11 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
         ...(input.pinnedGeneration ? { pinnedGeneration: input.pinnedGeneration } : {}),
         criteria: prepared.map((item) => item.request)
       }));
-      validateRunnerBatchResponse(response, requestId, contractDigest, prepared, input.pinnedGeneration);
+      validateRunnerBatchResponse(response, requestId, contractDigest, prepared, input.pinnedGeneration, input.pinnedControlProfile);
       workspaceFingerprint = response.workspaceFingerprint;
       generation = response.generation;
+      controlProfile = response.controlProfile;
+      controlProfileReceipt = response.controlProfileReceipt;
       environmentFingerprint = response.environmentFingerprint;
       artifactManifest = response.artifactManifest;
       artifactManifestSha256 = response.artifactManifestSha256;
@@ -187,6 +193,8 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
     workspace,
     workspaceFingerprint,
     generation,
+    controlProfile,
+    controlProfileReceipt,
     environmentFingerprint,
     artifactManifest,
     artifactManifestSha256,
@@ -200,8 +208,8 @@ export function hasVerificationGeneration(batch: Pick<VerificationBatch, "genera
   return batch.generation !== null;
 }
 
-export function isCompletePassingBatch(criteria: readonly IssueCriterionContract[], batch: Pick<VerificationBatch, "outcome" | "registryDigest" | "contractDigest" | "artifactManifest" | "artifactManifestSha256">, results: readonly VerificationResult[]): boolean {
-  if (criteria.length === 0 || batch.outcome !== "passed" || batch.registryDigest !== VERIFIER_REGISTRY_DIGEST || batch.contractDigest !== criteriaContractDigest(criteria)) return false;
+export function isCompletePassingBatch(criteria: readonly IssueCriterionContract[], batch: Pick<VerificationBatch, "outcome" | "registryDigest" | "contractDigest" | "controlProfile" | "controlProfileReceipt" | "artifactManifest" | "artifactManifestSha256">, results: readonly VerificationResult[]): boolean {
+  if (criteria.length === 0 || batch.outcome !== "passed" || batch.controlProfile === null || batch.controlProfileReceipt === null || batch.controlProfileReceipt.result.outcome !== "pass" || batch.controlProfileReceipt.result.exitCode !== 0 || batch.registryDigest !== VERIFIER_REGISTRY_DIGEST || batch.contractDigest !== criteriaContractDigest(criteria)) return false;
   if (batch.artifactManifestSha256 !== sha256(stableJson(batch.artifactManifest))) return false;
   const byCriterionId = new Map<string, VerificationResult>();
   for (const result of results) {
@@ -277,7 +285,8 @@ function validateRunnerBatchResponse(
   requestId: string,
   contractDigest: string,
   prepared: readonly Extract<PreparedRunnerCriterion, { kind: "runner" }>[],
-  pinnedGeneration: RunnerGenerationPin | undefined
+  pinnedGeneration: RunnerGenerationPin | undefined,
+  pinnedControlProfile: RunnerControlProfile | undefined
 ): void {
   if (response.requestId !== requestId) throw new Error("runner verification batch requestId가 요청과 일치하지 않습니다.");
   if (response.registryDigest !== VERIFIER_REGISTRY_DIGEST || response.environmentFingerprint.registryDigest !== VERIFIER_REGISTRY_DIGEST) {
@@ -286,6 +295,20 @@ function validateRunnerBatchResponse(
   if (response.criteriaContractDigest !== contractDigest) throw new Error("runner verification batch criteria contract digest가 요청과 일치하지 않습니다.");
   if (pinnedGeneration && (!sameRunnerGeneration(response.generation, pinnedGeneration) || response.workspaceFingerprint !== pinnedGeneration.workspaceFingerprint)) {
     throw new Error("runner verification batch generation이 Reviewer가 pin한 Builder evidence와 일치하지 않습니다.");
+  }
+  if (pinnedControlProfile && !sameControlProfile(response.controlProfile, pinnedControlProfile)) {
+    throw new Error("runner verification batch control-plane profile이 Builder evidence와 일치하지 않습니다.");
+  }
+  const expectedControlProfileDigest = verifierDefinitionDigest("npm.typecheck.v1");
+  if (
+    !expectedControlProfileDigest
+    || response.controlProfileReceipt.verifierDefinitionDigest !== expectedControlProfileDigest
+    || response.controlProfileReceipt.workspaceFingerprint !== response.workspaceFingerprint
+    || !sameRunnerGeneration(response.controlProfileReceipt.generation, response.generation)
+    || response.controlProfileReceipt.result.outcome !== "pass"
+    || response.controlProfileReceipt.result.exitCode !== 0
+  ) {
+    throw new Error("runner verification batch control-plane profile baseline receipt가 현재 generation과 일치하지 않습니다.");
   }
   const startedAt = Date.parse(response.startedAt);
   const finishedAt = Date.parse(response.finishedAt);
@@ -308,6 +331,13 @@ function validateRunnerBatchResponse(
   const expectedManifest = response.results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
   if (!artifactManifestMatches(response.artifactManifest, expectedManifest)) throw new Error("runner verification batch artifact manifest가 result evidence와 일치하지 않습니다.");
   if (response.artifactManifestSha256 !== sha256(stableJson(response.artifactManifest))) throw new Error("runner verification batch artifact manifest digest가 일치하지 않습니다.");
+}
+
+function sameControlProfile(left: RunnerControlProfile, right: RunnerControlProfile): boolean {
+  return left.id === right.id
+    && left.digest === right.digest
+    && left.suiteDigest === right.suiteDigest
+    && left.trustLevel === right.trustLevel;
 }
 
 function verificationResultFromRunner(

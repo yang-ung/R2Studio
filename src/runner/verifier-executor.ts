@@ -158,7 +158,12 @@ export function imageOwnedVerifierProgram(
   options: ImageOwnedVerifierProgramOptions
 ): FixedVerifierProgram {
   const mode = imageOwnedVerifierMode(definition);
-  return { executable: options.nodeExecutable, args: [options.verifierHarnessPath, mode] };
+  // local compatibility executor도 Docker job과 같은 TS ESM resolution을 사용한다. harness가
+  // control-plane module을 .js specifier로 import하므로 plain node 실행은 source .ts를 찾지 못한다.
+  return {
+    executable: options.nodeExecutable,
+    args: ["--import", join(process.cwd(), "node_modules", "tsx", "dist", "loader.mjs"), options.verifierHarnessPath, mode]
+  };
 }
 
 function shouldCopyWorkspacePath(workspacePath: string, candidatePath: string): boolean {

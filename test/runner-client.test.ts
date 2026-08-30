@@ -9,6 +9,7 @@ import {
   HttpRunnerClient,
   RunnerUnavailableError,
   UnavailableRunnerClient,
+  verificationBatchTransportTimeoutMs,
   waitForConfiguredRunnerReady,
   type RunnerClient,
   type RunnerCodexRequest,
@@ -27,6 +28,28 @@ import { runnerVerificationBatchResultSchema } from "../src/shared/runner-contra
 import type { RunnerGenerationPin } from "../src/shared/runner-generation.js";
 
 const emptyHash = createHash("sha256").update("").digest("hex");
+const testControlProfile = {
+  id: "runner-client-test.v1",
+  digest: "a".repeat(64),
+  suiteDigest: "b".repeat(64),
+  trustLevel: "self_hosted_untrusted" as const
+};
+
+function controlProfileReceipt(workspaceFingerprint: string, generation: { generationId: string; contentSha256: string; stageFormatVersion: number }) {
+  return {
+    verifierKey: "npm.typecheck.v1" as const,
+    verifierDefinitionDigest: verifierDefinitionDigest("npm.typecheck.v1")!,
+    workspaceFingerprint,
+    generation,
+    result: { outcome: "pass" as const, exitCode: 0 as const, durationMs: 1, stdoutSha256: emptyHash, stderrSha256: emptyHash, outputExcerpt: "control profile baseline pass" }
+  };
+}
+
+test("verification batch transport timeout은 항상 실행되는 control-plane baseline 슬롯을 포함한다", () => {
+  assert.equal(verificationBatchTransportTimeoutMs(1), 720_000);
+  assert.equal(verificationBatchTransportTimeoutMs(2), 1_065_000);
+  assert.throws(() => verificationBatchTransportTimeoutMs(0));
+});
 
 class RecordingRunnerClient implements RunnerClient {
   public readonly codexRequests: RunnerCodexRequest[] = [];
@@ -98,6 +121,8 @@ class RecordingRunnerClient implements RunnerClient {
       criteriaContractDigest: input.criteriaContractDigest,
       workspaceFingerprint,
       generation,
+      controlProfile: testControlProfile,
+      controlProfileReceipt: controlProfileReceipt(workspaceFingerprint, generation),
       environmentFingerprint: { runner: "recording-runner", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
       artifactManifest,
       artifactManifestSha256: sha256(stableJson(artifactManifest)),
@@ -198,6 +223,7 @@ test("runner health capability가 없으면 매 checkout preflight에서 live he
       ready: true,
       capabilities: ["command_verifier"],
       verifierRegistryDigest: VERIFIER_REGISTRY_DIGEST,
+      controlProfile: testControlProfile,
       limits: { maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }
     }), { status: 200, headers: { "content-type": "application/json" } });
   }) as unknown as typeof fetch;
@@ -218,6 +244,7 @@ test("command verifier registry digest 불일치와 runner 기동 race는 lease 
       ready: healthRequests >= 2,
       capabilities: ["command_verifier"],
       verifierRegistryDigest: "0".repeat(64),
+      controlProfile: testControlProfile,
       limits: { maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }
     }), { status: 200, headers: { "content-type": "application/json" } });
   }) as unknown as typeof fetch;
@@ -235,6 +262,26 @@ test("command verifier registry digest 불일치와 runner 기동 race는 lease 
   const runner = new HttpRunnerClient("https://runner.example.test", environment.R2STUDIO_RUNNER_TOKEN, fetchImplementation);
   await assert.rejects(() => runner.preflight("command_verifier"), RunnerUnavailableError);
   assert.ok(healthRequests >= 3);
+});
+
+test("운영 control-plane profile pin과 다른 runner health는 checkout 전에 차단된다", async () => {
+  const fetchImplementation = (async (): Promise<Response> => new Response(JSON.stringify({
+    version: 1,
+    ready: true,
+    capabilities: ["verification_batch"],
+    verifierRegistryDigest: VERIFIER_REGISTRY_DIGEST,
+    controlProfile: { ...testControlProfile, suiteDigest: "c".repeat(64) },
+    limits: { maxConcurrentJobs: 1, maxTimeoutMs: 300_000 }
+  }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+  const runner = createRunnerClientFromEnvironment({
+    R2STUDIO_RUNNER_URL: "https://runner.example.test",
+    R2STUDIO_RUNNER_TOKEN: "0123456789abcdef0123456789abcdef",
+    R2STUDIO_RUNNER_REQUIRED_PROFILE_ID: testControlProfile.id,
+    R2STUDIO_RUNNER_REQUIRED_PROFILE_DIGEST: testControlProfile.digest,
+    R2STUDIO_RUNNER_REQUIRED_PROFILE_SUITE_DIGEST: testControlProfile.suiteDigest,
+    R2STUDIO_RUNNER_REQUIRED_PROFILE_TRUST_LEVEL: testControlProfile.trustLevel
+  }, fetchImplementation);
+  await assert.rejects(() => runner.preflight("verification_batch"), (error: unknown) => error instanceof RunnerUnavailableError && error.operation === "verification_batch");
 });
 
 test("Codex runner 요청에는 logical workspace와 prompt만 포함하고 raw 경로를 보내지 않는다", async () => {
@@ -342,6 +389,43 @@ test("Reviewer는 Builder generation과 logical workspace를 runner 요청에 pi
       }
     });
   });
+  const mismatchedProfileRunner = runnerWithBatch(async (input) => {
+    const criterion = input.criteria[0]!;
+    return batchResult(input, [{
+      criterionId: criterion.criterionId,
+      verifierKey: criterion.verifierKey,
+      verifierDefinitionDigest: criterion.verifierDefinitionDigest,
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 1,
+      stdoutSha256: emptyHash,
+      stderrSha256: emptyHash,
+      outputExcerpt: "wrong profile pass",
+      artifact: null
+    }], {
+      controlProfile: { ...testControlProfile, digest: "c".repeat(64) }
+    });
+  });
+  const mismatchedReceiptRunner = runnerWithBatch(async (input) => {
+    const criterion = input.criteria[0]!;
+    const generation = input.pinnedGeneration
+      ? { generationId: input.pinnedGeneration.generationId, contentSha256: input.pinnedGeneration.contentSha256, stageFormatVersion: input.pinnedGeneration.stageFormatVersion }
+      : { generationId: "00000000-0000-4000-8000-000000000303", contentSha256: sha256("unexpected-generation"), stageFormatVersion: 1 };
+    return batchResult(input, [{
+      criterionId: criterion.criterionId,
+      verifierKey: criterion.verifierKey,
+      verifierDefinitionDigest: criterion.verifierDefinitionDigest,
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 1,
+      stdoutSha256: emptyHash,
+      stderrSha256: emptyHash,
+      outputExcerpt: "wrong baseline receipt pass",
+      artifact: null
+    }], {
+      controlProfileReceipt: controlProfileReceipt("0".repeat(64), generation)
+    });
+  });
   try {
     const criteria = criteriaFromInput([{ id: "npm-test", description: "Reviewer는 Builder가 검증한 generation만 재검증한다.", verifierKey: "npm.test.v1", verifierConfig: {} }]);
     const matchingBatch = await evaluateVerificationBatch({ criteria, workspace, pinnedGeneration: pin, runnerClient: matchingRunner });
@@ -359,6 +443,26 @@ test("Reviewer는 Builder generation과 logical workspace를 runner 요청에 pi
     assert.equal(mismatchedBatch.outcome, "error");
     assert.equal(mismatchedBatch.generation, null);
     assert.equal(mismatchedBatch.results[0]?.outcome, "error");
+
+    const mismatchedProfileBatch = await evaluateVerificationBatch({
+      criteria,
+      workspace,
+      pinnedGeneration: pin,
+      pinnedControlProfile: testControlProfile,
+      runnerClient: mismatchedProfileRunner
+    });
+    assert.equal(mismatchedProfileBatch.outcome, "error");
+    assert.equal(mismatchedProfileBatch.controlProfile, null);
+
+    const mismatchedReceiptBatch = await evaluateVerificationBatch({
+      criteria,
+      workspace,
+      pinnedGeneration: pin,
+      pinnedControlProfile: testControlProfile,
+      runnerClient: mismatchedReceiptRunner
+    });
+    assert.equal(mismatchedReceiptBatch.outcome, "error");
+    assert.equal(mismatchedReceiptBatch.controlProfileReceipt, null);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -374,6 +478,7 @@ test("in-process runner가 모순된 verifier 결과를 반환해도 PASS eviden
       registryDigest: VERIFIER_REGISTRY_DIGEST,
       criteriaContractDigest: input.criteriaContractDigest,
       workspaceFingerprint: sha256("malformed"),
+      controlProfile: testControlProfile,
       environmentFingerprint: { runner: "malformed", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
       artifactManifest: [],
       artifactManifestSha256: sha256("[]"),
@@ -538,6 +643,8 @@ function batchResult(input: RunnerVerificationBatchRequest, results: readonly Re
     criteriaContractDigest: input.criteriaContractDigest,
     workspaceFingerprint,
     generation,
+    controlProfile: testControlProfile,
+    controlProfileReceipt: controlProfileReceipt(workspaceFingerprint, generation),
     environmentFingerprint: { runner: "runner-client-test", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
     artifactManifest,
     artifactManifestSha256: sha256(stableJson(artifactManifest)),

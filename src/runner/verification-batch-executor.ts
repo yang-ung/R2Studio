@@ -14,6 +14,7 @@ import { RunnerRequestError } from "./contracts.js";
 import type { StageFreshnessValidator } from "./stage-freshness.js";
 import { sameRunnerWorkspaceReference } from "../shared/runner-generation.js";
 import { resolveCurrentStageGeneration, resolvePinnedStageGeneration } from "./stage-generation.js";
+import { CONTROL_PLANE_VERIFIER_PROFILE_EVIDENCE } from "./control-plane-verifier-profile.js";
 import type { CommandVerifierExecutor } from "./verifier-executor.js";
 import type { WorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
 
@@ -60,6 +61,7 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
     } else {
       await this.options.stageFreshnessValidator.assertFresh(input.workspace, { generation: stage.generation, workspaceFingerprint });
     }
+    const controlProfileResult = await this.executeControlProfileBaseline(input.workspace, workspaceFingerprint, stage.workspaceRoots, stage.generation);
     const results: RunnerVerificationBatchCriterionResult[] = [];
     for (const criterion of input.criteria) {
       if (criterion.verifierKey === "workspace.file.v1") {
@@ -77,17 +79,21 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
       if (!definition || definition.kind !== "command") {
         throw new RunnerRequestError(422, "verification batch에 등록되지 않은 command verifier가 포함되었습니다.");
       }
-      const result = await this.options.commandVerifierExecutor.execute({
-        verifierKey: criterion.verifierKey,
-        verifierDefinitionDigest: criterion.verifierDefinitionDigest,
-        timeoutMs: definition.timeoutMs,
-        workspaceFingerprint,
-        workspace: input.workspace
-      }, {
-        workspaceRoots: stage.workspaceRoots,
-        stageRoot: this.options.stageRoot,
-        stageGeneration: stage.generation
-      });
+      // profile baseline 자체가 npm.typecheck.v1의 image-owned fixed typecheck/suite다.
+      // Issue가 이 criterion을 명시한 경우 동일 generation에서 한 번 더 실행하지 않고 receipt를 재사용한다.
+      const result = criterion.verifierKey === "npm.typecheck.v1"
+        ? controlProfileResult
+        : await this.options.commandVerifierExecutor.execute({
+          verifierKey: criterion.verifierKey,
+          verifierDefinitionDigest: criterion.verifierDefinitionDigest,
+          timeoutMs: definition.timeoutMs,
+          workspaceFingerprint,
+          workspace: input.workspace
+        }, {
+          workspaceRoots: stage.workspaceRoots,
+          stageRoot: this.options.stageRoot,
+          stageGeneration: stage.generation
+        });
       results.push({ criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, artifact: null, ...result });
     }
     // Builder batch 중 current pointer 또는 raw source가 바뀌면 결과를 current evidence로
@@ -103,6 +109,14 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
       criteriaContractDigest: input.criteriaContractDigest,
       workspaceFingerprint,
       generation: stage.generation,
+      controlProfile: CONTROL_PLANE_VERIFIER_PROFILE_EVIDENCE,
+      controlProfileReceipt: {
+        verifierKey: "npm.typecheck.v1",
+        verifierDefinitionDigest: verifierDefinitionDigest("npm.typecheck.v1")!,
+        workspaceFingerprint,
+        generation: stage.generation,
+        result: controlProfileResult
+      },
       environmentFingerprint: {
         runner: "r2studio-runner.v1",
         node: process.version,
@@ -129,6 +143,38 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
         throw new RunnerRequestError(422, "verification batch verifier kind가 registry와 일치하지 않습니다.");
       }
     }
+  }
+
+  /**
+ * Issue가 workspace.file만 요청해도 fixed typecheck/profile baseline은 항상 먼저 실행한다.
+ * 그렇지 않으면 source-controlled criterion 선택이 command evaluator 전체를 우회할 수 있다.
+   */
+  private async executeControlProfileBaseline(
+    workspace: RunnerVerificationBatchRequest["workspace"],
+    workspaceFingerprint: string,
+    workspaceRoots: Record<string, string>,
+    generation: RunnerVerificationBatchResult["generation"]
+  ) {
+    const definition = getVerifierDefinition("npm.typecheck.v1");
+    const definitionDigest = verifierDefinitionDigest("npm.typecheck.v1");
+    if (!definition || definition.kind !== "command" || !definitionDigest) {
+      throw new RunnerRequestError(422, "control-plane profile baseline registry를 초기화하지 못했습니다.");
+    }
+    const result = await this.options.commandVerifierExecutor.execute({
+      verifierKey: definition.key,
+      verifierDefinitionDigest: definitionDigest,
+      timeoutMs: definition.timeoutMs,
+      workspaceFingerprint,
+      workspace
+    }, {
+      workspaceRoots,
+      stageRoot: this.options.stageRoot,
+      stageGeneration: generation
+    });
+    if (result.outcome !== "pass" || result.exitCode !== 0) {
+      throw new RunnerRequestError(422, "control-plane verifier profile baseline이 PASS가 아닙니다.");
+    }
+    return result;
   }
 }
 
