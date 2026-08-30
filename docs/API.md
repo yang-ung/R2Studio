@@ -5,6 +5,8 @@
 - Base URL: `/api`
 - 요청·응답: `application/json` (`204 No Content` 제외)
 - 요청 본문 제한: 256 KiB
+- CORS: `Origin` header가 없는 same-origin·non-browser 요청은 유지한다. browser cross-origin 요청은 `R2STUDIO_API_CORS_ALLOWED_ORIGINS`의 exact HTTPS origin만 허용하며, 허용된 preflight는 `GET, POST, PUT, PATCH`와 `Authorization, Content-Type, X-R2-Company-Id, X-Request-Id`만 열고 cookie credential은 허용하지 않는다.
+- 요청 제한: `/health`, `/ready`, 성공한 CORS preflight를 제외한 `/api` 요청은 socket peer IP별 고정 window rate limit을 적용한다. `X-Forwarded-For`는 신뢰하지 않으므로 trusted proxy 배포에는 별도 edge limiter가 필요하다.
 - 인증: `GET /health`, `GET /ready`를 제외한 모든 endpoint는 `Authorization: Bearer <opaque-token>`을 요구한다.
 - 회사 범위: token의 활성 membership 하나를 사용한다. 활성 membership이 둘 이상이면 `X-R2-Company-Id: <uuid>`로 하나를 선택해야 한다. 이 header는 하이픈 UUID 표기 하나여야 하며 빈 값, 복수 값, 비 UUID 값은 token DB 조회 전에 거부한다.
 - 날짜: ISO 8601 UTC 문자열
@@ -16,7 +18,7 @@ token 원문은 DB에 저장하지 않고 SHA-256 hash만 저장한다. API 시�
 
 대시보드는 `GET /session`의 서버 확정 역할을 먼저 읽고, owner 전용 `/agents`와 owner·approver 전용 `/approvals` 요청 및 조작 버튼을 해당 역할에서만 사용한다. 클라이언트의 이 분기는 UX를 위한 것이며, 권한의 최종 경계는 각 API endpoint의 서버 검사다.
 
-Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/membership 또는 역할 거부는 `403`, 복수 membership에서 회사 header를 생략하거나 잘못된 header 형식은 `400`이다. Zod 입력 검증 실패는 `400`, 존재하지 않는 자원은 `404`, 상태 불변조건 위반은 `409`, 예상하지 못한 오류는 `500`을 반환한다. 오류 응답의 기본 형태는 다음과 같다.
+Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/membership 또는 역할 거부는 `403`, 비허용 browser origin은 `403` (`CORS_ORIGIN_DENIED`), 복수 membership에서 회사 header를 생략하거나 잘못된 header 형식은 `400`이다. JSON 256 KiB 초과는 `413` (`REQUEST_BODY_TOO_LARGE`), socket peer 요청 한도 초과는 `429` (`RATE_LIMITED`, `Retry-After` 포함), Zod 입력 검증 실패는 `400`, 존재하지 않는 자원은 `404`, 상태 불변조건 위반은 `409`, 예상하지 못한 오류는 `500`을 반환한다. 오류 응답의 기본 형태는 다음과 같다.
 
 ```json
 { "error": "사람이 이해할 수 있는 오류 메시지" }

@@ -4,7 +4,7 @@
 
 R2Studio 0.1.0은 접근이 통제된 내부 운영 환경용이다. API Bearer 인증, principal membership 역할 검사, application-level company resource filter, logical workspace containment, HTTP Runtime egress allowlist, best-effort redaction, Builder→Reviewer runner generation provenance pin, candidate producer binding seal, API/Worker PostgreSQL role 분리와 tenant RLS가 구현되어 있다. `019_default_privilege_guard.sql`은 schema/auth owner의 global·public default ACL에서 owner 외 grant 또는 grant option을 차단한다. 이 사실만으로 공용 인터넷 또는 적대적 Runtime 실행에 안전하다는 뜻은 아니다.
 
-특히 OIDC/외부 identity provider, user-to-DB identity, 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path, TLS 종료, rate limit, secret manager, 모든 Runtime의 VM 격리, WORM evidence store, generation retention/GC은 아직 구현되지 않았다. `r2studio_bootstrap`은 one-shot container와 별개로 지속하는 LOGIN role이다. `021` binding과 superuser-only token rotate/revoke는 arbitrary tenant/identity bootstrap과 token lifecycle을 제한하지만 LOGIN 자체의 one-shot 폐기는 아직 P1이며, live writer와 production multi-tenant 운영의 blocker다. command verifier마다 disposable Docker job을 만드는 baseline은 구현됐지만 Docker-socket supervisor와 local control-plane build context는 여전히 강한 TCB다. 개발 Compose의 PostgreSQL, API, Web published port는 host loopback에만 바인딩하지만, 이는 원격 ingress 감소일 뿐 신뢰 경계나 tenant 격리를 완성하지 않는다.
+특히 OIDC/외부 identity provider, user-to-DB identity, 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path, TLS 종료, distributed edge rate limit, secret manager, 모든 Runtime의 VM 격리, WORM evidence store, generation retention/GC은 아직 구현되지 않았다. `r2studio_bootstrap`은 one-shot container와 별개로 지속하는 LOGIN role이다. `021` binding과 superuser-only token rotate/revoke는 arbitrary tenant/identity bootstrap과 token lifecycle을 제한하지만 LOGIN 자체의 one-shot 폐기는 아직 P1이며, live writer와 production multi-tenant 운영의 blocker다. command verifier마다 disposable Docker job을 만드는 baseline은 구현됐지만 Docker-socket supervisor와 local control-plane build context는 여전히 강한 TCB다. 개발 Compose의 PostgreSQL, API, Web published port는 host loopback에만 바인딩하지만, 이는 원격 ingress 감소일 뿐 신뢰 경계나 tenant 격리를 완성하지 않는다.
 
 ## 신뢰 경계
 
@@ -78,6 +78,7 @@ HTTP allowlist는 fetch 직전 URL 검증일 뿐 DNS pinning, hostname 재해석
 - 유휴 PostgreSQL 연결 오류 listener, 단일 in-flight Worker scheduler, SIGTERM drain, Compose restart 정책
 - request/response payload, Worker 오류·checkpoint·audit/activity payload, verifier excerpt에 대한 best-effort redaction
 - `X-Request-Id`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`
+- API는 `R2STUDIO_API_CORS_ALLOWED_ORIGINS`의 exact HTTPS origin 외 browser 요청을 `403`으로 거부하고, cookie credential CORS를 열지 않는다. empty allowlist가 기본값이다. `/health`, `/ready`, 성공한 preflight 외 `/api`는 socket peer IP별 process-local bounded rate limit을 적용하며 proxy header는 신뢰하지 않는다. 추적 map은 10,000 client로 상한을 두고 포화 시 새 client를 `429`로 fail-closed한다.
 
 redaction은 환경 변수 이름/알려진 token·URI 패턴/민감 object key 및 현재 환경의 일부 secret 값을 치환한다. arbitrary encoding, 짧은 비밀, artifact 파일, 이미 외부로 보낸 prompt·HTTP 요청, DB backup을 포괄적으로 탐지하지 못한다. secret manager나 data-loss-prevention 경계가 아니다.
 
@@ -95,14 +96,14 @@ redaction은 환경 변수 이름/알려진 token·URI 패턴/민감 object key 
 - 기존 `CodexCliRuntime`은 직접 실행 동작 회귀 테스트용으로만 남아 있고 production Worker 선택 경로에는 없다. 그 테스트 helper의 환경 정리는 production credential 경계를 보장하지 않는다.
 - API auth는 API process에서 membership role을 판정한다. Worker는 PostgreSQL에 직접 연결하지만 `r2studio_worker` role과 `session_user` service identity mapping/RLS가 기본 회사 접근만 허용한다. 다중 회사 dispatch와 compromised API credential의 arbitrary context 설정 방지는 아직 없다. persistent `r2studio_bootstrap` credential은 `021` singleton binding 밖 tenant/identity bootstrap을 거부하지만 one-shot 회전·폐기는 P1이다.
 - DB 재시작 뒤 pool 오류를 기록하고 다음 scheduler tick을 계속 시도하지만, 실행 중 Runtime abort, stale lease 회수, durable ready/health 상태와 crash recovery는 아직 없다.
-- rate limit, CORS allowlist, CSRF 모델, TLS 종료, token expiration/rotation API, anomaly detection, immutable audit export가 없다.
+- CSRF 모델, TLS 종료, trusted-proxy/distributed rate limit, token expiration/rotation API, anomaly detection, immutable audit export가 없다.
 - 실행 계약 `scope` include/exclude와 stop condition은 prompt/checkpoint 정책이다. path별 변경 차단, network containment, 실제 external action accounting·승인 resume은 없다.
 
 ## 프로덕션 전 필수 구현
 
 1. OIDC 또는 관리형 identity provider, MFA, token lifecycle과 user-to-DB identity/claim proxy
 2. persistent bootstrap LOGIN credential의 one-shot 회전/폐기, multi-company Worker dispatcher, `FORCE RLS`용 controlled maintenance 경로
-3. TLS, CORS allowlist, rate limit, request-size/abuse 정책, immutable audit export
+3. TLS, trusted-proxy/distributed rate limit, CSRF·abuse 정책, immutable audit export
 4. secret manager, key rotation, redaction coverage 검증, retention·backup 정책
 5. Docker command-job baseline 위의 VM/host hardening, per-agent volume, credential/egress broker, immutable signed external image, WORM evidence store·retention을 포함한 physical runner isolation
 6. DNS-aware egress proxy/firewall과 Runtime별 최소 network/credential 권한

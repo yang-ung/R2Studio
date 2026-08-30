@@ -23,7 +23,7 @@
 - user-to-DB identity 또는 claim 검증 proxy로 compromised API credential의 arbitrary context 설정 방지
 - 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path
 - persistent `r2studio_bootstrap` LOGIN credential의 one-shot 폐기. `021` singleton binding과 superuser-only token rotate/revoke는 arbitrary existing company ID/identity bootstrap과 token lifecycle을 제한했지만 LOGIN lifecycle은 P1이며 live writer와 production multi-tenant 운영의 blocker
-- OIDC/MFA, token 발급·만료·회전 API, CORS allowlist, rate limit, CSRF/abuse 정책
+- OIDC/MFA, token 발급·만료·회전 API, trusted-proxy/distributed rate limit, CSRF/abuse 정책
 
 완료 기준:
 

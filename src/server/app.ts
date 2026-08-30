@@ -12,6 +12,7 @@ import { criteriaFromInput, issueAcceptanceCriteriaInputSchema, listVerifierCata
 import { WorkspacePolicyError, loadWorkspaceRoots, validateWorkspaceReference, type WorkspaceReference } from "../worker/workspace-policy.js";
 import { redactText, redactValue } from "../shared/redaction.js";
 import { inspectApiReadiness, type ApiReadinessConfig } from "./readiness.js";
+import { createBoundedRateLimitMiddleware, createCorsAllowlistMiddleware, loadApiEdgeSecurityConfig, type ApiEdgeSecurityConfig } from "./edge-security.js";
 import { unconfiguredApiRuntimeConfig } from "./runtime-config.js";
 
 const taskInput = z.object({
@@ -51,11 +52,13 @@ type Queryable = DatabaseQueryable;
 
 export interface CreateAppOptions {
   readiness?: ApiReadinessConfig;
+  edgeSecurity?: ApiEdgeSecurityConfig;
 }
 
 export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {}): express.Express {
   const pool = contextualDatabasePool(poolInput);
   const readinessConfig = options.readiness ?? { runtime: unconfiguredApiRuntimeConfig(), expectedMigrations: [] };
+  const edgeSecurityConfig = options.edgeSecurity ?? loadApiEdgeSecurityConfig();
   const app = express();
   app.use((request, response, next) => {
     const requestId = request.get("x-request-id");
@@ -65,10 +68,14 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     response.setHeader("Referrer-Policy", "no-referrer");
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("X-Frame-Options", "DENY");
+    response.setHeader("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    response.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    response.setHeader("Cross-Origin-Resource-Policy", "same-origin");
     const originalJson = response.json.bind(response) as (body?: unknown) => Response;
     response.json = ((body?: unknown) => originalJson(redactValue(body))) as typeof response.json;
     next();
   });
+  app.use(createCorsAllowlistMiddleware(edgeSecurityConfig));
   app.use(express.json({ limit: "256kb" }));
   app.use((request, _response, next) => {
     if (request.body !== undefined) request.body = redactValue(request.body);
@@ -85,6 +92,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     response.status(readiness.ready ? 200 : 503).json(readiness);
   });
 
+  app.use("/api", createBoundedRateLimitMiddleware(edgeSecurityConfig));
   app.use("/api", (request, _response, next) => {
     void authenticateRequest(pool, request.get("authorization"), request.get("x-r2-company-id"))
       .then((auth) => requestAuthStorage.run(auth, () => runWithDatabaseContext({
@@ -623,6 +631,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
   });
 
   app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
+    if (isPayloadTooLargeError(error)) return response.status(413).json({ error: "요청 본문은 256 KiB 이하여야 합니다.", code: "REQUEST_BODY_TOO_LARGE" });
     if (error instanceof AuthenticationError || error instanceof AuthorizationError || error instanceof BadRequestError) return response.status(error.statusCode).json({ error: error.message, code: error.code });
     if (error instanceof IssueTransitionError) return response.status(error.statusCode).json({ error: error.message });
     if (error instanceof WorkspacePolicyError) return response.status(400).json({ error: error.message, code: error.code });
@@ -632,6 +641,10 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     response.status(500).json({ error: "서버 오류가 발생했습니다." });
   });
   return app;
+}
+
+function isPayloadTooLargeError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "status" in error && (error as { status?: unknown }).status === 413;
 }
 
 class ResourceNotFoundError extends Error {

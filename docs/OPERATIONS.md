@@ -2,7 +2,7 @@
 
 ## 운영 전제
 
-현재 버전은 내부 운영 프로토타입이다. API와 Worker는 서로 다른 non-owner PostgreSQL login role을 사용하며, tenant table에는 RLS와 tenant-qualified FK/derived-reference trigger가 적용된다. schema/auth owner의 global·public default ACL은 owner 외 grant 또는 grant option을 허용하지 않는다. API request는 인증된 company ID를 transaction-local context로 설정하고, Worker는 `session_user`에 매핑된 기본 회사만 접근한다. auth table은 runtime role에 직접 노출하지 않고 Security Definer 함수로만 읽거나 bootstrap한다. 그러나 API DB credential을 탈취한 주체가 임의 company context를 설정하는 것까지 막는 user-to-DB identity, 다중 회사 Worker dispatcher, OIDC, CORS/rate limit, live candidate producer/provider, 모든 적대적 Runtime의 physical isolation은 아직 없다. API와 PostgreSQL을 공용 인터넷에 노출하지 않는다. 실제 업무 전 [보안 모델](SECURITY.md)의 현재 제약을 확인한다.
+현재 버전은 내부 운영 프로토타입이다. API와 Worker는 서로 다른 non-owner PostgreSQL login role을 사용하며, tenant table에는 RLS와 tenant-qualified FK/derived-reference trigger가 적용된다. schema/auth owner의 global·public default ACL은 owner 외 grant 또는 grant option을 허용하지 않는다. API request는 인증된 company ID를 transaction-local context로 설정하고, Worker는 `session_user`에 매핑된 기본 회사만 접근한다. auth table은 runtime role에 직접 노출하지 않고 Security Definer 함수로만 읽거나 bootstrap한다. API는 default-deny CORS와 process-local socket-peer rate limit을 갖지만, user-to-DB identity, 다중 회사 Worker dispatcher, OIDC, distributed edge limiter, live candidate producer/provider, 모든 적대적 Runtime의 physical isolation은 아직 없다. API와 PostgreSQL을 공용 인터넷에 노출하지 않는다. 실제 업무 전 [보안 모델](SECURITY.md)의 현재 제약을 확인한다.
 
 개발 Compose는 `R2STUDIO_POSTGRES_PORT`, `R2STUDIO_API_PORT`, `R2STUDIO_WEB_PORT`가 unset이면 PostgreSQL과 API를 각각 `127.0.0.1:5432`, `127.0.0.1:3001`에, Web을 `127.0.0.1:5174`에만 바인딩한다. 이 변수를 명시적으로 빈 값으로 설정하면 Docker가 해당 service의 임시 loopback host port를 배정한다. 이는 병렬 E2E/일회성 stack에 유용하지만 고정 URL을 잃으므로 `docker compose port <service> <container-port>`로 실제 endpoint를 확인해야 한다. `postgres` admin DSN은 Compose 내부 API/Worker에 전달하지 않는다. host의 admin 접속은 RLS를 우회할 수 있으므로 role provisioning·backup·복구에만 사용한다.
 
@@ -67,6 +67,9 @@ Docker build의 `R2STUDIO_BUILD_REVISION`은 API·Worker·Web·trusted runner/ru
 | `R2STUDIO_AUTH_MODE` | API | direct API는 필수, Compose 기본 `bootstrap` | 시작 시 인증 provisioning 경계를 고정한다. `bootstrap`은 아래 token을 요구하고, `preprovisioned`는 token을 비우거나 unset해야 한다. Compose는 값이 없으면 `bootstrap`을 사용하며 `preprovisioned` override를 지원한다. |
 | `R2STUDIO_BUILD_REVISION` | API image build | `development-unverified` | Docker build argument. API runtime value와 OCI revision label에 bake된다. `development-unverified`는 `/api/ready`가 release-ready로 인정하지 않는다. |
 | `R2STUDIO_EXPECTED_BUILD_REVISION` | API runtime | release별 필수 | 기대 artifact revision. 비어 있거나 `R2STUDIO_BUILD_REVISION`과 다르면 `/api/ready`가 `503`이다. Compose는 build revision과 같은 값을 기본으로 전달한다. |
+| `R2STUDIO_API_CORS_ALLOWED_ORIGINS` | API | 빈 값 | 쉼표로 구분한 exact path 없는 HTTPS browser origin allowlist. 빈 값은 cross-origin browser request를 거부한다. Web proxy/same-origin 또는 `Origin` 없는 호출에는 필요하지 않다. |
+| `R2STUDIO_API_RATE_LIMIT_MAX_REQUESTS` | API | `300` | `/health`, `/ready`, 성공한 CORS preflight 외 `/api`의 socket peer별 고정 window 요청 상한. 1~10,000 정수여야 한다. |
+| `R2STUDIO_API_RATE_LIMIT_WINDOW_SECONDS` | API | `60` | 위 고정 window 초. 1~3,600 정수여야 한다. |
 | `WORKER_TICK_MS` | Worker | `30000` | scheduler polling 간격 |
 | `WORKER_SHUTDOWN_TIMEOUT_MS` | Worker | `90000` | SIGINT/SIGTERM 뒤 현재 single-flight tick을 기다리는 최대 시간. 초과 시 종료 code를 실패로 남긴다. Runtime abort와 stale lease recovery는 아직 별도 구현이 필요하다. |
 | `R2STUDIO_WEB_PORT` | Web Compose host | unset 시 `5174` | Host에서 Web container의 `5173`을 공개할 loopback port. 명시적 빈 값이면 Docker가 임시 host port를 배정하므로 `docker compose port web 5173`으로 확인한다. 이미 점유된 포트면 안전한 미사용 port를 지정하거나 임시 port를 쓴다. |
