@@ -148,8 +148,7 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 
 - `022_worker_failure_metadata.sql`은 `heartbeat_runs`, `task_checkpoints`, `issue_checkpoints`에 nullable `error_class`와 64자리 SHA-256 `error_fingerprint`를 additive하게 추가한다. 실패 기록 경로는 redaction 뒤 오류 class·source·UUID/SHA/numeric value를 정규화한 message digest를 같은 transaction으로 저장한다. 기존 실패 행은 무리한 backfill 없이 `NULL`로 남는다. fingerprint는 동일한 구조의 실패를 묶는 관측 key일 뿐 자동 재개·backoff·stale lease 회수를 수행하지 않는다.
 
-- dependency cycle 검사가 없다.
-- dependency를 `in_review` 또는 `done` Issue에 추가하는 정책과 cycle 검사가 아직 없다.
+- `issue_dependencies`는 application transaction에서 회사별 advisory lock과 재귀 reachability 검사로 cycle을 차단한다. 동일 edge는 idempotent하며, `in_review` 또는 `done` Issue에는 새 blocker를 추가할 수 없다. 상태 승격과 dependency 추가는 Issue row lock을 공유하므로 blocker 확인 뒤 새 edge가 끼어드는 write-skew를 허용하지 않는다. schema trigger는 tenant reference만 보장하므로 이 graph/state 불변성은 API writer 경로를 우회하는 privileged SQL에 적용되지 않는다.
 - Runtime 실행 중 checkout lease 또는 계약 revision이 바뀌면 heartbeat는 `superseded`로 남기지만, 그 Runtime의 checkpoint·산출물·verifier 결과는 현재 Issue 상태에 저장하지 않는다. 실행 시작 뒤 계약을 바꿔도 이미 수행된 모델 호출을 취소하거나 격리하지는 못한다.
 - scope는 prompt 값일 뿐 OS/filesystem sandbox가 아니다. Agent가 실행 workspace 밖을 읽거나 쓰지 못하게 하는 경계와 변경 path의 독립 검증은 아직 없다. 다만 command verifier는 resolved sanitized stage 또는 full sealed candidate의 선택된 subpath 하나를 read-only Docker input으로 mount하고, `workspace.file.v1`은 같은 resolved read-only target을 trusted runner에서 검증한다. 이 verifier 경계는 Runtime의 임의 filesystem 접근을 격리하거나 live candidate writer를 제공하지 않는다.
 - `candidate_required`는 후보 receipt가 없는 완료 요청을 막지만 live candidate producer/provider는 기본 Worker·bundled runner에 연결되어 있지 않다. public API/UI에는 candidate full pin·manifest 또는 파일 diff를 열람·승인하는 bundle이 없고 source apply도 구현되지 않았다.

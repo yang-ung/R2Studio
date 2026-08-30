@@ -1558,6 +1558,40 @@ test("Issue 계약 API는 실행 계약·criterion revision·dependency를 함�
     const started = await request<{ status: string; statusVersion: number }>(`/api/issues/${blocked.id}/status`, "PATCH", { status: "in_progress", expectedStatusVersion: blocked.statusVersion, comment: "차단 조건이 해소되었다." });
     assert.equal(started.status, "in_progress");
 
+    const dependencyA = await request<{ id: string }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "의존성 순환 A", description: "순환 의존성을 만들 수 없는 시작 Issue입니다.", acceptanceCriteria: [workspaceCriterion("dependency-a", "dependency-a.md")], priority: 3 });
+    const dependencyB = await request<{ id: string }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "의존성 순환 B", description: "순환 의존성을 만들 수 없는 중간 Issue입니다.", acceptanceCriteria: [workspaceCriterion("dependency-b", "dependency-b.md")], priority: 3 });
+    const dependencyC = await request<{ id: string }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "의존성 순환 C", description: "순환 의존성을 만들 수 없는 마지막 Issue입니다.", acceptanceCriteria: [workspaceCriterion("dependency-c", "dependency-c.md")], priority: 3 });
+    issueIds.push(dependencyA.id, dependencyB.id, dependencyC.id);
+    for (const [issueId, blockerIssueId] of [[dependencyA.id, dependencyB.id], [dependencyB.id, dependencyC.id]] as const) {
+      const linked = await fetch(`${apiBase}/api/issues/${issueId}/dependencies`, { method: "POST", headers: authenticatedHeaders(), body: JSON.stringify({ blockerIssueId }) });
+      assert.equal(linked.status, 204);
+    }
+    const cyclic = await fetch(`${apiBase}/api/issues/${dependencyC.id}/dependencies`, { method: "POST", headers: authenticatedHeaders(), body: JSON.stringify({ blockerIssueId: dependencyA.id }) });
+    assert.equal(cyclic.status, 409);
+    assert.match((await cyclic.json() as { error: string }).error, /순환 의존성/);
+    const dependencyRows = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM issue_dependencies WHERE issue_id = ANY($1::uuid[])", [[dependencyA.id, dependencyB.id, dependencyC.id]]);
+    assert.equal(dependencyRows.rows[0]?.count, 2);
+
+    const concurrentA = await request<{ id: string }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "동시 의존성 A", description: "반대 방향 동시 edge가 cycle을 만들 수 없는지 검증합니다.", acceptanceCriteria: [workspaceCriterion("concurrent-dependency-a", "concurrent-dependency-a.md")], priority: 3 });
+    const concurrentB = await request<{ id: string }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "동시 의존성 B", description: "반대 방향 동시 edge가 cycle을 만들 수 없는지 검증합니다.", acceptanceCriteria: [workspaceCriterion("concurrent-dependency-b", "concurrent-dependency-b.md")], priority: 3 });
+    issueIds.push(concurrentA.id, concurrentB.id);
+    const concurrentResponses = await Promise.all([
+      fetch(`${apiBase}/api/issues/${concurrentA.id}/dependencies`, { method: "POST", headers: authenticatedHeaders(), body: JSON.stringify({ blockerIssueId: concurrentB.id }) }),
+      fetch(`${apiBase}/api/issues/${concurrentB.id}/dependencies`, { method: "POST", headers: authenticatedHeaders(), body: JSON.stringify({ blockerIssueId: concurrentA.id }) })
+    ]);
+    assert.deepEqual(concurrentResponses.map((response) => response.status).sort(), [204, 409]);
+    const concurrentDependencyRows = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM issue_dependencies WHERE issue_id = ANY($1::uuid[])", [[concurrentA.id, concurrentB.id]]);
+    assert.equal(concurrentDependencyRows.rows[0]?.count, 1);
+
+    for (const terminalStatus of ["in_review", "done"] as const) {
+      const terminal: { id: string } = await request<{ id: string }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: `${terminalStatus} 의존성 잠금`, description: "검토 또는 완료 Issue에는 blocker를 뒤늦게 추가할 수 없어야 합니다.", acceptanceCriteria: [workspaceCriterion(`dependency-${terminalStatus}`, `dependency-${terminalStatus}.md`)], priority: 3 });
+      issueIds.push(terminal.id);
+      await pool.query("UPDATE issues SET status = $1::task_status, closed_at = CASE WHEN $1::task_status = 'done' THEN now() ELSE NULL END WHERE id = $2", [terminalStatus, terminal.id]);
+      const rejectedDependency: Response = await fetch(`${apiBase}/api/issues/${terminal.id}/dependencies`, { method: "POST", headers: authenticatedHeaders(), body: JSON.stringify({ blockerIssueId: dependencyA.id }) });
+      assert.equal(rejectedDependency.status, 409);
+      assert.match((await rejectedDependency.json() as { error: string }).error, /in_review 또는 done/);
+    }
+
     await request(`/api/goals/${goalId}/status`, "PATCH", { status: "cancelled", comment: "종료 목표에는 Issue를 추가하지 않는 정책을 검증한다." });
     const rejectedIssue = await issueRequest("POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "종료 목표에 추가", description: "취소된 목표에는 생성되면 안 되는 Issue입니다.", acceptanceCriteria: [workspaceCriterion()], priority: 3 });
     assert.equal(rejectedIssue.status, 409);

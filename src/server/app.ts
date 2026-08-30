@@ -335,13 +335,39 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     const blockerIssueId = z.object({ blockerIssueId: z.string().uuid() }).parse(request.body).blockerIssueId;
     if (blockerIssueId === request.params.id) return response.status(400).json({ error: "자기 자신을 차단 이슈로 지정할 수 없습니다." });
     await withTransaction(pool, async (client) => {
-      const inserted = await client.query("INSERT INTO issue_dependencies (issue_id, blocker_issue_id) SELECT i.id, blocker.id FROM issues i JOIN issues blocker ON blocker.id = $1 AND blocker.company_id = $3 WHERE i.id = $2 AND i.company_id = $3 ON CONFLICT DO NOTHING RETURNING issue_id", [blockerIssueId, request.params.id, currentCompanyId()]);
-      if (!inserted.rowCount) {
-        const issue = await client.query("SELECT 1 FROM issues WHERE id = $1 AND company_id = $2", [request.params.id, currentCompanyId()]);
-        if (!issue.rowCount) throw new ResourceNotFoundError("Issue를 찾을 수 없습니다.");
-        const blocker = await client.query("SELECT 1 FROM issues WHERE id = $1 AND company_id = $2", [blockerIssueId, currentCompanyId()]);
-        if (!blocker.rowCount) throw new ResourceNotFoundError("차단 Issue를 찾을 수 없습니다.");
+      // Cycle 판정은 graph 전체를 읽으므로 회사별 writer를 하나로 직렬화한다. row lock만으로는
+      // 서로 다른 두 요청이 반대쪽 edge를 동시에 추가하는 write-skew를 막을 수 없다.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [currentCompanyId()]);
+      const issueRows = await client.query<{ id: string; status: string }>(
+        "SELECT id, status::text AS status FROM issues WHERE company_id = $1 AND id = ANY($2::uuid[]) ORDER BY id FOR UPDATE",
+        [currentCompanyId(), [request.params.id, blockerIssueId]]
+      );
+      const issues = new Map(issueRows.rows.map((issue) => [issue.id, issue]));
+      const issue = issues.get(request.params.id);
+      if (!issue) throw new ResourceNotFoundError("Issue를 찾을 수 없습니다.");
+      if (!issues.has(blockerIssueId)) throw new ResourceNotFoundError("차단 Issue를 찾을 수 없습니다.");
+
+      const existing = await client.query("SELECT 1 FROM issue_dependencies WHERE issue_id = $1 AND blocker_issue_id = $2", [request.params.id, blockerIssueId]);
+      if (existing.rowCount) return;
+      if (issue.status === "in_review" || issue.status === "done") {
+        throw new IssueTransitionError(409, "in_review 또는 done Issue에는 새 차단 Issue를 추가할 수 없습니다.");
       }
+
+      const cycle = await client.query<{ cycle: boolean }>(
+        `WITH RECURSIVE reachable(issue_id) AS (
+           VALUES ($1::uuid)
+           UNION
+           SELECT dependency.blocker_issue_id
+           FROM issue_dependencies dependency
+           JOIN reachable ON dependency.issue_id = reachable.issue_id
+           JOIN issues dependent ON dependent.id = dependency.issue_id AND dependent.company_id = $3
+         )
+         SELECT EXISTS (SELECT 1 FROM reachable WHERE issue_id = $2::uuid) AS cycle`,
+        [blockerIssueId, request.params.id, currentCompanyId()]
+      );
+      if (cycle.rows[0]?.cycle) throw new IssueTransitionError(409, "차단 Issue 연결이 순환 의존성을 만듭니다.");
+
+      await client.query("INSERT INTO issue_dependencies (issue_id, blocker_issue_id) VALUES ($1, $2)", [request.params.id, blockerIssueId]);
       await activity(client, request.params.id, "human", null, "issue.dependency.added", { blockerIssueId });
     });
     response.status(204).end();

@@ -55,7 +55,9 @@ export function canTransitionIssue(actor: IssueTransitionActor, from: IssueStatu
 }
 
 export async function transitionIssue(client: pg.PoolClient, request: IssueTransitionRequest): Promise<IssueTransitionResult> {
-  const current = await client.query<IssueStateRow>("SELECT status::text AS status, status_version AS \"statusVersion\", execution_lock_id AS \"executionLockId\", execution_lock_expires_at AS \"executionLockExpiresAt\" FROM issues WHERE id = $1 AND company_id = $2", [request.issueId, request.companyId]);
+  // 의존성 추가도 같은 Issue row를 잠근다. blocker 확인과 상태 승격 사이에
+  // 새 dependency가 끼어들어 완료 조건을 우회하지 않도록 상태 판정부터 직렬화한다.
+  const current = await client.query<IssueStateRow>("SELECT status::text AS status, status_version AS \"statusVersion\", execution_lock_id AS \"executionLockId\", execution_lock_expires_at AS \"executionLockExpiresAt\" FROM issues WHERE id = $1 AND company_id = $2 FOR UPDATE", [request.issueId, request.companyId]);
   const row = current.rows[0];
   if (!row) throw new IssueTransitionError(404, "Issue를 찾을 수 없습니다.");
   if (row.statusVersion !== request.expectedStatusVersion) throw new IssueTransitionError(409, "다른 실행이 Issue 상태를 변경했습니다. 최신 상태를 다시 읽으십시오.");

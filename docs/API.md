@@ -117,10 +117,12 @@ Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/members
 | `PUT` | `/issues/:id/execution-contract` | 새 실행 계약 revision 생성 |
 | `PATCH` | `/issues/:id/status` | 운영 상태 변경 및 선택적 comment 기록 |
 | `POST` | `/issues/:id/review` | 인증된 `owner` 또는 `reviewer`의 승인 또는 반려 결정 |
-| `POST` | `/issues/:id/dependencies` | blocker Issue 연결 |
+| `POST` | `/issues/:id/dependencies` | blocker Issue 연결; cycle과 review/완료 상태 변경 차단 |
 | `GET` | `/issues/:id/activity` | comment, activity, 산출물, checkpoint, 실행 기록 조회 |
 
 `GET /issues/:id/activity`의 failed run과 그 Issue checkpoint에는 `errorClass`, `errorFingerprint`가 포함된다. fingerprint는 redaction한 오류에서 execution별 UUID·SHA-256·숫자를 제거해 만든 64자리 SHA-256이며, 동일 오류 집계용 값이지 자동 재시도 승인이나 원문 오류의 대체물이 아니다.
+
+`POST /issues/:id/dependencies`는 같은 회사의 `{ "blockerIssueId": "<uuid>" }`만 받는다. 자기 참조는 `400`, 존재하지 않는 대상은 `404`다. 이미 있는 동일 edge는 상태를 바꾸지 않는 idempotent `204`이며 activity를 추가하지 않는다. 새 edge는 회사 단위 transaction lock과 재귀 의존성 탐색으로 순환을 `409`로 거부한다. 대상 Issue가 `in_review` 또는 `done`이면 완료 근거와 blocker 판정이 뒤늦게 바뀌지 않도록 새 edge를 `409`로 거부한다. 의존성 변경과 Issue 상태 승격은 같은 Issue row lock으로 직렬화한다.
 
 Project 생성 본문은 raw host path 대신 선택적인 logical workspace를 쓴다.
 

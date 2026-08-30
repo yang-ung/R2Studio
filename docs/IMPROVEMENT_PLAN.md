@@ -33,6 +33,7 @@
 | P1 | 부분 해소 | Worker tick이 겹치고 유휴 PostgreSQL 오류가 process 종료로 승격될 수 있었음 | 단일 Worker가 DB 재시작 뒤 멈추거나 같은 Agent를 중복 heartbeat할 수 있었음 | `src/worker/scheduler.ts`, `src/server/db.ts`, 만료·대체 started run recovery PostgreSQL integration |
 | P1 | 부분 해소 | 실패 원인이 free-form message만으로 남아 같은 구조 오류를 운영자가 집계하기 어려웠음 | 동일 장애의 수동 재개가 근거 없이 반복될 수 있었음 | `022_worker_failure_metadata.sql`, Worker failure classification unit·PostgreSQL integration |
 | P1 | 부분 해소 | API 업무 mutation과 audit/activity event가 분리 transaction이었음 | event insert 실패 시 상태만 남아 감사·활동 기록이 끊길 수 있었음 | `src/server/app.ts`, 강제 trigger 실패 integration 회귀 |
+| P1 | 해소 | Issue dependency가 cycle을 만들거나 review/완료 뒤 blocker를 추가할 수 있었음 | 완료 조건·blocker 판정이 순환하거나 이미 확정된 review 근거가 뒤늦게 바뀔 수 있었음 | `src/server/app.ts`, `src/server/issue-state.ts`, PostgreSQL/API integration 회귀 |
 | P1 | 부분 해소 | Legacy Task와 Issue가 동시에 실행 모델로 남아 있음 | 대시보드 신규 생성은 Issue로 통일했지만 API/Worker 호환 경로와 기존 데이터는 남아 상태·감사·기억 provenance가 분리된다 | `web/src/app.tsx`, `src/worker/worker.ts`, `docs/ROADMAP.md` |
 | P2 | telemetry, benchmark, 실제 비용 정산이 없음 | 모델·정책 변경의 품질·비용 회귀를 판정할 수 없음 | `docs/ROADMAP.md` |
 

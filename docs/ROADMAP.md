@@ -85,6 +85,7 @@
 - Worker/Reviewer checkout은 Issue lease를 claim하고 결과 저장 전에 lease·계약 revision·status version을 재검증한다. 충돌·만료 결과는 `superseded`로 보존한다.
 - Builder `in_review` 전이는 통과한 Builder verification run을 Issue review source로 pin한다. review source는 exact resolved stage/candidate target, original logical workspace·generation·workspace fingerprint, control profile과 local verifier image ID를 함께 가진다. Reviewer Worker는 현재 criterion revision·실행 계약 revision/digest·status version·registry digest와 함께 이 exact target·image ID의 registry를 별도 batch로 재실행하며, `done`에는 exact Reviewer PASS batch가 필요하다. target/image/candidate provenance가 없는 legacy·partial `in_review`는 fail-closed로 `blocked`다.
 - 운영 대시보드는 `todo | blocked | failed` Issue에서만 owner/operator에게 수락 기준·실행 계약 revision 편집을 제공하며, 변경 사유와 CAS version을 전송한 뒤 최신 상태를 다시 읽는다.
+- dependency 추가는 회사별 transaction lock과 재귀 graph 검사로 cycle을 거부하며, `in_review`·`done` Issue에는 새 blocker를 추가할 수 없다. 상태 승격은 같은 Issue row lock을 사용해 blocker 검사와 dependency 변경 사이의 경합을 막는다.
 
 추가 구현:
 
