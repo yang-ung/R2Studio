@@ -20,6 +20,7 @@ const RUNNER_STAGE_FRESHNESS_SOCKET_ENV = "R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKE
 const RUNNER_STAGE_ROOT_ENV = "R2STUDIO_RUNNER_STAGE_ROOT";
 const RUNNER_DOCKER_SOCKET_ENV = "R2STUDIO_DOCKER_SOCKET_PATH";
 const RUNNER_STAGE_VOLUME_ENV = "R2STUDIO_RUNNER_STAGE_VOLUME";
+const RUNNER_SUPERVISOR_ID_ENV = "R2STUDIO_RUNNER_SUPERVISOR_ID";
 const RUNNER_JOB_IMAGE_ENV = "R2STUDIO_RUNNER_JOB_IMAGE";
 const RUNNER_SHUTDOWN_TIMEOUT_MS = 30_000;
 
@@ -41,18 +42,21 @@ async function main(): Promise<void> {
   if (!dockerSocketPath || !isAbsolute(dockerSocketPath)) throw new Error(`${RUNNER_DOCKER_SOCKET_ENV}은 절대 경로여야 합니다.`);
   const stageVolumeName = process.env[RUNNER_STAGE_VOLUME_ENV]?.trim();
   if (!stageVolumeName) throw new Error(`${RUNNER_STAGE_VOLUME_ENV}이 필요합니다.`);
+  const supervisorId = process.env[RUNNER_SUPERVISOR_ID_ENV]?.trim();
+  if (!supervisorId) throw new Error(`${RUNNER_SUPERVISOR_ID_ENV}이 필요합니다.`);
   const jobImage = process.env[RUNNER_JOB_IMAGE_ENV]?.trim();
   if (!jobImage) throw new Error(`${RUNNER_JOB_IMAGE_ENV}이 필요합니다.`);
   const executor = new DockerCommandVerifierExecutor({
     workspaceRoots,
     dockerSocketPath,
     stageVolumeName,
+    supervisorId,
     jobImage,
     maxConcurrentJobs,
     maxTimeoutMs,
     dependencyLockDigest
   });
-  // 이전 process가 강제 종료된 뒤 남은 동일 supervisor label job은 새 request를 받기 전
+  // 이전 process가 강제 종료된 뒤 남은 같은 deployment scope job만 새 request 전에
   // 제거한다. recovery 실패는 runner readiness를 열지 않는 startup failure다.
   await executor.recoverOrphans();
   const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots });
@@ -81,7 +85,7 @@ async function main(): Promise<void> {
     closing = true;
     // listener를 먼저 닫아 새 job을 막고, 실행 중인 Docker create/wait 경로와 force-remove
     // cleanup이 끝날 때까지 기다린다. daemon 장애는 bounded non-zero exit로 남기고 다음
-    // startup의 orphan recovery가 동일-label job을 다시 회수한다.
+    // startup의 orphan recovery가 같은 deployment scope job만 다시 회수한다.
     const serverClosed = new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     const forcedExit = setTimeout(() => process.exit(1), RUNNER_SHUTDOWN_TIMEOUT_MS);
     forcedExit.unref();

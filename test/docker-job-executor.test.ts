@@ -8,6 +8,7 @@ import {
   DockerCommandVerifierExecutor,
   assertDockerSandboxInspect,
   dockerContainerCreatePayload,
+  dockerSandboxScope,
   type DockerJobSandbox,
   type DockerJobSandboxResult,
   type DockerJobSpec
@@ -21,6 +22,7 @@ import type { RunnerCommandVerifierRequest } from "../src/shared/runner-contract
 const generationId = "00000000-0000-4000-8000-000000000701";
 const contentSha256 = "a".repeat(64);
 const emptyHash = createHash("sha256").update("").digest("hex");
+const supervisorId = "test-deployment";
 
 class RecordingSandbox implements DockerJobSandbox {
   public readonly availability: Array<{ imageReference: string; stageVolumeName: string }> = [];
@@ -58,6 +60,7 @@ test("Docker supervisor는 selected generation workspace만 read-only job spec�
     workspaceRoots: fixture.workspaceRoots,
     dockerSocketPath: "/var/run/docker.sock",
     stageVolumeName: "r2studio_runner_workspace_stage",
+    supervisorId,
     jobImage: "r2studio-runner-job:latest",
     maxConcurrentJobs: 1,
     maxTimeoutMs: 300_000,
@@ -82,9 +85,17 @@ test("Docker supervisor는 selected generation workspace만 read-only job spec�
     assert.equal(job?.workspaceSubpath, `generations/${generationId}/projects/default`);
     assert.deepEqual(job?.command, ["/app/src/runner/verifier-watchdog.sh", "125", "5", "/usr/local/bin/node", "--import", "/app/node_modules/tsx/dist/loader.mjs", "/app/src/runner/verifier-harness.ts", "typecheck"]);
     assert.equal(job?.stageVolumeName, "r2studio_runner_workspace_stage");
+    assert.equal(job?.sandboxScope, dockerSandboxScope("r2studio_runner_workspace_stage", supervisorId));
   } finally {
     await fixture.cleanup();
   }
+});
+
+test("Docker sandbox scope는 같은 stage volume에서도 deployment supervisor를 분리한다", () => {
+  const sharedVolume = "r2studio_runner_workspace_stage";
+  assert.equal(dockerSandboxScope(sharedVolume, "deployment-a"), dockerSandboxScope(sharedVolume, "deployment-a"));
+  assert.notEqual(dockerSandboxScope(sharedVolume, "deployment-a"), dockerSandboxScope(sharedVolume, "deployment-b"));
+  assert.notEqual(dockerSandboxScope(sharedVolume, "deployment-a"), dockerSandboxScope("other_runner_workspace_stage", "deployment-a"));
 });
 
 test("Docker supervisor failure는 PASS로 승격되지 않고 invalid generation은 create 전에 거부된다", async () => {
@@ -95,6 +106,7 @@ test("Docker supervisor failure는 PASS로 승격되지 않고 invalid generatio
     workspaceRoots: fixture.workspaceRoots,
     dockerSocketPath: "/var/run/docker.sock",
     stageVolumeName: "r2studio_runner_workspace_stage",
+    supervisorId,
     jobImage: "r2studio-runner-job:latest",
     maxConcurrentJobs: 1,
     maxTimeoutMs: 300_000,
@@ -126,6 +138,7 @@ test("Docker supervisor 종료는 sandbox cleanup을 위임한다", async () => 
     workspaceRoots: {},
     dockerSocketPath: "/var/run/docker.sock",
     stageVolumeName: "r2studio_runner_workspace_stage",
+    supervisorId,
     jobImage: "registry.example:5000/r2studio/runner-job@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     maxConcurrentJobs: 1,
     maxTimeoutMs: 300_000,
@@ -142,6 +155,7 @@ test("Docker supervisor는 종료 중 새 job을 거부하고 이미 시작한 e
     workspaceRoots: fixture.workspaceRoots,
     dockerSocketPath: "/var/run/docker.sock",
     stageVolumeName: "r2studio_runner_workspace_stage",
+    supervisorId,
     jobImage: "r2studio-runner-job:latest",
     maxConcurrentJobs: 1,
     maxTimeoutMs: 300_000,
@@ -180,6 +194,7 @@ test("Docker create payload와 inspect verifier는 network, privilege, mount dri
     imageReference: "r2studio-runner-job:latest",
     command: ["/usr/local/bin/node", "--import", "/app/node_modules/tsx/dist/loader.mjs", "/app/src/runner/verifier-harness.ts", "typecheck"],
     stageVolumeName: "r2studio_runner_workspace_stage",
+    sandboxScope: dockerSandboxScope("r2studio_runner_workspace_stage", supervisorId),
     workspaceSubpath: `generations/${generationId}/projects/default`,
     timeoutMs: 120_000,
     jobId: "00000000-0000-4000-8000-000000000702",
@@ -215,6 +230,10 @@ test("Docker create payload와 inspect verifier는 network, privilege, mount dri
   const mountDrift = structuredClone(inspect) as Record<string, unknown>;
   ((mountDrift.Mounts as Array<Record<string, unknown>>)[0] as Record<string, unknown>).RW = true;
   assert.throws(() => assertDockerSandboxInspect(mountDrift, spec, imageId));
+  const scopeVersionDrift = structuredClone(inspect) as Record<string, unknown>;
+  const scopeVersionLabels = (scopeVersionDrift.Config as Record<string, unknown>).Labels as Record<string, unknown>;
+  scopeVersionLabels["com.r2studio.supervisor-scope-version"] = "v1";
+  assert.throws(() => assertDockerSandboxInspect(scopeVersionDrift, spec, imageId));
   const subpathDrift = structuredClone(inspect) as Record<string, unknown>;
   const declaredMount = ((subpathDrift.HostConfig as Record<string, unknown>).Mounts as Array<Record<string, unknown>>)[0]!;
   (declaredMount.VolumeOptions as Record<string, unknown>).Subpath = `generations/${generationId}/projects/other`;
@@ -222,6 +241,9 @@ test("Docker create payload와 inspect verifier는 network, privilege, mount dri
   const environmentDrift = structuredClone(inspect) as Record<string, unknown>;
   ((environmentDrift.Config as Record<string, unknown>).Env as string[]).push("R2STUDIO_RUNNER_TOKEN=must-not-reach-job");
   assert.throws(() => assertDockerSandboxInspect(environmentDrift, spec, imageId));
+  const scopeDrift = structuredClone(inspect) as Record<string, unknown>;
+  ((scopeDrift.Config as Record<string, unknown>).Labels as Record<string, unknown>)["com.r2studio.supervisor-scope"] = "f".repeat(64);
+  assert.throws(() => assertDockerSandboxInspect(scopeDrift, spec, imageId));
   const entrypointDrift = structuredClone(inspect) as Record<string, unknown>;
   (entrypointDrift.Config as Record<string, unknown>).Entrypoint = ["/bin/true"];
   assert.throws(() => assertDockerSandboxInspect(entrypointDrift, spec, imageId));
@@ -287,6 +309,8 @@ function safeInspect(spec: DockerJobSpec, imageId: string): Record<string, unkno
       ],
       Labels: {
         "com.r2studio.sandbox": "verifier-v1",
+        "com.r2studio.supervisor-scope": spec.sandboxScope,
+        "com.r2studio.supervisor-scope-version": "v2",
         "com.r2studio.job-id": spec.jobId,
         "com.r2studio.verifier-key": spec.verifierKey
       }

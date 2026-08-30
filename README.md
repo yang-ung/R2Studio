@@ -62,7 +62,7 @@ curl --fail \
   http://127.0.0.1:3001/api/goals
 ```
 
-대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 API 요청에 전송한다. owner는 Agent 정책에서 기본 또는 명시적 logical workspace를 설정할 수 있고, operator/owner는 Project 생성 때 `{ rootKey, relativePath }`를 지정할 수 있다. Compose 기본값은 현재 저장소를 **network 없는 `runner-stage`만** `projects/default` source로 읽으므로, Project에는 `rootKey: "projects"`, `relativePath: "default"`를 사용할 수 있다. 다른 trusted source를 연결하려면 `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH`를 그 디렉터리로 설정한다.
+대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 API 요청에 전송한다. owner는 Agent 정책에서 기본 또는 명시적 logical workspace를 설정할 수 있고, operator/owner는 Project 생성 때 `{ rootKey, relativePath }`를 지정할 수 있다. Compose 기본값은 현재 저장소를 **network 없는 `runner-stage`만** `projects/default` source로 읽으므로, Project에는 `rootKey: "projects"`, `relativePath: "default"`를 사용할 수 있다. Agent source는 `R2STUDIO_RUNNER_STAGE_AGENT_SOURCE_HOST_PATH`, Project source는 `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH`로 각각 하나의 trusted directory만 지정한다.
 
 `codex_cli`, `npm.*.v1`, `workspace.file.v1` verifier는 Worker 내부에서 실행되지 않는다. `runner` Compose profile은 기본 비활성이며 authenticated health/capability probe와 고정 `verification_batch`를 제공한다. Worker는 raw workspace를 mount·resolve·fingerprint·artifact capture하지 않고 logical workspace, criterion ID/key/definition digest와 `workspace.file.v1`의 안전한 `artifactPath`만 보낸다. raw Agent/Project source는 network 없는 trusted `runner-stage`만 읽고, stager는 sanitized tree를 `generations/<uuid>`에 publish한 뒤 `current.v1.json` pointer를 원자적으로 바꾼다. snapshot은 기본적으로 탐색한 directory entry 50,000개(제외 경로 이름 포함), 포함된 일반 파일 512 MiB, 시작부터 30초를 넘기면 fail-closed하며 기존 pointer를 유지한다. Docker socket을 가진 root `runner` supervisor는 이 named volume을 read-only로 받고 batch 하나가 시작할 때 generation 하나를 고정한다. 각 command criterion은 UID 10002, `network=none`, read-only root filesystem, capability 없음, selected generation subpath 하나만 `/input:ro`로 mount한 disposable Docker job에서 실행한다. supervisor는 image `ENTRYPOINT`를 비워 image-owned watchdog·harness만 실행하고, watchdog은 verifier timeout보다 5초 늦게 같은 UID의 job process에 TERM을 보낸 뒤 5초 뒤 KILL한다. image-owned harness는 `npm run`이나 workspace lifecycle script를 호출하지 않고 typecheck/test/build mode를 선택한다. `workspace.file.v1`은 execution이 아닌 read-only 검증이므로 trusted supervisor에서 직접 수행한다. runner가 workspace fingerprint·generation metadata·환경 fingerprint·manifest hash를 계산하고 registry key/digest/고정 timeout과 image lock digest를 대조한 뒤 evidence를 반환한다. 시작하려면 32 byte 이상 token과 Worker URL을 함께 명시한다.
 
@@ -98,6 +98,7 @@ npm run typecheck
 npm test
 npm run build
 docker compose config --quiet
+npm run test:e2e:runner
 ```
 
 PostgreSQL과 API를 실행한 상태에서는 다음 통합 검증을 추가한다.
@@ -105,6 +106,8 @@ PostgreSQL과 API를 실행한 상태에서는 다음 통합 검증을 추가한
 ```bash
 npm run test:integration
 ```
+
+`test:e2e:runner`는 고유 Compose project·stage volume·job image·supervisor ID와 임시 candidate source를 만들고 실제 `verification_batch`, runner/anchor/sandbox image binding, 실행 중 Docker inspect, artifact-only baseline 실패, 같은 volume에서 own orphan 회수, 다른 supervisor ID와 scope-version 없는 legacy orphan sentinel 보존, cleanup을 검증한다. Docker daemon 부재는 skip이 아니라 실패다. 이 경계는 CI에서도 실행되지만, same-repository image build의 `self_hosted_untrusted` provenance 한계를 해소하지는 않는다.
 
 ## 문서 지도
 

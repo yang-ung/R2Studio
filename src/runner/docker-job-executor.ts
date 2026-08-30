@@ -41,6 +41,9 @@ const JOB_PIDS_LIMIT = 256;
 const JOB_SHM_BYTES = 64 * 1024 * 1024;
 const JOB_TMPFS_OPTIONS = "rw,noexec,nosuid,nodev,size=256m,mode=1777";
 const JOB_EXECUTABLE_TMPFS_OPTIONS = "rw,exec,nosuid,nodev,size=64m,mode=1777";
+const SANDBOX_SCOPE_LABEL = "com.r2studio.supervisor-scope";
+const SANDBOX_SCOPE_VERSION_LABEL = "com.r2studio.supervisor-scope-version";
+const SANDBOX_SCOPE_VERSION = "v2";
 const JOB_ENVIRONMENT = Object.freeze([
   "HOME=/tmp/home",
   "TMPDIR=/tmp/exec",
@@ -63,6 +66,7 @@ export interface DockerJobExecutorOptions {
   workspaceRoots: WorkspaceRoots;
   dockerSocketPath: string;
   stageVolumeName: string;
+  supervisorId: string;
   jobImage: string;
   maxConcurrentJobs: number;
   maxTimeoutMs: number;
@@ -74,6 +78,7 @@ export interface DockerJobSpec {
   imageReference: string;
   command: readonly string[];
   stageVolumeName: string;
+  sandboxScope: string;
   workspaceSubpath: string;
   timeoutMs: number;
   jobId: string;
@@ -114,6 +119,8 @@ export function dockerContainerCreatePayload(spec: DockerJobSpec, imageId: strin
     OpenStdin: false,
     Labels: {
       "com.r2studio.sandbox": "verifier-v1",
+      [SANDBOX_SCOPE_LABEL]: spec.sandboxScope,
+      [SANDBOX_SCOPE_VERSION_LABEL]: SANDBOX_SCOPE_VERSION,
       "com.r2studio.job-id": spec.jobId,
       "com.r2studio.verifier-key": spec.verifierKey
     },
@@ -162,6 +169,7 @@ export class DockerCommandVerifierExecutor implements CommandVerifierExecutor {
   private shutdownPromise: Promise<void> | undefined;
   private readonly inFlightExecutions = new Set<Promise<RunnerCommandVerifierResult>>();
   private readonly sandbox: DockerJobSandbox;
+  private readonly sandboxScope: string;
 
   public constructor(private readonly options: DockerJobExecutorOptions) {
     if (!isAbsolute(options.dockerSocketPath)) throw new Error("Docker supervisor socket path는 절대 경로여야 합니다.");
@@ -170,14 +178,18 @@ export class DockerCommandVerifierExecutor implements CommandVerifierExecutor {
     if (!Number.isInteger(options.maxConcurrentJobs) || options.maxConcurrentJobs < 1) throw new Error("Docker supervisor maxConcurrentJobs는 1 이상의 정수여야 합니다.");
     if (!Number.isInteger(options.maxTimeoutMs) || options.maxTimeoutMs < MAX_COMMAND_VERIFIER_TIMEOUT_MS) throw new Error(`Docker supervisor maxTimeoutMs는 지원 registry timeout(${MAX_COMMAND_VERIFIER_TIMEOUT_MS}ms) 이상이어야 합니다.`);
     if (options.dependencyLockDigest && !/^[a-f0-9]{64}$/u.test(options.dependencyLockDigest)) throw new Error("Docker supervisor dependency lock digest는 SHA-256 hex여야 합니다.");
-    this.sandbox = options.sandbox ?? new DockerEngineJobSandbox({ socketPath: options.dockerSocketPath });
+    this.sandboxScope = dockerSandboxScope(options.stageVolumeName, options.supervisorId);
+    this.sandbox = options.sandbox ?? new DockerEngineJobSandbox({ socketPath: options.dockerSocketPath, sandboxScope: this.sandboxScope });
   }
 
   public async assertAvailable(): Promise<void> {
     await this.sandbox.assertAvailable(this.options.jobImage, this.options.stageVolumeName);
   }
 
-  /** supervisor 재기동 뒤 남은 동일-label job만 readiness 전 force-remove한다. */
+  /**
+   * supervisor 재기동 뒤 남은 같은 deployment scope job만 readiness 전 force-remove한다.
+   * 같은 scope의 runner는 단일 활성 인스턴스여야 하며, 병렬 replica lease는 별도 control-plane 작업이다.
+   */
   public async recoverOrphans(): Promise<void> {
     if (this.closing) throw new Error("Docker verifier supervisor가 종료 중입니다.");
     await this.sandbox.recoverOrphans?.();
@@ -234,6 +246,7 @@ export class DockerCommandVerifierExecutor implements CommandVerifierExecutor {
         imageReference: this.options.jobImage,
         command: imageOwnedDockerVerifierCommand(mode, definition.timeoutMs),
         stageVolumeName: this.options.stageVolumeName,
+        sandboxScope: this.sandboxScope,
         workspaceSubpath,
         timeoutMs: definition.timeoutMs,
         jobId: randomUUID(),
@@ -255,11 +268,13 @@ export class DockerCommandVerifierExecutor implements CommandVerifierExecutor {
 
 interface DockerEngineJobSandboxOptions {
   socketPath: string;
+  sandboxScope: string;
 }
 
 /** Docker Engine API v1.46+의 volume subpath를 써서 selected workspace만 child에 노출한다. */
 export class DockerEngineJobSandbox implements DockerJobSandbox {
   private readonly api: DockerEngineApi;
+  private readonly sandboxScope: string;
   private readonly activeContainerNames = new Set<string>();
   private readonly idleResolvers = new Set<() => void>();
   private activeExecutions = 0;
@@ -267,6 +282,8 @@ export class DockerEngineJobSandbox implements DockerJobSandbox {
 
   public constructor(options: DockerEngineJobSandboxOptions) {
     this.api = new DockerEngineApi(options.socketPath);
+    if (!/^[a-f0-9]{64}$/u.test(options.sandboxScope)) throw new Error("Docker verifier sandbox scope가 SHA-256 hex가 아닙니다.");
+    this.sandboxScope = options.sandboxScope;
   }
 
   public async assertAvailable(imageReference: string, stageVolumeName: string): Promise<void> {
@@ -284,9 +301,9 @@ export class DockerEngineJobSandbox implements DockerJobSandbox {
 
   public async recoverOrphans(): Promise<void> {
     this.assertOpen();
-    const filters = encodeURIComponent(JSON.stringify({ label: ["com.r2studio.sandbox=verifier-v1"] }));
+    const filters = encodeURIComponent(JSON.stringify({ label: ["com.r2studio.sandbox=verifier-v1", `${SANDBOX_SCOPE_VERSION_LABEL}=${SANDBOX_SCOPE_VERSION}`, `${SANDBOX_SCOPE_LABEL}=${this.sandboxScope}`] }));
     const listed = await this.api.getJson("GET", `/containers/json?all=1&filters=${filters}`);
-    const containerIds = sandboxOrphanContainerIds(listed);
+    const containerIds = sandboxOrphanContainerIds(listed, this.sandboxScope);
     const removals = await Promise.allSettled(containerIds.map(async (containerId) => {
       await this.removeContainerIfPresent(containerId, DOCKER_TERMINATION_API_TIMEOUT_MS);
     }));
@@ -700,6 +717,20 @@ function assertDockerImage(value: unknown): string {
   return id;
 }
 
+/**
+ * orphan sweep은 같은 stage volume과 stable deployment supervisor ID를 가진 job만 회수한다.
+ * 전역 sandbox label 또는 stage volume만 쓰면 별도 Compose deployment의 실행 중 job까지 삭제할 수 있다.
+ */
+export function dockerSandboxScope(stageVolumeName: string, supervisorId: string): string {
+  if (!isDockerVolumeName(stageVolumeName)) throw new Error("Docker verifier stage volume name이 sandbox scope에 적합하지 않습니다.");
+  if (!isDockerSupervisorId(supervisorId)) throw new Error("Docker verifier supervisor ID가 scope에 적합하지 않습니다.");
+  return createHash("sha256").update("r2studio-verifier-scope.v2\0").update(supervisorId).update("\0").update(stageVolumeName).digest("hex");
+}
+
+function isDockerSupervisorId(value: string): boolean {
+  return /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(value);
+}
+
 function assertDockerVolume(value: unknown, expectedName: string): void {
   if (record(value).Name !== expectedName) throw new Error("Docker verifier stage volume을 확인할 수 없습니다.");
 }
@@ -800,7 +831,13 @@ export function assertDockerSandboxInspect(value: unknown, spec: DockerJobSpec, 
     throw new Error("Docker verifier inspect가 selected workspace read-only volume mount를 보장하지 않습니다.");
   }
   const labels = record(config.Labels);
-  if (labels["com.r2studio.sandbox"] !== "verifier-v1" || labels["com.r2studio.job-id"] !== spec.jobId || labels["com.r2studio.verifier-key"] !== spec.verifierKey) {
+  if (
+    labels["com.r2studio.sandbox"] !== "verifier-v1"
+    || labels[SANDBOX_SCOPE_VERSION_LABEL] !== SANDBOX_SCOPE_VERSION
+    || labels[SANDBOX_SCOPE_LABEL] !== spec.sandboxScope
+    || labels["com.r2studio.job-id"] !== spec.jobId
+    || labels["com.r2studio.verifier-key"] !== spec.verifierKey
+  ) {
     throw new Error("Docker verifier inspect label이 supervisor job과 일치하지 않습니다.");
   }
 }
@@ -876,7 +913,7 @@ function assertDeclaredVolumeSubpath(value: unknown, spec: DockerJobSpec): void 
   }
 }
 
-function sandboxOrphanContainerIds(value: unknown): string[] {
+function sandboxOrphanContainerIds(value: unknown, expectedScope: string): string[] {
   if (!Array.isArray(value)) throw new Error("Docker verifier orphan 목록 형식이 올바르지 않습니다.");
   return value.map((item) => {
     const container = record(item);
@@ -887,6 +924,8 @@ function sandboxOrphanContainerIds(value: unknown): string[] {
       typeof id !== "string"
       || !/^[a-f0-9]{64}$/u.test(id)
       || labels["com.r2studio.sandbox"] !== "verifier-v1"
+      || labels[SANDBOX_SCOPE_VERSION_LABEL] !== SANDBOX_SCOPE_VERSION
+      || labels[SANDBOX_SCOPE_LABEL] !== expectedScope
       || !Array.isArray(names)
       || !names.some((name) => typeof name === "string" && /^\/r2studio-verifier-[a-f0-9-]{36}$/u.test(name))
     ) {

@@ -73,7 +73,8 @@ services:
       R2STUDIO_RUNNER_STAGE_ROOT: /runner-workspaces
       R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET: /runner-control/stage-freshness.sock
       R2STUDIO_DOCKER_SOCKET_PATH: /var/run/docker.sock
-      R2STUDIO_RUNNER_STAGE_VOLUME: ${R2STUDIO_RUNNER_STAGE_VOLUME_NAME:-r2studio_runner_workspace_stage}
+      R2STUDIO_RUNNER_STAGE_VOLUME: ${R2STUDIO_RUNNER_STAGE_VOLUME_NAME:-${COMPOSE_PROJECT_NAME:-r2studio}_runner_workspace_stage}
+      R2STUDIO_RUNNER_SUPERVISOR_ID: ${R2STUDIO_RUNNER_SUPERVISOR_ID:-${COMPOSE_PROJECT_NAME:-r2studio}}
       R2STUDIO_RUNNER_JOB_IMAGE: ${R2STUDIO_RUNNER_JOB_IMAGE:-r2studio-runner-job:latest}
       R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS: ${R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS:-1}
       R2STUDIO_RUNNER_MAX_TIMEOUT_MS: ${R2STUDIO_RUNNER_MAX_TIMEOUT_MS:-300000}
@@ -105,7 +106,9 @@ services:
     build:
       context: .
       target: runner-job
-    image: r2studio-runner-job:latest
+    # runner와 동일한 immutable reference를 보게 해, test/CI의 고유 image tag와
+    # 운영 deployment의 reviewed image@sha256 override가 서로 어긋나지 않게 한다.
+    image: ${R2STUDIO_RUNNER_JOB_IMAGE:-r2studio-runner-job:latest}
     command: ["true"]
     network_mode: "none"
     read_only: true
@@ -128,7 +131,7 @@ services:
       R2STUDIO_RUNNER_STAGE_MAX_BYTES: ${R2STUDIO_RUNNER_STAGE_MAX_BYTES:-536870912}
       R2STUDIO_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS: ${R2STUDIO_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS:-30000}
     volumes:
-      - ./runtime/agents:/source/agents:ro
+      - ${R2STUDIO_RUNNER_STAGE_AGENT_SOURCE_HOST_PATH:-./runtime/agents}:/source/agents:ro
       - ${R2STUDIO_PROJECT_WORKSPACE_HOST_PATH:-.}:/source/project:ro
       - runner_workspace_stage:/runner-stage
       - runner_stage_control:/runner-control
@@ -168,7 +171,7 @@ services:
 volumes:
   postgres_data:
   runner_workspace_stage:
-    name: ${R2STUDIO_RUNNER_STAGE_VOLUME_NAME:-r2studio_runner_workspace_stage}
+    name: ${R2STUDIO_RUNNER_STAGE_VOLUME_NAME:-${COMPOSE_PROJECT_NAME:-r2studio}_runner_workspace_stage}
   runner_stage_control:
 
 networks:
