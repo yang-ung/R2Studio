@@ -60,7 +60,9 @@ curl --fail \
   http://127.0.0.1:3001/api/goals
 ```
 
-대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 API 요청에 전송한다. owner는 Agent 정책에서 기본 또는 명시적 logical workspace를 설정할 수 있고, operator/owner는 Project 생성 때 `{ rootKey, relativePath }`를 지정할 수 있다. Compose 기본값은 현재 저장소를 Worker의 `projects/default`로 mount하므로, Project에는 `rootKey: "projects"`, `relativePath: "default"`를 사용할 수 있다. 다른 trusted source를 연결하려면 `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH`를 그 디렉터리로 설정한다. 이 mount는 내부 개발 편의용이며 P0-3b physical runner isolation이 아니다. `sessionStorage` 보관은 운영 secret manager나 SSO를 대체하지 않는다.
+대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 API 요청에 전송한다. owner는 Agent 정책에서 기본 또는 명시적 logical workspace를 설정할 수 있고, operator/owner는 Project 생성 때 `{ rootKey, relativePath }`를 지정할 수 있다. Compose 기본값은 현재 저장소를 Worker의 `projects/default`로 mount하므로, Project에는 `rootKey: "projects"`, `relativePath: "default"`를 사용할 수 있다. 다른 trusted source를 연결하려면 `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH`를 그 디렉터리로 설정한다.
+
+`codex_cli`와 `npm.*.v1` verifier는 Worker 내부에서 실행되지 않는다. trusted runner의 `R2STUDIO_RUNNER_URL`과 `R2STUDIO_RUNNER_TOKEN`이 모두 없으면 해당 Issue/Legacy Task는 비용 예약과 heartbeat run 생성 전에 `isolated_runner_unavailable`으로 차단된다. 현재 Compose workspace mount는 logical path 검증과 `workspace.file.v1` evidence의 임시 개발 편의용으로 남아 있으며, physical runner isolation은 아직 완료되지 않았다. `sessionStorage` 보관은 운영 secret manager나 SSO를 대체하지 않는다.
 
 로컬 개발:
 

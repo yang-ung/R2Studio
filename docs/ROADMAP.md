@@ -35,6 +35,7 @@
 
 - 새 Issue는 scope, 허용 도구, risk class, 반복·시간·예약 비용·실패·외부 action 상한, stop condition, rollback, escalation owner를 가진 API-level append-only 실행 계약 revision/SHA-256 snapshot을 필수로 저장한다.
 - Builder checkout은 계약 누락·무결성 실패, Agent 도구 불일치, `high` risk, `web` 도구, `maxExternalActions > 0`, 같은 Issue·계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산을 Runtime 전에 차단한다. 차단 시 비용을 예약하거나 Runtime을 호출하지 않고 Issue를 `blocked`로 기록한다.
+- `codex_cli`와 `npm.*` verifier는 Worker가 직접 process로 실행하지 않고 `RunnerClient`로만 요청한다. endpoint/token 부재는 Builder·Reviewer·Legacy Task를 run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단한다.
 - Builder Runtime은 계약 도구 집합으로 축소되고 timeout은 Agent/계약 상한 중 작은 값이 된다. scope include/exclude는 prompt/checkpoint 정책이며 아직 OS containment가 아니다.
 - Builder와 Reviewer는 `FOR UPDATE SKIP LOCKED` 선택 후 Agent/Issue lease를 claim한다. 저장 시 lease·status/version·계약 revision이 달라지면 결과는 `superseded` run으로 보존된다.
 - 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 외부 action accounting과 Issue Approval이 없으므로 그러한 계약은 자동 실행하지 않는다.
@@ -106,7 +107,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 
 - secret manager 연동, redaction coverage/retention 검증
 - DNS-aware egress proxy/firewall과 Runtime별 network policy
-- per-agent volume, non-root runner, read-only verifier image/evidence store를 포함한 physical runner isolation
+- runner supervisor의 health/capability preflight, workspace resolver·artifact capture 이전, per-agent volume, non-root runner, read-only verifier image/evidence store를 포함한 physical runner isolation
 - malicious Wiki/Skill, prompt injection, DNS rebinding 회귀 테스트
 
 완료 기준:

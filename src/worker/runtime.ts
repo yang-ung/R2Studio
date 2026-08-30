@@ -5,6 +5,7 @@ import { isAbsolute, join, posix, win32 } from "node:path";
 import OpenAI from "openai";
 import { z } from "zod";
 import { httpRuntimeFetchOptions, validateHttpRuntimeEndpoint, type ValidatedHttpRuntimeEndpoint } from "./egress-policy.js";
+import { createRunnerClientFromEnvironment, type RunnerClient } from "./runner-client.js";
 import { DEFAULT_WORKSPACE_ROOT_KEY, WorkspacePolicyError, ensureWorkspaceReference, resolveWorkspaceReference, type ResolvedWorkspaceReference, type WorkspaceReference } from "./workspace-policy.js";
 import { redactText, redactValue } from "../shared/redaction.js";
 
@@ -135,6 +136,32 @@ export class CodexCliRuntime implements LlmRuntime {
   }
 }
 
+/**
+ * Worker는 Codex binary를 직접 실행하지 않는다. 이 adapter는 logical workspace
+ * reference만 trusted runner에 전달하고, 반환 결과만 local contract로 검증한다.
+ */
+export class RunnerCodexRuntime implements LlmRuntime {
+  public constructor(private readonly runnerClient: RunnerClient) {}
+
+  public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
+    this.runnerClient.assertAvailable("codex");
+    const result = await this.runnerClient.runCodex({
+      agent: {
+        id: input.agent.id,
+        slug: input.agent.slug,
+        name: input.agent.name,
+        role: input.agent.role,
+        model: input.agent.model,
+        allowedTools: [...input.agent.allowedTools],
+        maxRuntimeSeconds: input.agent.maxRuntimeSeconds
+      },
+      workspace: workspaceReferenceForAgent(input.agent),
+      prompt: input.prompt
+    });
+    return completeCodexResult(runtimeResultSchema.parse(result), input);
+  }
+}
+
 export class HttpLlmRuntime implements LlmRuntime {
   private readonly endpoint: ValidatedHttpRuntimeEndpoint;
 
@@ -156,9 +183,9 @@ export class DeterministicRuntime implements LlmRuntime {
   }
 }
 
-export function selectRuntime(agent: RuntimeAgent): LlmRuntime {
+export function selectRuntime(agent: RuntimeAgent, runnerClient: RunnerClient = createRunnerClientFromEnvironment()): LlmRuntime {
   if (agent.runtimeType === "openai_responses") return new OpenAIResponsesRuntime();
-  if (agent.runtimeType === "codex_cli") return new CodexCliRuntime();
+  if (agent.runtimeType === "codex_cli") return new RunnerCodexRuntime(runnerClient);
   if (agent.runtimeType === "http") { if (!process.env.LLM_RUNTIME_URL) throw new Error("LLM_RUNTIME_URL이 필요합니다."); return new HttpLlmRuntime(validateHttpRuntimeEndpoint(process.env.LLM_RUNTIME_URL), process.env.LLM_RUNTIME_TOKEN); }
   return new DeterministicRuntime();
 }

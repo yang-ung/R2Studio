@@ -9,6 +9,7 @@ dist
 web/dist
 coverage
 runtime/codex-auth
-runtime/agents/*/codex-home
+runtime/agents
+runtime/projects
 *.log
 .DS_Store

@@ -1,17 +1,15 @@
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, realpath, stat } from "node:fs/promises";
 import { arch, platform, release } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
+import { createRunnerClientFromEnvironment, parseRunnerCommandVerifierResult, type RunnerClient } from "./runner-client.js";
 import type { ResolvedWorkspaceReference } from "./workspace-policy.js";
 import { redactText } from "../shared/redaction.js";
 
 const MAX_ARTIFACT_BYTES = 10 * 1024 * 1024;
-const MAX_PROCESS_OUTPUT_BYTES = 256 * 1024;
 const MAX_PROCESS_OUTPUT_EXCERPT_BYTES = 4 * 1024;
-const TERMINATION_GRACE_MS = 5_000;
 
 const criterionIdSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 const criterionDescriptionSchema = z.string().trim().min(3).max(1_000);
@@ -153,7 +151,7 @@ export function criteriaContractDigest(criteria: readonly IssueCriterionContract
   return sha256(stableJson(criteria.map((criterion) => ({ id: criterion.id, position: criterion.position, description: criterion.description, verifierKey: criterion.verifierKey, verifierConfig: criterion.verifierConfig, legacy: criterion.legacy }))));
 }
 
-export async function evaluateVerificationBatch(input: { criteria: readonly IssueCriterionContract[]; workspace: ResolvedWorkspaceReference | null }): Promise<VerificationBatch> {
+export async function evaluateVerificationBatch(input: { criteria: readonly IssueCriterionContract[]; workspace: ResolvedWorkspaceReference | null; runnerClient?: RunnerClient }): Promise<VerificationBatch> {
   const startedAt = new Date();
   const contractDigest = criteriaContractDigest(input.criteria);
   let workspace: string | null = null;
@@ -166,7 +164,8 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
   }
   const environmentFingerprint = { node: process.version, platform: platform(), arch: arch(), kernel: release(), registryDigest: VERIFIER_REGISTRY_DIGEST };
   const results: VerificationResult[] = [];
-  for (const criterion of input.criteria) results.push(await evaluateCriterion(criterion, workspace));
+  const runnerClient = input.runnerClient ?? createRunnerClientFromEnvironment();
+  for (const criterion of input.criteria) results.push(await evaluateCriterion(criterion, input.workspace, runnerClient));
   const artifactManifest = results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
   const outcome = aggregateBatchOutcome(results);
   return {
@@ -202,7 +201,7 @@ export function isCompletePassingBatch(criteria: readonly IssueCriterionContract
   });
 }
 
-async function evaluateCriterion(criterion: IssueCriterionContract, workspace: string | null): Promise<VerificationResult> {
+async function evaluateCriterion(criterion: IssueCriterionContract, workspace: ResolvedWorkspaceReference | null, runnerClient: RunnerClient): Promise<VerificationResult> {
   const startedAt = Date.now();
   const fallbackKey = criterion.legacy ? "legacy.unconfigured.v1" : criterion.verifierKey ?? "unconfigured.v1";
   const fallbackDigest = sha256(fallbackKey);
@@ -215,14 +214,14 @@ async function evaluateCriterion(criterion: IssueCriterionContract, workspace: s
     const config = workspaceFileConfigSchema.safeParse(criterion.verifierConfig);
     if (!config.success) return resultFromMessage(criterion.id, definition.key, definitionDigest, "configuration_error", null, startedAt, "workspace.file.v1 설정이 올바르지 않습니다.");
     try {
-      const artifact = await captureArtifact(workspace, config.data.artifactPath);
+      const artifact = await captureArtifact(workspace.path, config.data.artifactPath);
       const message = `${artifact.relativePath} sha256=${artifact.sha256} bytes=${artifact.byteSize}`;
       return resultFromMessage(criterion.id, definition.key, definitionDigest, "pass", 0, startedAt, message, artifact);
     } catch (error: unknown) {
       return resultFromMessage(criterion.id, definition.key, definitionDigest, "fail", 1, startedAt, error instanceof Error ? error.message : String(error));
     }
   }
-  return executeFixedCommand(criterion.id, definition, workspace, startedAt);
+  return executeRunnerCommand(criterion.id, definition, workspace, startedAt, runnerClient);
 }
 
 async function captureArtifact(workspace: string, artifactPath: string): Promise<ArtifactManifestEntry> {
@@ -246,65 +245,45 @@ async function captureArtifact(workspace: string, artifactPath: string): Promise
   };
 }
 
-async function executeFixedCommand(criterionId: string, definition: CommandVerifierDefinition, workspace: string, startedAt: number): Promise<VerificationResult> {
+async function executeRunnerCommand(
+  criterionId: string,
+  definition: CommandVerifierDefinition,
+  workspace: ResolvedWorkspaceReference,
+  startedAt: number,
+  runnerClient: RunnerClient
+): Promise<VerificationResult> {
   const definitionDigest = verifierDefinitionDigest(definition.key) ?? sha256(definition.key);
-  return new Promise((resolveResult) => {
-    const stdoutHash = createHash("sha256");
-    const stderrHash = createHash("sha256");
-    let outputBytes = 0;
-    let outputExcerpt = "";
-    let timedOut = false;
-    let exceededOutputLimit = false;
-    let settled = false;
-    let terminateTimer: NodeJS.Timeout | undefined;
-    const finish = (outcome: VerificationOutcome, exitCode: number | null, message?: string): void => {
-      if (settled) return;
-      settled = true;
-      if (terminateTimer) clearTimeout(terminateTimer);
-      if (message) appendOutput("stderr", Buffer.from(message, "utf8"));
-      resolveResult({ criterionId, verifierKey: definition.key, verifierDefinitionDigest: definitionDigest, outcome, exitCode, durationMs: Date.now() - startedAt, stdoutSha256: stdoutHash.digest("hex"), stderrSha256: stderrHash.digest("hex"), outputExcerpt, artifact: null });
+  try {
+    runnerClient.assertAvailable("command_verifier");
+    const result = parseRunnerCommandVerifierResult(await runnerClient.runCommandVerifier({
+      verifierKey: definition.key,
+      verifierDefinitionDigest: definitionDigest,
+      timeoutMs: definition.timeoutMs,
+      workspace: { rootKey: workspace.rootKey, relativePath: workspace.relativePath }
+    }));
+    return {
+      criterionId,
+      verifierKey: definition.key,
+      verifierDefinitionDigest: definitionDigest,
+      outcome: result.outcome,
+      exitCode: result.exitCode,
+      durationMs: result.durationMs,
+      stdoutSha256: result.stdoutSha256,
+      stderrSha256: result.stderrSha256,
+      outputExcerpt: redactText(result.outputExcerpt).slice(0, MAX_PROCESS_OUTPUT_EXCERPT_BYTES),
+      artifact: null
     };
-    const appendOutput = (stream: "stdout" | "stderr", chunk: Buffer): void => {
-      if (stream === "stdout") stdoutHash.update(chunk); else stderrHash.update(chunk);
-      outputBytes += chunk.length;
-      if (Buffer.byteLength(outputExcerpt, "utf8") < MAX_PROCESS_OUTPUT_EXCERPT_BYTES) {
-        const available = MAX_PROCESS_OUTPUT_EXCERPT_BYTES - Buffer.byteLength(outputExcerpt, "utf8");
-        outputExcerpt += redactText(chunk.toString("utf8")).slice(0, available);
-      }
-    };
-    let child;
-    try {
-      child = spawn(definition.command, [...definition.args], {
-        cwd: workspace,
-        env: { PATH: process.env.PATH ?? "", CI: "true", NO_COLOR: "1", npm_config_loglevel: "warn" },
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"]
-      });
-    } catch (error: unknown) {
-      finish("error", null, error instanceof Error ? error.message : String(error));
-      return;
-    }
-    const terminate = (): void => {
-      child.kill("SIGTERM");
-      terminateTimer = setTimeout(() => child.kill("SIGKILL"), TERMINATION_GRACE_MS);
-    };
-    const timeout = setTimeout(() => { timedOut = true; terminate(); }, definition.timeoutMs);
-    child.stdout.on("data", (chunk: Buffer) => {
-      appendOutput("stdout", chunk);
-      if (outputBytes > MAX_PROCESS_OUTPUT_BYTES && !exceededOutputLimit) { exceededOutputLimit = true; terminate(); }
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      appendOutput("stderr", chunk);
-      if (outputBytes > MAX_PROCESS_OUTPUT_BYTES && !exceededOutputLimit) { exceededOutputLimit = true; terminate(); }
-    });
-    child.once("error", (error) => { clearTimeout(timeout); finish("error", null, error.message); });
-    child.once("close", (code) => {
-      clearTimeout(timeout);
-      if (timedOut) finish("timeout", null);
-      else if (exceededOutputLimit) finish("error", null, "verifier 출력이 제한을 초과했습니다.");
-      else finish(code === 0 ? "pass" : "fail", code);
-    });
-  });
+  } catch (error: unknown) {
+    return resultFromMessage(
+      criterionId,
+      definition.key,
+      definitionDigest,
+      "error",
+      null,
+      startedAt,
+      error instanceof Error ? error.message : String(error)
+    );
+  }
 }
 
 function resultFromMessage(criterionId: string, verifierKey: string, verifierDefinitionDigest: string, outcome: VerificationOutcome, exitCode: number | null, startedAt: number, message: string, artifact: ArtifactManifestEntry | null = null): VerificationResult {

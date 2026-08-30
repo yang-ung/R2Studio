@@ -9,6 +9,7 @@ import test, { after, before } from "node:test";
 import { hashAccessToken, type CompanyMembershipRole } from "../src/server/auth.js";
 import { createApp } from "../src/server/app.js";
 import { COMPANY_ID } from "../src/server/db.js";
+import { UnavailableRunnerClient } from "../src/worker/runner-client.js";
 import { DeterministicRuntime, type LlmRuntime, type RuntimeInvocation, type RuntimeResult } from "../src/worker/runtime.js";
 import { CompanyWorker } from "../src/worker/worker.js";
 
@@ -23,6 +24,7 @@ const sharedWorkerWorkspacePath = join(process.cwd(), "runtime", "agents", share
 interface AgentSnapshot {
   id: string;
   status: string;
+  runtimeType: "deterministic" | "openai_responses" | "codex_cli" | "http";
   lastHeartbeatAt: Date | null;
   workspacePath: string | null;
   workspaceRootKey: string | null;
@@ -685,6 +687,95 @@ test("실행 계약 checkout gate는 Runtime 비용 전에 누락 계약과 도�
   }
 });
 
+test("격리 runner가 없으면 Builder·Reviewer·Legacy Task가 run과 비용 예약 전에 차단된다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const issueIds: string[] = [];
+  const priorAgents = await snapshotAgents(pool);
+  let taskId: string | undefined;
+  const unavailableRunner = new UnavailableRunnerClient("integration fixture에 runner endpoint를 제공하지 않는다.");
+  try {
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await activateAgentForWorker(pool, builderAgentId, ["filesystem", "git", "test"]);
+    await pool.query("UPDATE agents SET runtime_type = 'codex_cli' WHERE id = $1", [builderAgentId]);
+    const beforeBuilderSpend = await pool.query<{ monthlySpendCents: number }>("SELECT monthly_spend_cents AS \"monthlySpendCents\" FROM agents WHERE id = $1", [builderAgentId]);
+    const builderIssue = await request<{ id: string }>("/api/issues", "POST", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: builderAgentId,
+      title: "runner 없는 Codex checkout",
+      description: "Codex Runtime은 Worker 안에서 직접 실행되면 안 됩니다.",
+      acceptanceCriteria: [workspaceCriterion()],
+      executionContract: executionContract({ allowedTools: ["filesystem"] }),
+      priority: 1
+    });
+    issueIds.push(builderIssue.id);
+    assert.equal(await new CompanyWorker(pool, undefined, unavailableRunner).tick(), 1);
+    const [builderState, builderRuns, builderCheckpoint, afterBuilderSpend] = await Promise.all([
+      pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [builderIssue.id]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE issue_id = $1", [builderIssue.id]),
+      pool.query<{ blockers: string[] }>("SELECT blockers FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1", [builderIssue.id]),
+      pool.query<{ monthlySpendCents: number }>("SELECT monthly_spend_cents AS \"monthlySpendCents\" FROM agents WHERE id = $1", [builderAgentId])
+    ]);
+    assert.deepEqual(builderState.rows[0], { status: "blocked", statusVersion: 2 });
+    assert.equal(builderRuns.rows[0]?.count, 0);
+    assert.deepEqual(builderCheckpoint.rows[0]?.blockers, ["isolated_runner_unavailable"]);
+    assert.equal(afterBuilderSpend.rows[0]?.monthlySpendCents, beforeBuilderSpend.rows[0]?.monthlySpendCents);
+
+    await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [builderAgentId]);
+    await activateAgentForWorker(pool, reviewerAgentId, ["filesystem", "git", "test"]);
+    const reviewerIssue = await request<{ id: string }>("/api/issues", "POST", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: builderAgentId,
+      title: "runner 없는 command reviewer checkout",
+      description: "command verifier는 Worker 안에서 직접 실행되면 안 됩니다.",
+      acceptanceCriteria: [{ id: "npm-test", description: "격리 runner가 npm test를 실행한다.", verifierKey: "npm.test.v1", verifierConfig: {} }],
+      executionContract: executionContract({ allowedTools: ["filesystem", "test"] }),
+      priority: 1
+    });
+    issueIds.push(reviewerIssue.id);
+    await pool.query("UPDATE issues SET status = 'in_review', status_version = status_version + 1 WHERE id = $1", [reviewerIssue.id]);
+    assert.equal(await new CompanyWorker(pool, undefined, unavailableRunner).tick(), 1);
+    const [reviewerState, reviewerRuns, reviewerCheckpoint] = await Promise.all([
+      pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [reviewerIssue.id]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE issue_id = $1", [reviewerIssue.id]),
+      pool.query<{ blockers: string[] }>("SELECT blockers FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1", [reviewerIssue.id])
+    ]);
+    assert.deepEqual(reviewerState.rows[0], { status: "blocked", statusVersion: 3 });
+    assert.equal(reviewerRuns.rows[0]?.count, 0);
+    assert.deepEqual(reviewerCheckpoint.rows[0]?.blockers, ["isolated_runner_unavailable"]);
+
+    await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [reviewerAgentId]);
+    await activateAgentForWorker(pool, builderAgentId, ["filesystem", "git", "test"]);
+    const createdTask = await pool.query<{ id: string }>(
+      "INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, priority, requires_review) VALUES ($1, $2, $3, $4, $5, 1, false) RETURNING id",
+      [COMPANY_ID, builderAgentId, "runner 없는 Legacy Task", "Codex Runtime은 heartbeat run 전에 차단되어야 합니다.", "격리 runner를 구성한다."]
+    );
+    taskId = createdTask.rows[0]?.id;
+    assert.ok(taskId);
+    assert.equal(await new CompanyWorker(pool, undefined, unavailableRunner).tick(), 1);
+    const [taskState, taskRuns, taskCheckpoint] = await Promise.all([
+      pool.query<{ status: string }>("SELECT status FROM tasks WHERE id = $1", [taskId]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE task_id = $1", [taskId]),
+      pool.query<{ blockers: string[] }>("SELECT blockers FROM task_checkpoints WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1", [taskId])
+    ]);
+    assert.equal(taskState.rows[0]?.status, "blocked");
+    assert.equal(taskRuns.rows[0]?.count, 0);
+    assert.deepEqual(taskCheckpoint.rows[0]?.blockers, ["isolated_runner_unavailable"]);
+  } finally {
+    if (issueIds.length) await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = ANY($1::uuid[])", [issueIds]);
+    if (issueIds.length) await pool.query("DELETE FROM issues WHERE id = ANY($1::uuid[])", [issueIds]);
+    if (taskId) {
+      await pool.query("DELETE FROM heartbeat_runs WHERE task_id = $1", [taskId]);
+      await pool.query("DELETE FROM tasks WHERE id = $1", [taskId]);
+    }
+    await restoreAgents(pool, priorAgents);
+    await pool.end();
+  }
+});
+
 test("만료된 Issue lease의 Runtime 오류는 현재 상태를 덮지 않고 superseded로 보존한다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const priorAgents = await snapshotAgents(pool);
@@ -1176,15 +1267,15 @@ function quoteSqlLiteral(value: string): string {
 }
 
 async function snapshotAgents(pool: pg.Pool): Promise<AgentSnapshot[]> {
-  const result = await pool.query<AgentSnapshot>("SELECT id, status, last_heartbeat_at AS \"lastHeartbeatAt\", workspace_path AS \"workspacePath\", workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\", monthly_spend_cents AS \"monthlySpendCents\", allowed_tools AS \"allowedTools\" FROM agents WHERE company_id = $1", [COMPANY_ID]);
+  const result = await pool.query<AgentSnapshot>("SELECT id, status, runtime_type AS \"runtimeType\", last_heartbeat_at AS \"lastHeartbeatAt\", workspace_path AS \"workspacePath\", workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\", monthly_spend_cents AS \"monthlySpendCents\", allowed_tools AS \"allowedTools\" FROM agents WHERE company_id = $1", [COMPANY_ID]);
   return result.rows;
 }
 
 async function restoreAgents(pool: pg.Pool, agents: readonly AgentSnapshot[]): Promise<void> {
   for (const agent of agents) {
     await pool.query(
-      "UPDATE agents SET status = $1, last_heartbeat_at = $2, workspace_path = $3, workspace_root_key = $4, workspace_relative_path = $5, monthly_spend_cents = $6, allowed_tools = $7 WHERE id = $8",
-      [agent.status, agent.lastHeartbeatAt, agent.workspacePath, agent.workspaceRootKey, agent.workspaceRelativePath, agent.monthlySpendCents, JSON.stringify(agent.allowedTools), agent.id]
+      "UPDATE agents SET status = $1, runtime_type = $2, last_heartbeat_at = $3, workspace_path = $4, workspace_root_key = $5, workspace_relative_path = $6, monthly_spend_cents = $7, allowed_tools = $8 WHERE id = $9",
+      [agent.status, agent.runtimeType, agent.lastHeartbeatAt, agent.workspacePath, agent.workspaceRootKey, agent.workspaceRelativePath, agent.monthlySpendCents, JSON.stringify(agent.allowedTools), agent.id]
     );
   }
 }

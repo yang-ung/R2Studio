@@ -32,7 +32,7 @@ Express API :3001 ─────┐
                        ├─ PostgreSQL :5432
 Worker scheduler ──────┘
     ├─ OpenAI Responses API
-    ├─ Codex CLI + 유효 실행 workspace
+    ├─ trusted Runner job API → Codex / command verifier
     ├─ exact-origin allowlisted HTTP JSON Runtime
     └─ Deterministic Runtime
 ```
@@ -43,13 +43,13 @@ Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migra
 
 1. Worker가 `active`이고 wake interval이 지난 직원을 조회한다.
 2. Builder 또는 Reviewer는 후보 Issue를 transaction 안에서 `FOR UPDATE SKIP LOCKED`로 선택한다. Builder는 `todo`·`in_progress`, Reviewer는 아직 현재 revision evidence가 없는 `in_review` Issue만 고른다.
-3. 현재 실행 계약 revision과 SHA-256 snapshot을 읽고 checkout preflight를 수행한다. Builder는 계약 누락·무결성 실패, Agent 도구 불일치, 고위험, `web` 도구, 외부 action 예산, Issue 반복·실패·예약 비용 상한, Agent 월 예산 부족을 Runtime 전에 `blocked` checkpoint/activity로 남긴다. Reviewer는 계약 누락·무결성 실패·고위험·`web`/외부 action 계약을 verifier 시작 전에 차단한다.
+3. 현재 실행 계약 revision과 SHA-256 snapshot을 읽고 checkout preflight를 수행한다. Builder는 계약 누락·무결성 실패, Agent 도구 불일치, 고위험, `web` 도구, 외부 action 예산, Issue 반복·실패·예약 비용 상한, Agent 월 예산 부족, Codex 또는 command verifier가 필요할 때 runner endpoint/token 부재를 Runtime 전에 `blocked` checkpoint/activity로 남긴다. Reviewer는 계약 누락·무결성 실패·고위험·`web`/외부 action 계약과 command verifier runner 부재를 verifier 시작 전에 차단한다.
 4. 통과한 경우 heartbeat run을 만들고 Agent lease와 Issue lease를 run ID에 묶어 claim한다. Builder는 비용 예약까지 성공해야 Runtime으로 진행한다.
 5. Issue가 Project logical workspace에 연결되어 있으면 그것을, 아니면 Issue 담당 Agent의 logical workspace(없으면 `agents/<slug>/workspace`)를 사용한다. Worker는 configured root의 `realpath` 안에 있는 directory만 해석하며, raw legacy `workspace_path`, symlink escape, 미등록 root는 checkout을 `blocked`로 만든다. Agent 기본 workspace만 containment 검사 뒤 생성할 수 있고 Reviewer는 같은 canonical workspace를 재사용한다.
 6. Builder Runtime의 유효 도구 집합은 실행 계약 `allowedTools`로 축소하고, timeout은 `min(Agent maxRuntimeSeconds, contract maxRuntimeSeconds)`로 축소한다. 실행 계약의 scope·stop condition·rollback·escalation은 prompt와 checkpoint 지침으로 함께 전달된다.
 7. 승인·범위·만료를 만족하는 Wiki 최대 12개와 승인된 Skill을 선택하고, 역할 정책·업무·수락 조건·실행 계약·컨텍스트·JSON 출력 계약으로 prompt를 구성한다. prompt와 Runtime 결과를 저장·전송하기 전 best-effort redaction을 적용한다.
 8. Zod schema로 Runtime 결과를 검증한다.
-9. 완료 후보면 Runtime checkpoint의 blocker를 확인한 뒤, 현재 criterion revision의 source-controlled verifier batch를 유효 실행 workspace에서 실행한다.
+9. 완료 후보면 Runtime checkpoint의 blocker를 확인한 뒤, 현재 criterion revision의 `workspace.file.v1` evidence를 유효 실행 workspace에서 캡처하고 command verifier는 trusted runner에 요청한다.
 10. Worker batch가 모든 criterion을 PASS하면 `in_review`, 아니면 `blocked`로 결정한다. `checkpoint.verification`은 관찰 메모로만 저장한다.
 11. 결과를 저장하기 직전에 status/version·계약 revision·Issue lease 만료 여부를 다시 확인한다. lease가 달라졌거나 만료되었으면 결과를 저장하지 않고 heartbeat run을 `superseded`로 기록한다.
 12. 정상 결과의 상태 변경, checkpoint, work product, verifier batch/result, memory proposal, heartbeat run, activity/audit event를 같은 transaction으로 저장하고 Issue lease를 해제한다.
@@ -71,7 +71,7 @@ Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migra
 - 미완료 dependency가 있으면 진행·리뷰·완료 상태로 전환할 수 없다.
 - Issue는 scope, 허용 도구, risk class, 반복·시간·비용·실패·외부 action 상한, stop condition, rollback, escalation owner를 가진 revision된 실행 계약이 있어야 checkout할 수 있다. 기존 Issue처럼 계약 revision이 없거나 snapshot digest가 맞지 않으면 fail-closed로 `blocked`가 된다.
 - `done` 또는 `in_review`를 요청한 Runtime 결과는 blocker 없는 checkpoint와 현재 criterion revision·실행 계약 revision/digest 전체에 대응하는 Worker verifier PASS batch가 있을 때만 `in_review`가 된다. 모델의 verification 문장 수와 artifact 선언은 gate에 사용하지 않는다.
-- `workspace.file.v1`은 유효 실행 workspace 내부의 일반 파일을 `realpath`, 크기 상한, SHA-256으로 확인한다. `npm.*` key는 source-controlled 고정 argv, 정리된 환경, timeout, 출력 상한으로 실행한다. legacy criterion·미등록 key·missing/symlink artifact는 fail-closed다.
+- `workspace.file.v1`은 유효 실행 workspace 내부의 일반 파일을 `realpath`, 크기 상한, SHA-256으로 확인한다. `npm.*` key는 Worker가 직접 실행하지 않고 source-controlled key/digest/timeout과 logical workspace를 trusted runner에 요청한다. legacy criterion·미등록 key·missing/symlink artifact·runner 부재는 fail-closed다.
 - Reviewer Worker가 `in_review` Issue의 registry를 별도 batch로 재실행한다. batch는 현재 `criteria_revision`, `status_version`, 실행 계약 revision/digest, registry digest와 일치해야 하며, 정상 결과 batch의 실패는 `blocked`, PASS batch는 인증된 `owner` 또는 `reviewer`의 review action을 통해 `done` 또는 `blocked`를 기록한다. review body는 caller가 지정하는 agent ID를 받지 않으며, human actor principal과 membership role을 audit에 기록한다.
 - Builder의 고위험·`web`·`maxExternalActions > 0` 계약은 Issue Approval과 action accounting이 구현될 때까지 checkout 전에 `blocked`된다. 해당 계약은 Reviewer verifier도 시작하지 않는다.
 - Goal의 `achieved`는 연결 Issue가 하나 이상이고 모두 `done`이며 work product가 있을 때만 허용된다.
@@ -95,7 +95,9 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 
 ### Codex CLI
 
-승인된 logical workspace 안에 Codex 상태 디렉터리를 두고 JSON schema, timeout, `workspace-write`/`read-only` sandbox 요청을 사용한다. schema/result 임시 directory는 안전한 slug prefix로 만들고 `finally`에서 정리한다. Linux timeout은 detached process group에 `SIGTERM` 후 250ms grace를 거쳐 `SIGKILL`을 보내며, 1초 내 `close`가 오지 않아도 bounded error로 반환한다. child environment에서 token/password/DB/proxy 계열 값을 제거한다. 이는 physical runner isolation이 아니다. Worker는 현재 전체 `runtime/agents` volume을 mount하며 per-agent mount, non-root namespace, egress firewall은 P0-3b 이후 항목이다.
+`codex_cli` 선택은 `RunnerCodexRuntime`으로 연결된다. Worker는 Codex binary를 설치하거나 `spawn`하지 않고, logical workspace·축소된 Agent 정책·redacted prompt만 `RunnerClient`의 trusted runner job API로 전달한다. `R2STUDIO_RUNNER_URL` 또는 `R2STUDIO_RUNNER_TOKEN`이 없으면 Builder와 Legacy Task는 heartbeat run, lease, 비용 예약 전에 `isolated_runner_unavailable`으로 `blocked`된다. `task`, Wiki, Skill의 별도 객체와 raw canonical workspace path, Codex home, DB/API credential은 runner payload에 포함하지 않는다.
+
+command verifier도 같은 client를 사용하며 remote result의 `pass=exit 0`, `fail=nonzero exit`, `timeout/error=null exit` 불변식을 HTTP transport와 evidence 소비 지점에서 모두 검증한다. Worker image는 Codex와 build-context의 runtime workspace를 포함하지 않지만, Compose의 trusted local workspace mount는 아직 logical path 검증과 `workspace.file.v1` evidence capture 때문에 남아 있다. workspace resolution·artifact capture를 runner로 옮기고 mount를 제거하기 전까지는 physical runner isolation이 아니다.
 
 ### HTTP JSON
 

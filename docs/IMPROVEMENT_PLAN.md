@@ -137,7 +137,8 @@ rollback:
 
 남은 범위:
 
-- `scope`는 prompt/checkpoint 정책일 뿐 filesystem syscall sandbox가 아니다. logical workspace path containment는 적용됐지만, read-only verifier image, immutable evidence copy, child env/DB network 분리와 physical runner isolation이 필요하다. Codex child에는 PostgreSQL 연결 변수를 전달하지 않지만, 이것만으로 hostile Runtime 격리가 되지는 않는다.
+- `scope`는 prompt/checkpoint 정책일 뿐 filesystem syscall sandbox가 아니다. logical workspace path containment는 적용됐지만, read-only verifier image, immutable evidence copy, runner workspace ownership·network/DB credential 분리와 physical runner isolation이 필요하다. production Worker는 Codex child를 만들지 않지만, 이것만으로 configured runner가 hostile Runtime을 격리한다는 뜻은 아니다.
+- allowlisted HTTP Runtime은 아직 full `RuntimeInvocation`을 전송한다. Codex/command runner의 raw path 제거와 별개로 HTTP DTO에서 canonical workspace path와 unstructured task/Wiki/Skill를 제거하는 contract migration이 필요하다.
 - Reviewer caller 인증·RBAC는 적용됐지만, 계약 snapshot DB write 권한 분리(RLS/service role), Worker service identity, 외부 action 승인과 action accounting은 아직 없다. 따라서 `high` 위험도, `web` 도구, 외부 action 한도가 0보다 큰 계약은 현재 안전하게 실행하지 않고 `blocked`한다.
 - Reviewer PASS 뒤 workspace artifact·package script가 변경됐는지 자동 검증하지 않으며, workspace fingerprint는 경로 hash다. 승인 시 재검증 또는 immutable evidence/content snapshot이 필요하다.
 - 반복 오류 fingerprint, backoff, stagnation 판정, 실제 비용 정산, scope 기반 diff/file 변경 검증은 P1 이후에 추가한다.
@@ -191,7 +192,7 @@ rollback:
 | raw absolute/traversal/backslash reference, 비directory, symlink escape가 실행 workspace가 되지 않는다 | `test/workspace-policy.test.ts`와 Worker checkout integration 테스트 |
 | HTTP Runtime이 non-HTTPS, userinfo, fragment, IP literal, loopback, allowlist 밖 origin, redirect를 허용하지 않는다 | `test/egress-policy.test.ts` |
 | fixture secret이 API JSON, Worker 저장 payload, verifier excerpt에 그대로 남지 않는다 | `test/redaction.test.ts`와 API/Worker 회귀 테스트 |
-| Codex result/schema 임시 파일이 성공·실패·timeout 뒤 남지 않고, TERM을 무시하는 process group이 제한 시간 안에 종료된다 | `test/codex-runtime.test.ts` |
+| legacy direct Codex adapter의 result/schema 임시 파일이 성공·실패·timeout 뒤 남지 않고, TERM을 무시하는 process group이 제한 시간 안에 종료된다 | `test/codex-runtime.test.ts` (production Worker 경로는 아님) |
 | viewer/operator/approver가 허용되지 않은 owner endpoint 때문에 대시보드 전체 로딩에 실패하지 않는다 | `/api/session` 및 역할 matrix 통합 테스트, Web type/build gate |
 | legacy Agent를 logical workspace로 전환한 뒤 정상 Issue가 실제 Worker checkout까지 도달한다 | Agent policy/profile API와 deterministic Worker PostgreSQL integration 테스트 |
 
@@ -204,20 +205,21 @@ rollback:
 검증 checkpoint (2026-08-30):
 
 - `npm run typecheck` 통과.
-- `npm test` 통과: 47개 통과, API/DB integration 18개는 환경 미주입으로 skip. Codex 성공·실패·timeout/close-stall temporary directory 정리, slug traversal, bootstrap fail-closed, malformed company header, redaction query 변형, artifact reference, Worker scheduler 단일 실행을 포함한다.
+- `npm test` 통과: 53개 통과, API/DB integration 19개는 환경 미주입으로 skip. Codex 성공·실패·timeout/close-stall temporary directory 정리, slug traversal, bootstrap fail-closed, malformed company header, redaction query 변형, artifact reference, Worker scheduler 단일 실행, Runner payload raw path 차단·verifier outcome/exit code 불변식을 포함한다.
 - `npm run build`, `docker compose config --quiet` 통과.
 - `docker compose up -d --build postgres api web` 후 `/api/health`와 Web root가 `200`을 반환하고 migration `011_auth_identity.sql`, `012_workspace_references.sql`까지 12개가 적용됨을 확인했다.
-- `DATABASE_URL=postgresql://r2studio:r2studio@127.0.0.1:5432/r2studio R2STUDIO_API_URL=http://127.0.0.1:3001 npm run test:integration` 통과: 18개 통과, skip 0. 인증/role/session, company non-enumeration, actor principal, redaction, legacy Agent의 logical workspace 복구 후 Worker checkout, Issue/Worker/Reviewer 흐름을 확인했다.
+- `DATABASE_URL=postgresql://r2studio:r2studio@127.0.0.1:5432/r2studio R2STUDIO_API_URL=http://127.0.0.1:3001 npm run test:integration` 통과: 19개 통과, skip 0. 인증/role/session, company non-enumeration, actor principal, redaction, legacy Agent의 logical workspace 복구 후 Worker checkout, Issue/Worker/Reviewer 흐름과 runner 부재 Builder·Reviewer·Legacy Task preflight를 확인했다.
+- `docker compose build worker` 및 무마운트 image 검사 통과: Codex executable과 build-context의 `runtime/agents`·`runtime/projects` 내용이 없다. Compose runtime mount는 의도적으로 유지한다.
 - OS temp root의 stale `r2studio-*` 59개를 현재 실행 process가 없음을 확인한 뒤 정리했고, 회귀 테스트 종료 뒤 동일 prefix 디렉터리가 남지 않음을 확인했다.
 
 ### P0-3b — physical runner·DB·edge 보안 경계
 
-상태: `planned`
+상태: `in_progress` (`P0-3b.0` 부분 구현)
 
 범위:
 
-1. **P0-3b.0 — fail-closed execution boundary:** `RunnerClient`를 도입하고 endpoint가 없으면 Codex 및 command verifier 직접 실행을 checkout 전에 차단한다. Worker image에서 Codex와 전체 Agent workspace mount를 제거한다.
-2. **P0-3b.1 — trusted runner supervisor:** Worker와 분리된 trusted supervisor가 job마다 하나의 runner container를 만든다. runner는 non-root, read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`, init, CPU/memory/PID 상한, network 없음, 단일 명시 workspace mount, read-only verifier snapshot, DB credential·API token·Docker socket 없음, timeout 뒤 강제 제거를 보장한다. Worker에는 Docker 권한을 주지 않는다.
+1. **P0-3b.0 — fail-closed execution boundary (부분 구현):** `RunnerClient`가 endpoint/token 부재 시 Codex 및 command verifier를 checkout 전에 차단한다. Worker image에서 Codex와 build-context의 `runtime/agents`/`runtime/projects`를 제거했고, runner payload에는 logical workspace와 축소된 Agent 정책·redacted prompt만 보낸다. Compose Worker의 workspace mount는 아직 logical path 검증과 `workspace.file.v1` evidence capture 때문에 유지한다. endpoint health/capability preflight와 실제 trusted runner supervisor는 아직 없다.
+2. **P0-3b.1 — trusted runner supervisor와 workspace 소유권 이전:** Worker와 분리된 trusted supervisor가 job마다 하나의 runner container를 만든다. runner는 non-root, read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`, init, CPU/memory/PID 상한, network 없음, 단일 명시 workspace mount, read-only verifier snapshot, DB credential·API token·Docker socket 없음, timeout 뒤 강제 제거를 보장한다. Runner로 workspace resolution·artifact capture를 옮긴 뒤 Worker의 Agent/Project mount를 제거한다. Worker에는 Docker 권한을 주지 않는다.
 3. **P0-3b.2 — DB role compatibility migration:** no-login schema owner, one-shot migrator, 최소 권한 API role, 회사 범위 Worker role과 private security-definer function을 additive migration으로 만든다. API는 request transaction 안에서 검증된 principal/company context만 설정하고, Worker identity는 환경 변수나 임의 GUC가 아니라 DB `session_user`로 매핑한다.
 4. **P0-3b.3 — RLS enforcement migration:** legacy shared login의 table 권한을 회수하고 tenant table에 RLS/policy를 적용한다. membership 재검증, tenant consistency FK/trigger, append-only evidence/audit grant를 함께 검증한다. migration은 API/Worker 기동과 분리된 one-shot service에서만 실행한다.
 5. OIDC 또는 관리형 identity provider, MFA, token 발급·만료·회전 lifecycle, CORS allowlist, rate limit, abuse/CSRF, TLS/secret manager, 운영 observability, DNS-aware egress proxy/firewall을 위 경계 위에 추가한다.

@@ -8,7 +8,7 @@
 
 ## 현재 Runtime 입력
 
-HTTP Runtime은 다음 구조를 받는다. OpenAI/Codex Runtime은 같은 정보를 compile한 prompt와 adapter 설정으로 받는다.
+HTTP Runtime은 다음 구조를 받는다. OpenAI Runtime은 같은 정보를 compile한 prompt와 adapter 설정으로 받고, `codex_cli`는 Worker가 직접 binary를 실행하지 않고 축소된 runner DTO를 사용한다.
 
 ```ts
 interface RuntimeInvocation {
@@ -21,7 +21,7 @@ interface RuntimeInvocation {
 ```
 
 - `prompt`: 회사 mission, 역할, 정책, 업무, 현재 criterion의 ID·설명·verifier key/config, 실행 계약의 scope·위험·budget·stop condition·rollback·escalation, 직전 checkpoint, Wiki, Skill, 출력 지침
-- `agent`: runtime type, model, logical workspace reference와 canonical workspace path, timeout, 예산, 허용 도구. Issue Builder에는 계약 `allowedTools`만 남긴 유효 도구 집합과 `min(Agent maxRuntimeSeconds, contract maxRuntimeSeconds)` timeout이 전달된다. raw legacy `workspace_path`만 가진 Agent는 Runtime으로 전달되지 않는다.
+- `agent`: runtime type, model, logical workspace reference와 canonical workspace path, timeout, 예산, 허용 도구. Issue Builder에는 계약 `allowedTools`만 남긴 유효 도구 집합과 `min(Agent maxRuntimeSeconds, contract maxRuntimeSeconds)` timeout이 전달된다. raw legacy `workspace_path`만 가진 Agent는 Runtime으로 전달되지 않는다. `codex_cli` runner payload는 id/slug/name/role/model/허용 도구/timeout, logical workspace, redacted prompt로 더 축소하며 canonical path, Codex home, `task`/Wiki/Skill 원문은 보내지 않는다.
 - `task`: 현재 Issue를 Task 형태로 정규화한 객체 또는 Legacy Task
 - `wiki`: 승인·범위·만료 필터를 통과한 문서
 - `skills`: 직원에게 배정된 승인 Skill
@@ -30,7 +30,7 @@ interface RuntimeInvocation {
 
 새 Issue는 구조화된 `executionContract`와 함께 생성된다. 계약은 scope include/exclude/summary, `filesystem | git | test | web`의 허용 도구, `low | medium | high` risk class, 반복·Runtime 시간·예약 비용·실패·외부 action 상한, 필수 stop flag, rollback plan, escalation owner를 포함한다. API는 SHA-256 digest를 가진 새 revision snapshot을 보존하며, 계약 갱신은 실행 중이 아닌 `todo`·`blocked`·`failed` 상태에서만 새 revision을 만든다. 기존 Issue에 revision이 없거나 저장 snapshot의 digest가 맞지 않으면 checkout은 fail-closed로 `blocked`된다. API Bearer principal의 company/role 검사는 적용되지만 DB-level 계약 write 권한 분리(RLS/service role)는 P0-3b 범위다.
 
-Builder는 Runtime 전에 다음을 검사한다: 계약 누락 또는 무결성 실패, 계약 도구가 Agent 정책의 부분집합이 아닌 경우, `high` risk, `web` 도구와 `maxExternalActions: 0`의 조합, `maxExternalActions > 0`, 같은 Issue·계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산. 이 경우 Runtime 호출과 비용 예약을 하지 않는다. 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. Issue Approval과 외부 action accounting이 아직 없으므로, 그러한 계약은 자동 실행할 수 없다.
+Builder는 Runtime 전에 다음을 검사한다: 계약 누락 또는 무결성 실패, 계약 도구가 Agent 정책의 부분집합이 아닌 경우, `high` risk, `web` 도구와 `maxExternalActions: 0`의 조합, `maxExternalActions > 0`, 같은 Issue·계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산, Codex 또는 command verifier가 필요할 때 `R2STUDIO_RUNNER_URL`/`R2STUDIO_RUNNER_TOKEN` 부재. 이 경우 Runtime 호출과 비용 예약을 하지 않는다. 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. Issue Approval과 외부 action accounting이 아직 없으므로, 그러한 계약은 자동 실행할 수 없다.
 
 계약 scope와 stop condition은 Runtime prompt와 checkpoint의 정책 지침이다. `includePaths`/`excludePaths` 입력은 workspace 기준 상대 경로로 검증된다. 별도로 Worker는 Project/Agent의 `{ rootKey, relativePath }`를 `R2STUDIO_WORKSPACE_ROOTS_JSON` 아래 canonical directory로 해석해 raw absolute path·traversal·symlink escape를 거부한다. 그러나 scope 자체가 Runtime의 filesystem syscall, 파일 변경, DNS/network 접근을 OS 수준에서 containment하지는 않는다. 도구 집합과 timeout은 Worker가 Runtime invocation에 전달하는 값을 실제로 축소하지만, 외부 action adapter, credential 권한, 전면적인 OS sandbox를 대체하지 않는다.
 
@@ -72,7 +72,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고르고 Age
 - `checkpoint.blockers`: 최대 20개
 - `memoryCandidates`: 최대 8개, confidence 0–1
 
-Codex CLI adapter는 모든 top-level 필드를 요구한다. Zod parser는 `taskPatch`, `checkpoint`, `memoryCandidates`를 선택 필드로 허용한다. Runtime 간 일관성을 위해 실제 adapter 구현은 빈 배열을 포함해 네 필드를 모두 반환해야 한다.
+Codex runner adapter는 모든 top-level 필드를 요구한다. Zod parser는 `taskPatch`, `checkpoint`, `memoryCandidates`를 선택 필드로 허용한다. Runtime 간 일관성을 위해 실제 adapter 구현은 빈 배열을 포함해 네 필드를 모두 반환해야 한다.
 
 ## Evidence gate와 Issue verifier 계약
 
@@ -83,7 +83,7 @@ Runtime이 `done` 또는 `in_review`를 요청해도 Worker는 직접 완료 처
 3. 각 criterion에는 source-controlled `verifierKey`가 있어야 한다. legacy 문자열 criterion은 자동 완료에 사용할 수 없다.
 4. Worker가 현재 criterion revision과 실행 계약 revision/digest 전체를 하나의 batch로 재실행하고 모든 result를 `PASS`해야 한다.
 5. `workspace.file.v1` artifact는 Project logical workspace가 있으면 그것을, 없으면 Issue 담당 Agent workspace(없으면 `agents/<slug>/workspace`)를 쓰는 유효 실행 workspace 내부의 일반 파일이어야 하며 `realpath`, 크기 상한, SHA-256을 통과해야 한다. workspace root containment와 artifact symlink 검사는 별도 fail-closed 정책이며 symlink는 완료 근거로 허용하지 않는다. 공유 writable mount에서 검사 뒤 경로가 바뀌는 TOCTOU race는 physical runner isolation과 immutable evidence가 구현될 P0-3b 전에는 완전히 막지 못한다.
-6. command verifier는 고정 argv·정리된 환경·timeout·출력 상한으로 실행되며 criterion Runtime/API 입력의 문자열, artifact 경로, command, argv, env를 입력으로 받지 않는다. command cwd는 Worker가 검증한 canonical logical workspace다.
+6. command verifier는 Worker가 직접 실행하지 않는다. Worker는 source-controlled verifier key/digest/timeout과 logical workspace만 trusted runner에 전달하며 criterion Runtime/API 입력의 문자열, artifact 경로, command, argv, env를 입력으로 받지 않는다. runner 결과는 `pass=exit 0`, `fail=nonzero exit`, `timeout/error=null exit` 불변식과 output excerpt 상한을 통과해야 한다.
 
 모두 만족하면 Issue는 `in_review`, 하나라도 실패하면 `blocked`가 된다. HTTPS URL과 `checkpoint.verification` 문자열은 checkpoint 기록에는 허용되지만 자동 review 근거로 사용할 수 없다. Runtime의 `done` 요청도 직접 저장되지 않고 `in_review` 후보로만 처리된다. Issue별 Approval 모델은 아직 없으므로 Runtime의 `needs_approval` 요청은 `blocked`로 저장한다.
 
@@ -94,6 +94,8 @@ Runtime이 `done` 또는 `in_review`를 요청해도 Worker는 직접 완료 처
 ## Runtime transport와 redaction
 
 HTTP Runtime은 `LLM_RUNTIME_URL`의 origin이 `R2STUDIO_HTTP_RUNTIME_ORIGINS`의 canonical exact HTTPS origin JSON 배열에 있을 때만 선택된다. 빈 allowlist, non-HTTPS URL, userinfo, fragment, IP literal, loopback host, allowlist 밖 origin은 fail-closed하며 fetch redirect도 허용하지 않는다. 이는 DNS-aware egress firewall이 아니다.
+
+Codex와 command verifier는 `R2STUDIO_RUNNER_URL`의 `POST /v1/jobs`를 사용한다. URL과 bearer token이 없으면 checkout은 `isolated_runner_unavailable`으로 사전 차단된다. HTTP 오류나 runner 응답 계약 위반은 실제 job 요청 뒤 실패하며 Worker가 direct execution으로 fallback하지 않는다. runner supervisor의 live health/capability probe, workspace resolver·artifact capture 이관, non-root container·read-only mount·network 차단은 아직 구현되지 않았다.
 
 Worker는 prompt, Runtime 결과, checkpoint/audit payload, verifier output excerpt에 best-effort redaction을 적용한다. Runtime은 이를 비밀 전달 허가로 해석하면 안 되며, credential·secret·private reasoning을 반환하거나 workspace artifact에 기록해서는 안 된다. arbitrary encoding과 artifact 내부 비밀을 완전하게 탐지하는 기능은 아직 없다.
 

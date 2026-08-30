@@ -165,7 +165,7 @@ Issue 생성 본문:
 }
 ```
 
-`acceptanceCriteria`와 `executionContract`는 모두 필수다. `acceptanceCriteria`는 하나 이상이어야 하며, 빈 배열·객체/문자열 혼합·중복 criterion ID·미등록 `verifierKey`는 `400`으로 거부된다. 구조화 criterion은 `id`, `description`, `verifierKey`, `verifierConfig`를 가진다. 허용 key는 `GET /api/verifiers`가 반환하며 현재 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`이다. criterion 입력은 명령·인자·환경을 정할 수 없다. command verifier cwd는 Project의 logical workspace 또는 Issue 담당 Agent의 logical workspace로 결정되며, Worker가 allowlisted root 안의 canonical directory로 해석하지 못하면 checkout을 fail-closed한다.
+`acceptanceCriteria`와 `executionContract`는 모두 필수다. `acceptanceCriteria`는 하나 이상이어야 하며, 빈 배열·객체/문자열 혼합·중복 criterion ID·미등록 `verifierKey`는 `400`으로 거부된다. 구조화 criterion은 `id`, `description`, `verifierKey`, `verifierConfig`를 가진다. 허용 key는 `GET /api/verifiers`가 반환하며 현재 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`이다. criterion 입력은 명령·인자·환경을 정할 수 없다. command verifier는 Project 또는 Issue 담당 Agent의 logical workspace reference와 source-controlled verifier key/digest/timeout만 trusted runner에 전달하며, Worker 안에서 실행하지 않는다. logical workspace를 해석하지 못하거나 runner endpoint/token이 없으면 checkout을 fail-closed한다.
 
 `executionContract`는 다음을 모두 가져야 한다.
 
@@ -262,9 +262,9 @@ Issue `identifier`는 서버가 PostgreSQL sequence로 생성하는 읽기 전�
 | Worker | `todo → in_progress\|blocked\|in_review\|failed`, `in_progress → blocked\|in_review\|failed` |
 | Reviewer | `in_review → done\|blocked` |
 
-Worker가 `done` 또는 `in_review`를 요청하면 checkpoint blocker가 비어 있고 **현재 criterion revision 및 실행 계약 revision의 모든 source-controlled verifier batch가 PASS**한 경우에만 `in_review`로 저장된다. Runtime checkpoint의 `verification` 문자열과 artifact 목록은 사람이 읽는 관찰 기록이며 gate 입력이 아니다. `workspace.file.v1`은 유효 실행 workspace 안의 일반 파일을 `realpath`, 크기 제한, SHA-256으로 캡처한다. `npm.*` verifier는 고정 argv, 정리된 환경, timeout, 출력 상한으로 실행된다. Issue별 Approval 흐름은 아직 없으므로 Worker의 `needs_approval` 요청은 `blocked`로 저장된다.
+Worker가 `done` 또는 `in_review`를 요청하면 checkpoint blocker가 비어 있고 **현재 criterion revision 및 실행 계약 revision의 모든 source-controlled verifier batch가 PASS**한 경우에만 `in_review`로 저장된다. Runtime checkpoint의 `verification` 문자열과 artifact 목록은 사람이 읽는 관찰 기록이며 gate 입력이 아니다. `workspace.file.v1`은 유효 실행 workspace 안의 일반 파일을 `realpath`, 크기 제한, SHA-256으로 캡처한다. `npm.*` verifier는 Worker가 직접 실행하지 않고 logical workspace와 고정 verifier key/digest/timeout을 trusted runner로 요청하며, `pass=0`, `fail=nonzero`, `timeout/error=null` exit code 결과만 인정한다. Issue별 Approval 흐름은 아직 없으므로 Worker의 `needs_approval` 요청은 `blocked`로 저장된다.
 
-실행 전 Worker checkout은 계약이 없거나 digest 검증에 실패한 Issue, 고위험 계약, `web`을 포함하면서 `maxExternalActions: 0`인 계약, `maxExternalActions > 0`인 계약, 담당 Agent 정책에 없는 도구를 요구한 계약, Agent 월 예산 또는 계약의 반복·실패·예약 비용 한도를 넘은 계약을 fail-closed 한다. 이 경우 Runtime과 `heartbeat_runs`를 만들지 않고 Issue를 `blocked`로 전환하며, `issue_checkpoints`에 blocker/next action, `activity_events`에 `issue.checkout.blocked`를 남긴다. 계약 도구가 담당 Agent 정책의 부분집합일 때만 Runtime에는 계약의 `allowedTools` 목록을 그대로 전달하고, Runtime timeout은 Agent와 계약 상한 중 작은 값으로 제한한다.
+실행 전 Worker checkout은 계약이 없거나 digest 검증에 실패한 Issue, 고위험 계약, `web`을 포함하면서 `maxExternalActions: 0`인 계약, `maxExternalActions > 0`인 계약, 담당 Agent 정책에 없는 도구를 요구한 계약, Agent 월 예산 또는 계약의 반복·실패·예약 비용 한도를 넘은 계약, 필요한 runner endpoint/token이 없는 계약을 fail-closed 한다. 이 경우 Runtime과 `heartbeat_runs`를 만들지 않고 Issue를 `blocked`로 전환하며, `issue_checkpoints`에 blocker/next action, `activity_events`에 `issue.checkout.blocked`를 남긴다. 계약 도구가 담당 Agent 정책의 부분집합일 때만 Runtime에는 계약의 `allowedTools` 목록을 그대로 전달하고, Runtime timeout은 Agent와 계약 상한 중 작은 값으로 제한한다.
 
 `scope`, `stopConditions`, `rollbackPlan`, `escalationOwner`는 형식 검증 후 Runtime prompt에 전달·기록되는 계약 값이다. API Bearer 인증·회사/역할 검사는 구현되었지만, 파일시스템 sandbox, 경로별 OS 권한, scope 위반 감시, stop condition 신호 감시, 호출 단위 external-action accounting, Issue별 Approval은 아직 구현되지 않았다. 따라서 이 필드는 적대적 Runtime에 대한 보안 경계나 실제 외부 행동 권한 부여로 해석하면 안 된다.
 

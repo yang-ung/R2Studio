@@ -50,11 +50,12 @@ curl --fail http://127.0.0.1:5174
 | `R2STUDIO_BOOTSTRAP_DISPLAY_NAME` | API | `Local Owner` | bootstrap principal 표시 이름 |
 | `R2STUDIO_WORKSPACE_ROOTS_JSON` | API/Worker | 개발 기본 `{"agents":"<cwd>/runtime/agents"}` | logical `rootKey`→절대 root JSON map. Compose 기본값은 `{"agents":"/app/runtime/agents","projects":"/app/runtime/projects"}`이다. |
 | `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH` | Worker Compose | `.` | trusted host source를 Worker의 `/app/runtime/projects/default`로 mount한다. 기본 root `projects`에서는 `relativePath: "default"`를 사용한다. home directory나 여러 프로젝트를 한 번에 mount하지 않는다. |
+| `R2STUDIO_RUNNER_URL` | Worker | 비어 있음 | trusted runner의 credential/query/fragment 없는 HTTP(S) base URL. `codex_cli` 또는 `npm.*.v1` verifier가 필요한 checkout에서 비어 있으면 fail-closed 한다. |
+| `R2STUDIO_RUNNER_TOKEN` | Worker | 비어 있음 | trusted runner job API의 bearer token. URL과 함께 있어야 한다. |
 | `OPENAI_API_KEY` | OpenAI Runtime | 해당 Runtime 사용 시 필수 | API key |
 | `LLM_RUNTIME_URL` | HTTP Runtime | 해당 Runtime 사용 시 필수 | HTTPS JSON endpoint. origin이 allowlist에 정확히 일치해야 한다. |
 | `LLM_RUNTIME_TOKEN` | HTTP Runtime | 선택 | bearer token |
 | `R2STUDIO_HTTP_RUNTIME_ORIGINS` | HTTP Runtime | `[]` | exact canonical HTTPS origin JSON 배열. 비어 있으면 HTTP Runtime은 fail-closed로 비활성화된다. |
-| `CODEX_EXECUTABLE` | Codex Runtime | `codex` | executable path/name |
 | `R2STUDIO_API_URL` | 통합 테스트 | `http://127.0.0.1:3001` | 테스트 대상 API |
 | `API_PROXY_TARGET` | Vite | `http://127.0.0.1:3001` | 개발 proxy 대상 |
 
@@ -70,13 +71,13 @@ curl --fail http://127.0.0.1:5174
 2. 직원의 `runtimeType`을 `openai_responses`, `model`을 실제 사용 모델로 설정한다.
 3. 작은 검증 Issue로 schema 응답과 예산 차감을 확인한다.
 
-### Codex CLI
+### Codex와 command verifier runner
 
-1. 직원의 logical workspace `{ rootKey, relativePath }`가 Worker의 `R2STUDIO_WORKSPACE_ROOTS_JSON`에 있는 root 아래의 실제 directory를 가리키는지 확인한다. Project workspace가 있으면 우선하며, 없으면 담당 Agent workspace(없으면 `agents/<slug>/workspace`)를 사용한다. Compose 기본 개발 source는 `{ "rootKey": "projects", "relativePath": "default" }`다. Agent 정책 화면에서 legacy raw workspace를 이 logical reference 또는 기본 workspace로 전환해야 한다.
-2. Compose는 host Codex 인증 directory나 `codex_home_path`를 mount하지 않는다. 현재 container image에 Codex 인증을 공급하는 운영 방식은 별도로 설계되지 않았으므로, 실제 Codex credential을 주입하기 전에 [보안 모델](SECURITY.md)의 비밀 경계를 검토하고 제한된 staging 실행으로 확인한다.
-3. `allowedTools`는 업무에 필요한 최소 집합만 부여한다. 쓰기 도구가 없으면 `read-only`, 있으면 `workspace-write` Codex sandbox 요청을 사용한다. `web`은 명시적인 허용 도구일 때만 Codex network access 요청을 추가한다.
+1. 직원의 logical workspace `{ rootKey, relativePath }`가 허용 root를 가리키는지 확인한다. Project workspace가 있으면 우선하며, 없으면 담당 Agent workspace(없으면 `agents/<slug>/workspace`)를 사용한다. legacy raw workspace는 실행 전 차단된다.
+2. Worker에는 Codex binary를 설치하지 않는다. `codex_cli` Runtime과 `npm.typecheck.v1`/`npm.test.v1`/`npm.build.v1` verifier는 `R2STUDIO_RUNNER_URL`의 `POST /v1/jobs`로만 요청하고 redirect를 따르지 않는다. 요청은 version, operation(`codex` 또는 `command_verifier`), 논리 workspace, 축소한 Agent 정책과 redacted prompt만 포함하며 raw host path, Codex home, DB/API credential은 넣지 않는다.
+3. URL 또는 token이 없으면 Worker는 local fallback을 시도하지 않고 Builder/Reviewer/Legacy Task를 run·lock·비용 예약 전에 `isolated_runner_unavailable` checkpoint로 차단한다. endpoint의 HTTP 오류나 응답 계약 위반은 실제 job 요청 뒤에 실패하지만 역시 local fallback은 없다. command verifier의 `pass`는 exit code `0`, `fail`은 0이 아닌 exit code, `timeout`/`error`는 null exit code여야 한다.
 
-Codex는 `--ignore-user-config`를 사용하며 상태 directory를 승인된 workspace의 `.r2studio-codex-home`에 둔다. schema/result 임시 directory는 안전하게 축소한 agent slug prefix로 만들고 성공·실패 모두에서 제거한다. Linux container에서 timeout은 별도 process group에 `SIGTERM`을 보낸 뒤 250ms 후 `SIGKILL`로 승격하며, 이후 1초 안에 `close` 이벤트가 없으면 Worker를 계속 기다리게 하지 않고 오류로 반환한다. child environment에서는 token/password/DB/proxy 계열 변수를 제거한다. Compose의 `projects/default` host bind와 전체 `runtime/agents` bind는 trusted local development 편의용이다. per-agent volume·non-root runner·read-only verifier image·네트워크 egress firewall은 없으므로 Codex sandbox mode와 환경 scrub은 P0-3b physical runner isolation을 대체하지 않는다.
+현재 Compose의 `projects/default`와 `runtime/agents` mount는 logical path 검증 및 `workspace.file.v1` evidence를 위한 trusted local development 편의용으로 남아 있다. workspace resolver·artifact capture를 runner로 이전한 뒤에만 Worker mount를 제거할 수 있다. 따라서 현재 단계는 Codex/command의 fail-closed 실행 경계이지 physical runner isolation 완료가 아니다.
 
 ### HTTP JSON
 

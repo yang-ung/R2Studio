@@ -83,13 +83,13 @@ Issue 상태 갱신은 `status_version`과 현재 `status`를 WHERE 조건으로
 
 API 경로는 append-only revision 모델을 사용한다. 즉 새 계약은 과거 snapshot을 갱신하지 않고 `(issue_id, revision)` 새 row를 insert하고 `issues.execution_contract_revision`을 이동시킨다. 다만 DB에는 row `UPDATE`/`DELETE`를 직접 금지하는 trigger나 RLS가 아직 없으므로, 직접 DB 쓰기가 가능한 운영자는 이 audit 성질을 훼손할 수 있다. `approve` 경로는 현재 snapshot을 다시 canonical hash로 검증해 digest 없는 단순 변조는 거부하지만, DB write 권한 분리를 대체하지는 않는다.
 
-Worker는 Runtime을 호출하기 전에 현재 계약의 SHA-256을 재계산해 검증하고, 담당 Agent 정책과의 도구 부분집합, Agent 월 예산, 같은 Issue·계약 revision의 Reviewer가 아닌 run/실패/예약 비용 합계를 확인한다. `high` risk, `web` 도구와 `maxExternalActions: 0`의 조합, `maxExternalActions > 0`, 계약 누락 또는 무결성 오류는 checkout을 즉시 `blocked`로 끝낸다. 이 preflight에는 `heartbeat_runs` row를 만들지 않지만, checkpoint와 `issue.checkout.blocked` activity/audit event를 남긴다. 통과한 run과 verifier batch는 모두 계약 revision/digest를 외래 키와 함께 저장한다.
+Worker는 Runtime을 호출하기 전에 현재 계약의 SHA-256을 재계산해 검증하고, 담당 Agent 정책과의 도구 부분집합, Agent 월 예산, 같은 Issue·계약 revision의 Reviewer가 아닌 run/실패/예약 비용 합계를 확인한다. `high` risk, `web` 도구와 `maxExternalActions: 0`의 조합, `maxExternalActions > 0`, 계약 누락 또는 무결성 오류, 필요한 `RunnerClient` endpoint/token 부재는 checkout을 즉시 `blocked`로 끝낸다. 이 preflight에는 `heartbeat_runs` row를 만들지 않지만, checkpoint와 `issue.checkout.blocked` activity/audit event를 남긴다. 통과한 run과 verifier batch는 모두 계약 revision/digest를 외래 키와 함께 저장한다.
 
 계약의 `scope`와 stop condition은 현재 형식 검증 후 prompt에 전달·기록되는 값일 뿐이다. 파일시스템 경계나 경로별 sandbox가 아니며, 실제 변경 path·scope 위반·stop condition 신호를 DB나 Worker가 감시하지 않는다. `maxExternalActions`도 호출 단위 계수·승인 기록이 구현될 때까지 0이 아닌 값이면 실행을 막는 fail-closed 스위치다. `web`은 네트워크 접근을 열 수 있어 action accounting이 없는 현재 구현에서는 0 예산과도 양립하지 않는다.
 
 ## Criterion과 verifier provenance
 
-`issues.acceptance_criteria`는 기존 API를 위한 설명 문자열 snapshot이다. 실행 gate의 권위 값은 `issue_acceptance_criteria`의 현재 `criteria_revision` row다. 구조화 criterion은 `criterion_id`, 설명, source-controlled `verifier_key`, JSON config를 가진다. 현재 key는 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`이다. command verifier cwd는 Project logical workspace 또는 Issue 담당 Agent logical workspace를 Worker가 configured root의 canonical directory로 해석한 결과다. legacy raw `workspace_path`만 남은 Runtime은 실행하지 않는다.
+`issues.acceptance_criteria`는 기존 API를 위한 설명 문자열 snapshot이다. 실행 gate의 권위 값은 `issue_acceptance_criteria`의 현재 `criteria_revision` row다. 구조화 criterion은 `criterion_id`, 설명, source-controlled `verifier_key`, JSON config를 가진다. 현재 key는 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`이다. command verifier는 Worker에서 cwd를 열어 실행하지 않고 Project 또는 담당 Agent의 logical workspace reference와 verifier key/digest/timeout을 trusted runner에 보낸다. Worker는 현재 `workspace.file.v1`을 위해 canonical path를 해석하지만, 그 물리 접근은 runner로 이전 예정이다. legacy raw `workspace_path`만 남은 Runtime은 실행하지 않는다.
 
 문자열 배열로 생성한 기존 Issue는 migration `009_issue_verifier_registry.sql`이 `ac-001` 형식 legacy row로 backfill한다. 원문은 보존하지만 `verifier_key = NULL`이므로 Worker와 Reviewer 모두 fail-closed 한다. 운영자는 `PUT /api/issues/:id/acceptance-criteria`로 `todo | blocked | failed` Issue에 새 revision을 추가한다. 과거 revision과 verifier 결과는 audit을 위해 남는다.
 

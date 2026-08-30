@@ -1,0 +1,193 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  createRunnerClientFromEnvironment,
+  HttpRunnerClient,
+  RunnerUnavailableError,
+  UnavailableRunnerClient,
+  type RunnerClient,
+  type RunnerCodexRequest,
+  type RunnerCommandVerifierRequest,
+  type RunnerCommandVerifierResult
+} from "../src/worker/runner-client.js";
+import { RunnerCodexRuntime, type RuntimeAgent } from "../src/worker/runtime.js";
+import { criteriaFromInput, evaluateVerificationBatch } from "../src/worker/verifiers.js";
+import { ensureWorkspaceReference } from "../src/worker/workspace-policy.js";
+
+const emptyHash = createHash("sha256").update("").digest("hex");
+
+class RecordingRunnerClient implements RunnerClient {
+  public readonly codexRequests: RunnerCodexRequest[] = [];
+  public readonly verifierRequests: RunnerCommandVerifierRequest[] = [];
+
+  public assertAvailable(): void {
+    // Test double은 모든 capability를 명시적으로 허용한다.
+  }
+
+  public async runCodex(input: RunnerCodexRequest): Promise<unknown> {
+    this.codexRequests.push(input);
+    return {
+      summary: "격리 runner가 구조화 결과를 반환했습니다.",
+      taskPatch: { status: "in_progress", nextAction: "다음 checkpoint를 기록합니다." },
+      checkpoint: { artifacts: ["reports/result.md"], verification: [], blockers: [], nextAction: "독립 verifier를 기다립니다." }
+    };
+  }
+
+  public async runCommandVerifier(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult> {
+    this.verifierRequests.push(input);
+    return {
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 12,
+      stdoutSha256: emptyHash,
+      stderrSha256: emptyHash,
+      outputExcerpt: "remote verifier pass"
+    };
+  }
+}
+
+function agent(overrides: Partial<RuntimeAgent> = {}): RuntimeAgent {
+  return {
+    id: "agent-1",
+    slug: "builder",
+    name: "Builder",
+    role: "Builder",
+    runtimeType: "codex_cli",
+    model: null,
+    workspacePath: "/raw/path-must-not-leave-worker",
+    workspaceRootKey: "projects",
+    workspaceRelativePath: "r2studio",
+    codexHomePath: "/raw/codex-home-must-not-leave-worker",
+    maxRuntimeSeconds: 30,
+    maxMonthlyCents: 1_000,
+    monthlySpendCents: 0,
+    estimatedRunCents: 1,
+    allowedTools: ["filesystem", "test"],
+    ...overrides
+  };
+}
+
+test("runner 설정이 없으면 Codex와 command verifier capability를 fail-closed 한다", () => {
+  const runner = createRunnerClientFromEnvironment({});
+  for (const operation of ["codex", "command_verifier"] as const) {
+    assert.throws(
+      () => runner.assertAvailable(operation),
+      (error: unknown) => error instanceof RunnerUnavailableError && error.operation === operation
+    );
+  }
+});
+
+test("runner HTTP 응답의 verifier outcome과 exit code가 모순되면 fail-closed 한다", async () => {
+  let requestInit: RequestInit | undefined;
+  const fetchImplementation = (async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    requestInit = init;
+    return new Response(JSON.stringify({
+      result: {
+        outcome: "pass",
+        exitCode: null,
+        durationMs: 1,
+        stdoutSha256: emptyHash,
+        stderrSha256: emptyHash,
+        outputExcerpt: "invalid pass"
+      }
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
+  const runner = new HttpRunnerClient("https://runner.example.test", "test-token", fetchImplementation);
+  await assert.rejects(
+    () => runner.runCommandVerifier({
+      verifierKey: "npm.test.v1",
+      verifierDefinitionDigest: "0".repeat(64),
+      timeoutMs: 1_000,
+      workspace: { rootKey: "projects", relativePath: "r2studio" }
+    }),
+    RunnerUnavailableError
+  );
+  assert.equal(requestInit?.redirect, "error");
+});
+
+test("Codex runner 요청에는 logical workspace와 prompt만 포함하고 raw 경로를 보내지 않는다", async () => {
+  const runner = new RecordingRunnerClient();
+  const result = await new RunnerCodexRuntime(runner).run({
+    prompt: "현재 Issue를 처리한다.",
+    agent: agent(),
+    task: { id: "issue-1", title: "격리 실행", workspacePath: "/raw/task-must-not-leave-worker" },
+    wiki: [{ title: "운영 규약", sourcePath: "/raw/wiki-must-not-leave-worker" }],
+    skills: [{ slug: "typescript", sourcePath: "/raw/skill-must-not-leave-worker" }]
+  });
+  assert.equal(result.summary, "격리 runner가 구조화 결과를 반환했습니다.");
+  assert.deepEqual(runner.codexRequests[0]?.workspace, { rootKey: "projects", relativePath: "r2studio" });
+  const serializedRequest = JSON.stringify(runner.codexRequests[0]);
+  assert.equal(serializedRequest.includes("/raw/path-must-not-leave-worker"), false);
+  assert.equal(serializedRequest.includes("/raw/codex-home-must-not-leave-worker"), false);
+  assert.equal(serializedRequest.includes("/raw/task-must-not-leave-worker"), false);
+  assert.equal(serializedRequest.includes("/raw/wiki-must-not-leave-worker"), false);
+  assert.equal(serializedRequest.includes("/raw/skill-must-not-leave-worker"), false);
+});
+
+test("command verifier는 local npm을 실행하지 않고 runner의 logical workspace 요청을 사용한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-command-"));
+  const workspace = await ensureWorkspaceReference({ rootKey: "test", relativePath: "workspace" }, { test: root });
+  const runner = new RecordingRunnerClient();
+  try {
+    await writeFile(join(workspace.path, "package.json"), JSON.stringify({ scripts: { test: "node -e \"require('node:fs').writeFileSync('local-sentinel', 'must-not-run')\"" } }), "utf8");
+    const criteria = criteriaFromInput([{ id: "npm-test", description: "격리 runner가 npm test를 실행한다.", verifierKey: "npm.test.v1", verifierConfig: {} }]);
+    const batch = await evaluateVerificationBatch({ criteria, workspace, runnerClient: runner });
+    assert.equal(batch.outcome, "passed");
+    assert.equal(runner.verifierRequests.length, 1);
+    assert.deepEqual(runner.verifierRequests[0]?.workspace, { rootKey: "test", relativePath: "workspace" });
+    assert.match(runner.verifierRequests[0]?.verifierDefinitionDigest ?? "", /^[a-f0-9]{64}$/);
+    await assert.rejects(access(join(workspace.path, "local-sentinel")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("in-process runner가 모순된 verifier 결과를 반환해도 PASS evidence로 저장하지 않는다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-invalid-result-"));
+  const workspace = await ensureWorkspaceReference({ rootKey: "test", relativePath: "workspace" }, { test: root });
+  const malformedRunner: RunnerClient = {
+    assertAvailable(): void {
+      // transport 검증을 우회한 결과도 소비 지점에서 다시 거부해야 한다.
+    },
+    async runCodex(): Promise<unknown> {
+      return { summary: "unused" };
+    },
+    async runCommandVerifier(): Promise<RunnerCommandVerifierResult> {
+      return {
+        outcome: "pass",
+        exitCode: null,
+        durationMs: 1,
+        stdoutSha256: emptyHash,
+        stderrSha256: emptyHash,
+        outputExcerpt: "malformed"
+      } as unknown as RunnerCommandVerifierResult;
+    }
+  };
+  try {
+    const criteria = criteriaFromInput([{ id: "npm-test", description: "모순된 결과는 evidence가 될 수 없다.", verifierKey: "npm.test.v1", verifierConfig: {} }]);
+    const batch = await evaluateVerificationBatch({ criteria, workspace, runnerClient: malformedRunner });
+    assert.equal(batch.outcome, "error");
+    assert.equal(batch.results[0]?.outcome, "error");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("사용 불가능한 runner는 command verifier를 error로 기록하고 local script를 실행하지 않는다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-unavailable-"));
+  const workspace = await ensureWorkspaceReference({ rootKey: "test", relativePath: "workspace" }, { test: root });
+  try {
+    await writeFile(join(workspace.path, "package.json"), JSON.stringify({ scripts: { test: "node -e \"require('node:fs').writeFileSync('local-sentinel', 'must-not-run')\"" } }), "utf8");
+    const criteria = criteriaFromInput([{ id: "npm-test", description: "설정 없는 runner는 검증을 중단한다.", verifierKey: "npm.test.v1", verifierConfig: {} }]);
+    const batch = await evaluateVerificationBatch({ criteria, workspace, runnerClient: new UnavailableRunnerClient("test fixture") });
+    assert.equal(batch.outcome, "error");
+    assert.equal(batch.results[0]?.outcome, "error");
+    await assert.rejects(access(join(workspace.path, "local-sentinel")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

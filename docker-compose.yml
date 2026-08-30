@@ -44,7 +44,8 @@ services:
       R2STUDIO_HTTP_RUNTIME_ORIGINS: ${R2STUDIO_HTTP_RUNTIME_ORIGINS:-[]}
       R2STUDIO_WORKSPACE_ROOTS_JSON: '${R2STUDIO_WORKSPACE_ROOTS_JSON:-{"agents":"/app/runtime/agents","projects":"/app/runtime/projects"}}'
       R2STUDIO_API_URL: http://api:3001
-      CODEX_EXECUTABLE: codex
+      R2STUDIO_RUNNER_URL: ${R2STUDIO_RUNNER_URL:-}
+      R2STUDIO_RUNNER_TOKEN: ${R2STUDIO_RUNNER_TOKEN:-}
       WORKER_SHUTDOWN_TIMEOUT_MS: ${WORKER_SHUTDOWN_TIMEOUT_MS:-90000}
     volumes:
       - ./runtime/agents:/app/runtime/agents
