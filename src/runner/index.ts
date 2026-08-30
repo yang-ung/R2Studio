@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { createRunnerApp } from "./app.js";
 import { FixedCommandVerifierExecutor } from "./verifier-executor.js";
+import { FixedWorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
 import { parseWorkspaceRoots } from "../worker/workspace-policy.js";
 import { redactText } from "../shared/redaction.js";
 import { MAX_COMMAND_VERIFIER_TIMEOUT_MS } from "../shared/verifier-registry.js";
@@ -28,9 +29,10 @@ async function main(): Promise<void> {
   const port = parseBoundedInteger(process.env[RUNNER_PORT_ENV], 3_002, RUNNER_PORT_ENV, 1, 65_535);
   const dependencyLockDigest = loadDependencyLockDigest();
   const executor = new FixedCommandVerifierExecutor({ workspaceRoots, jobRoot, maxConcurrentJobs, maxTimeoutMs, dependencyLockDigest });
-  const app = createRunnerApp({ token, executor, maxConcurrentJobs, maxTimeoutMs });
+  const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots });
+  const app = createRunnerApp({ token, executor, workspaceFileVerifierExecutor, maxConcurrentJobs, maxTimeoutMs });
   const server = app.listen(port, "0.0.0.0", () => {
-    console.info(`trusted command verifier runner가 ${port} 포트에서 준비되었습니다.`);
+    console.info(`trusted verifier runner가 ${port} 포트에서 준비되었습니다.`);
   });
   let closing = false;
   const close = (): void => {

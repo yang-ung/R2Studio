@@ -548,16 +548,19 @@ export class CompanyWorker {
     if (criteria.some((criterion) => criterion.verifierKey !== null && getVerifierDefinition(criterion.verifierKey)?.kind === "command")) {
       operations.add("command_verifier");
     }
+    if (criteria.some((criterion) => criterion.verifierKey !== null && getVerifierDefinition(criterion.verifierKey)?.kind === "workspace_file")) {
+      operations.add("workspace_file_verifier");
+    }
     for (const operation of operations) {
       try {
         await this.runnerClient.preflight(operation);
       } catch (error: unknown) {
         const detail = redactText(error instanceof Error ? error.message : String(error));
-        const operationLabel = operation === "codex" ? "Codex 실행" : "command verifier 실행";
+        const operationLabel = operation === "codex" ? "Codex 실행" : operation === "command_verifier" ? "command verifier 실행" : "workspace file verifier 실행";
         return {
           code: "isolated_runner_unavailable",
           message: `${operationLabel}은 Worker 내부에서 직접 실행할 수 없고, 격리 runner가 준비되지 않았습니다: ${detail}`,
-          nextAction: `${operation === "codex" ? "Codex" : "command verifier"} capability를 허용한 trusted runner의 R2STUDIO_RUNNER_URL과 R2STUDIO_RUNNER_TOKEN을 설정한 뒤 Issue를 todo로 재개하십시오.`
+          nextAction: `${operation === "codex" ? "Codex" : operation === "command_verifier" ? "command verifier" : "workspace file verifier"} capability를 허용한 trusted runner의 R2STUDIO_RUNNER_URL과 R2STUDIO_RUNNER_TOKEN을 설정한 뒤 Issue를 todo로 재개하십시오.`
         };
       }
     }

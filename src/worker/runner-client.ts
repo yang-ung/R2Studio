@@ -2,11 +2,14 @@ import { readFileSync } from "node:fs";
 import { z } from "zod";
 import {
   parseRunnerCommandVerifierResult,
+  parseRunnerWorkspaceFileVerifierResult,
   runnerHealthSchema,
   type IsolatedRunnerOperation,
   type RunnerCodexRequest,
   type RunnerCommandVerifierRequest,
   type RunnerCommandVerifierResult,
+  type RunnerWorkspaceFileVerifierRequest,
+  type RunnerWorkspaceFileVerifierResult,
   type RunnerHealth
 } from "../shared/runner-contract.js";
 import { redactText } from "../shared/redaction.js";
@@ -14,10 +17,13 @@ import { VERIFIER_REGISTRY_DIGEST } from "../shared/verifier-registry.js";
 
 export {
   parseRunnerCommandVerifierResult,
+  parseRunnerWorkspaceFileVerifierResult,
   type IsolatedRunnerOperation,
   type RunnerCodexRequest,
   type RunnerCommandVerifierRequest,
   type RunnerCommandVerifierResult,
+  type RunnerWorkspaceFileVerifierRequest,
+  type RunnerWorkspaceFileVerifierResult,
   type RunnerHealth
 } from "../shared/runner-contract.js";
 
@@ -35,6 +41,7 @@ export interface RunnerClient {
   preflight(operation: IsolatedRunnerOperation): Promise<void>;
   runCodex(input: RunnerCodexRequest): Promise<unknown>;
   runCommandVerifier(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult>;
+  runWorkspaceFileVerifier(input: RunnerWorkspaceFileVerifierRequest): Promise<RunnerWorkspaceFileVerifierResult>;
 }
 
 export class RunnerUnavailableError extends Error {
@@ -77,6 +84,10 @@ export class UnavailableRunnerClient implements RunnerClient {
   public async runCommandVerifier(_input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult> {
     throw new RunnerUnavailableError("command_verifier", this.reason);
   }
+
+  public async runWorkspaceFileVerifier(_input: RunnerWorkspaceFileVerifierRequest): Promise<RunnerWorkspaceFileVerifierResult> {
+    throw new RunnerUnavailableError("workspace_file_verifier", this.reason);
+  }
 }
 
 export type RunnerFetch = typeof fetch;
@@ -111,7 +122,7 @@ export class HttpRunnerClient implements RunnerClient {
   public async preflight(operation: IsolatedRunnerOperation): Promise<void> {
     const health = await this.assertReady(operation);
     if (!health.capabilities.includes(operation)) throw new RunnerUnavailableError(operation, `runner가 ${operation} capability를 광고하지 않습니다.`);
-    if (operation === "command_verifier" && health.verifierRegistryDigest !== VERIFIER_REGISTRY_DIGEST) {
+    if ((operation === "command_verifier" || operation === "workspace_file_verifier") && health.verifierRegistryDigest !== VERIFIER_REGISTRY_DIGEST) {
       throw new RunnerUnavailableError(operation, "runner verifier registry digest가 Worker registry와 일치하지 않습니다.");
     }
   }
@@ -130,6 +141,15 @@ export class HttpRunnerClient implements RunnerClient {
       return parseRunnerCommandVerifierResult(result);
     } catch (error: unknown) {
       throw new RunnerUnavailableError("command_verifier", redactText(`runner command verifier 응답 계약 위반: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
+  public async runWorkspaceFileVerifier(input: RunnerWorkspaceFileVerifierRequest): Promise<RunnerWorkspaceFileVerifierResult> {
+    const result = await this.post("workspace_file_verifier", input, 30_000);
+    try {
+      return parseRunnerWorkspaceFileVerifierResult(result);
+    } catch (error: unknown) {
+      throw new RunnerUnavailableError("workspace_file_verifier", redactText(`runner workspace file verifier 응답 계약 위반: ${error instanceof Error ? error.message : String(error)}`));
     }
   }
 

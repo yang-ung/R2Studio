@@ -64,7 +64,7 @@ curl --fail \
 
 대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 API 요청에 전송한다. owner는 Agent 정책에서 기본 또는 명시적 logical workspace를 설정할 수 있고, operator/owner는 Project 생성 때 `{ rootKey, relativePath }`를 지정할 수 있다. Compose 기본값은 현재 저장소를 Worker의 `projects/default`로 mount하므로, Project에는 `rootKey: "projects"`, `relativePath: "default"`를 사용할 수 있다. 다른 trusted source를 연결하려면 `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH`를 그 디렉터리로 설정한다.
 
-`codex_cli`와 `npm.*.v1` verifier는 Worker 내부에서 실행되지 않는다. `runner` Compose profile은 기본 비활성이며, 현재는 authenticated health/capability probe와 `npm.typecheck.v1`·`npm.test.v1`·`npm.build.v1`의 고정 command verifier만 제공한다. raw Agent/Project source는 network 없는 trusted `runner-stage`만 읽고, runner에는 exclusion 규칙에 정의된 credential·생성물 경로를 제외한 named-volume stage만 read-only로 전달된다. verifier 요청은 Worker가 계산한 sanitized tree content SHA-256을 포함하며 stage가 다른 revision이면 child를 시작하지 않는다. 시작하려면 32 byte 이상 token과 Worker URL을 함께 명시한다.
+`codex_cli`, `npm.*.v1`, `workspace.file.v1` verifier는 Worker 내부에서 실행되지 않는다. `runner` Compose profile은 기본 비활성이며, 현재 authenticated health/capability probe와 고정 `command_verifier`, `workspace_file_verifier`를 제공한다. raw Agent/Project source는 network 없는 trusted `runner-stage`가 stage 발행에 읽고, Worker도 logical workspace 검증과 batch 전후 sanitized tree fingerprint 계산에만 읽는다. runner에는 exclusion 규칙에 정의된 credential·생성물 경로를 제외한 named-volume stage만 read-only로 전달된다. Worker는 모든 등록 criterion에 대해 logical workspace와 sanitized tree content SHA-256을 보낸다. command verifier는 고정 npm key/digest/timeout과 image lock digest까지, file verifier는 고정 `workspace.file.v1` key/digest와 안전한 `artifactPath`만 수락하며 stage가 다른 revision이면 artifact 접근이나 child 시작 전에 거부한다. 시작하려면 32 byte 이상 token과 Worker URL을 함께 명시한다.
 
 ```bash
 export R2STUDIO_RUNNER_TOKEN="$(openssl rand -hex 32)"
@@ -74,7 +74,7 @@ docker compose --profile runner up --build
 
 runner가 `ready=false`, 도달 불가, 인증 실패, registry digest 불일치이거나 필요한 capability를 광고하지 않으면 Worker는 heartbeat run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단한다. URL과 token을 모두 설정한 Worker는 기동 race를 피하려고 최대 `R2STUDIO_RUNNER_STARTUP_WAIT_MS` 동안 ready health만 기다리며, timeout이면 Issue를 임의로 blocked로 만들지 않고 non-zero 종료한다. 이 checkpoint에는 Codex capability가 없으므로 `codex_cli` Agent는 의도적으로 차단된다.
 
-stage는 자동 동기화되지 않는다. 포함된 sanitized tree를 바꾼 뒤 command verifier를 실행하려면 Worker와 runner를 멈춘 상태에서 `runner-stage`를 강제 재생성해야 한다. excluded file 변경은 fingerprint 대상이 아니며, stale stage는 PASS가 아니라 fingerprint 오류가 된다. 현재 exclusion 목록은 secret scanner가 아니므로, 알려지지 않은 이름의 비밀을 workspace에 두면 안 된다. Codex credential/egress broker, job 단위 격리, immutable evidence, `workspace.file.v1` 이관이 완료되기 전에는 physical runner isolation이나 무인 Builder→verifier 파이프라인을 주장하지 않는다. `sessionStorage` 보관은 운영 secret manager나 SSO를 대체하지 않는다.
+stage는 자동 동기화되지 않는다. 포함된 sanitized tree를 바꾼 뒤 verifier를 실행하려면 Worker와 runner를 멈춘 상태에서 `runner-stage`를 강제 재생성해야 한다. excluded file 변경은 fingerprint 대상이 아니며, stale stage는 PASS가 아니라 fingerprint 오류가 된다. `workspace.file.v1` artifact도 sanitized stage 안에 있어야 하므로 제외된 경로는 완료 근거가 될 수 없다. 현재 exclusion 목록은 secret scanner가 아니므로, 알려지지 않은 이름의 비밀을 workspace에 두면 안 된다. Codex credential/egress broker, job 단위 격리, immutable evidence, Worker workspace mount 제거가 완료되기 전에는 physical runner isolation이나 무인 Builder→verifier 파이프라인을 주장하지 않는다. `sessionStorage` 보관은 운영 secret manager나 SSO를 대체하지 않는다.
 
 로컬 개발:
 

@@ -8,9 +8,10 @@ import test from "node:test";
 import type express from "express";
 import { createRunnerApp } from "../src/runner/app.js";
 import { FixedCommandVerifierExecutor, type CommandVerifierExecutor } from "../src/runner/verifier-executor.js";
+import { FixedWorkspaceFileVerifierExecutor } from "../src/runner/workspace-file-executor.js";
 import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 import { VERIFIER_REGISTRY_DIGEST, verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
-import type { RunnerCommandVerifierRequest, RunnerCommandVerifierResult } from "../src/shared/runner-contract.js";
+import type { RunnerCommandVerifierRequest, RunnerCommandVerifierResult, RunnerWorkspaceFileVerifierRequest, RunnerWorkspaceFileVerifierResult } from "../src/shared/runner-contract.js";
 
 const token = "0123456789abcdef0123456789abcdef";
 const emptyHash = createHash("sha256").update("").digest("hex");
@@ -68,6 +69,80 @@ test("runner는 bearer 인증과 strict request 계약을 child 실행 전에 �
     assert.equal(executor.requests.length, 1);
   } finally {
     await runner.close();
+  }
+});
+
+test("runner는 staged workspace에서 workspace.file artifact를 만들고 raw path·stale stage를 fail-closed 한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-artifact-service-"));
+  const workspaceRoot = join(root, "workspaces");
+  const workspace = join(workspaceRoot, "project");
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, "report.md"), "verified artifact", "utf8");
+  const executor = new RecordingExecutor();
+  const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: { projects: workspaceRoot } });
+  const runner = await startRunner(createRunnerApp({ token, executor, workspaceFileVerifierExecutor, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }));
+  try {
+    const health = await fetch(`${runner.baseUrl}/v1/health`, { headers: authorizationHeaders() });
+    const healthBody = await health.json() as { capabilities: string[] };
+    assert.equal(health.status, 200);
+    assert.deepEqual(healthBody.capabilities, ["command_verifier", "workspace_file_verifier"]);
+
+    const fingerprint = await fingerprintVerifierWorkspace(workspace);
+    const response = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(workspaceFileRequest({ workspaceFingerprint: fingerprint }))
+    });
+    const body = await response.json() as { result: RunnerWorkspaceFileVerifierResult };
+    assert.equal(response.status, 200);
+    assert.equal(body.result.outcome, "pass");
+    assert.equal(body.result.exitCode, 0);
+    assert.equal(body.result.artifact?.relativePath, "report.md");
+    assert.equal(body.result.artifact?.byteSize, Buffer.byteLength("verified artifact", "utf8"));
+    assert.equal(body.result.outputExcerpt.includes(workspace), false);
+    assert.equal(body.result.artifact?.resolvedPathHash, createHash("sha256").update("workspace-relative:report.md").digest("hex"));
+
+    const malformed = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify({ ...workspaceFileRequest({ workspaceFingerprint: fingerprint }), payload: { ...workspaceFileRequest({ workspaceFingerprint: fingerprint }).payload, rawPath: "/host/secret" } })
+    });
+    assert.equal(malformed.status, 400);
+
+    const traversal = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(workspaceFileRequest({ workspaceFingerprint: fingerprint, artifactPath: "../secret.md" }))
+    });
+    assert.equal(traversal.status, 400);
+
+    const stale = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(workspaceFileRequest({ workspaceFingerprint: "0".repeat(64) }))
+    });
+    assert.equal(stale.status, 422);
+
+    const definitionMismatch = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(workspaceFileRequest({ workspaceFingerprint: fingerprint, verifierDefinitionDigest: "f".repeat(64) }))
+    });
+    assert.equal(definitionMismatch.status, 422);
+
+    const missing = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(workspaceFileRequest({ workspaceFingerprint: fingerprint, artifactPath: "missing.md" }))
+    });
+    const missingBody = await missing.json() as { result: RunnerWorkspaceFileVerifierResult };
+    assert.equal(missing.status, 200);
+    assert.equal(missingBody.result.outcome, "fail");
+    assert.equal(missingBody.result.exitCode, 1);
+    assert.equal(missingBody.result.artifact, null);
+  } finally {
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -215,6 +290,21 @@ function commandRequest(overrides: Partial<RunnerCommandVerifierRequest> = {}): 
       verifierKey: "npm.test.v1",
       verifierDefinitionDigest: verifierDefinitionDigest("npm.test.v1")!,
       timeoutMs: 120_000,
+      workspaceFingerprint: "0".repeat(64),
+      workspace: { rootKey: "projects", relativePath: "project" },
+      ...overrides
+    }
+  };
+}
+
+function workspaceFileRequest(overrides: Partial<RunnerWorkspaceFileVerifierRequest> = {}): { version: 1; operation: "workspace_file_verifier"; payload: RunnerWorkspaceFileVerifierRequest } {
+  return {
+    version: 1,
+    operation: "workspace_file_verifier",
+    payload: {
+      verifierKey: "workspace.file.v1",
+      verifierDefinitionDigest: verifierDefinitionDigest("workspace.file.v1")!,
+      artifactPath: "report.md",
       workspaceFingerprint: "0".repeat(64),
       workspace: { rootKey: "projects", relativePath: "project" },
       ...overrides

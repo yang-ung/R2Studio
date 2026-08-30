@@ -1,6 +1,7 @@
 import { z } from "zod";
+import { artifactManifestEntrySchema } from "./verifier-artifact.js";
 
-export const isolatedRunnerOperations = ["codex", "command_verifier"] as const;
+export const isolatedRunnerOperations = ["codex", "command_verifier", "workspace_file_verifier"] as const;
 export type IsolatedRunnerOperation = (typeof isolatedRunnerOperations)[number];
 
 export interface RunnerWorkspaceReference {
@@ -30,6 +31,14 @@ export interface RunnerCommandVerifierRequest {
   workspace: RunnerWorkspaceReference;
 }
 
+export interface RunnerWorkspaceFileVerifierRequest {
+  verifierKey: "workspace.file.v1";
+  verifierDefinitionDigest: string;
+  artifactPath: string;
+  workspaceFingerprint: string;
+  workspace: RunnerWorkspaceReference;
+}
+
 export type RunnerCommandVerifierOutcome = "pass" | "fail" | "timeout" | "error";
 
 const commandVerifierResultBaseSchema = z.object({
@@ -50,6 +59,25 @@ export type RunnerCommandVerifierResult = z.infer<typeof runnerCommandVerifierRe
 
 export function parseRunnerCommandVerifierResult(value: unknown): RunnerCommandVerifierResult {
   return runnerCommandVerifierResultSchema.parse(value);
+}
+
+const workspaceFileVerifierResultBaseSchema = z.object({
+  durationMs: z.number().int().nonnegative().max(10 * 60 * 1_000),
+  stdoutSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  stderrSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  outputExcerpt: z.string().max(4_096)
+}).strict();
+
+export const runnerWorkspaceFileVerifierResultSchema = z.discriminatedUnion("outcome", [
+  workspaceFileVerifierResultBaseSchema.extend({ outcome: z.literal("pass"), exitCode: z.literal(0), artifact: artifactManifestEntrySchema }),
+  workspaceFileVerifierResultBaseSchema.extend({ outcome: z.literal("fail"), exitCode: z.number().int().refine((code) => code !== 0, "fail 결과의 exitCode는 0이 아니어야 합니다."), artifact: z.null() }),
+  workspaceFileVerifierResultBaseSchema.extend({ outcome: z.literal("error"), exitCode: z.null(), artifact: z.null() })
+]);
+
+export type RunnerWorkspaceFileVerifierResult = z.infer<typeof runnerWorkspaceFileVerifierResultSchema>;
+
+export function parseRunnerWorkspaceFileVerifierResult(value: unknown): RunnerWorkspaceFileVerifierResult {
+  return runnerWorkspaceFileVerifierResultSchema.parse(value);
 }
 
 const runnerCapabilitiesSchema = z.array(z.enum(isolatedRunnerOperations)).max(isolatedRunnerOperations.length).refine(
