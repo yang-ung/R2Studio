@@ -16,6 +16,10 @@ export interface RuntimeAgent { id: string; slug: string; name: string; role: st
 export interface RuntimeInvocation { prompt: string; agent: RuntimeAgent; task: unknown; wiki: unknown[]; skills: unknown[]; }
 export interface LlmRuntime { run(input: RuntimeInvocation): Promise<RuntimeResult>; }
 
+export function resolveWorkspacePath(agent: Pick<RuntimeAgent, "slug" | "workspacePath">): string {
+  return resolve(agent.workspacePath ?? join(process.cwd(), "runtime", "agents", agent.slug, "workspace"));
+}
+
 export class OpenAIResponsesRuntime implements LlmRuntime {
   private readonly client: Pick<OpenAI, "responses">;
   public constructor(apiKey = process.env.OPENAI_API_KEY, client?: Pick<OpenAI, "responses">) { if (!apiKey && !client) throw new Error("OPENAI_API_KEY가 필요합니다."); this.client = client ?? new OpenAI({ apiKey: apiKey! }); }
@@ -29,7 +33,7 @@ export class OpenAIResponsesRuntime implements LlmRuntime {
 export class CodexCliRuntime implements LlmRuntime {
   public constructor(private readonly executable = process.env.CODEX_EXECUTABLE ?? "codex") {}
   public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
-    const workspace = resolve(input.agent.workspacePath ?? join(process.cwd(), "runtime", "agents", input.agent.slug, "workspace"));
+    const workspace = resolveWorkspacePath(input.agent);
     const codexHome = resolve(input.agent.codexHomePath ?? join(process.cwd(), "runtime", "agents", input.agent.slug, "codex-home"));
     await mkdir(workspace, { recursive: true }); await mkdir(codexHome, { recursive: true });
     const runDirectory = await mkdtemp(join(tmpdir(), `r2studio-${input.agent.slug}-`));

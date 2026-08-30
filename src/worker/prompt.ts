@@ -29,7 +29,7 @@ export function compilePrompt(input: { companyMission: string; agent: { name: st
     "# 이전 체크포인트", checkpoint,
     "# 승인된 Wiki", wiki || "관련 Wiki 없음",
     "# 적용 스킬", skills || "적용 스킬 없음",
-    "# 실행 규칙", "현재 업무가 파일 변경, 테스트, 웹 조사처럼 도구 사용을 명시하지 않으면 도구를 호출하지 말고 즉시 결과를 작성한다. 도구를 사용했다면 산출물과 검증 근거를 checkpoint에 남긴다.",
-    "# 결과 형식", "JSON 객체만 반환한다. summary에는 수행 결과와 알려진 제한을 쓴다. taskPatch에는 status와 nextAction을 쓴다. checkpoint에는 artifacts(절대 경로 또는 URL), verification(검증한 사실), blockers, nextAction을 반드시 배열/문자열로 채운다. memoryCandidates는 기억 후보가 없으면 빈 배열로 반환한다."
+    "# 실행 규칙", "현재 업무가 파일 변경, 테스트, 웹 조사처럼 도구 사용을 명시하지 않으면 도구를 호출하지 말고 즉시 결과를 작성한다. 도구를 사용했다면 산출물과 관찰 메모를 checkpoint에 남긴다. 수락 조건의 PASS 여부는 Runtime이 선언하지 않으며, Worker가 등록된 verifier를 별도로 실행해 결정한다.",
+    "# 결과 형식", "JSON 객체만 반환한다. summary에는 수행 결과와 알려진 제한을 쓴다. taskPatch에는 status와 nextAction을 쓴다. checkpoint에는 artifacts(절대 경로 또는 URL), verification(사람이 읽는 관찰 메모이며 완료 근거가 아님), blockers, nextAction을 반드시 배열/문자열로 채운다. memoryCandidates는 기억 후보가 없으면 빈 배열로 반환한다."
   ].join("\n\n");
 }

@@ -59,10 +59,10 @@ curl --fail http://localhost:5173
 
 1. 로그인된 Codex 인증 디렉터리를 `R2STUDIO_CODEX_AUTH_DIR`로 지정한다.
 2. 직원의 `codex_home_path`를 Compose 내부 `/codex-auth`로 설정한다.
-3. Project `workspace_path`가 Worker 컨테이너에서 접근 가능한 경로인지 확인한다.
+3. Project `workspace_path`를 쓸 경우 Worker 컨테이너에서 접근 가능한 경로인지 확인한다. 없으면 Issue 담당 Agent의 workspace(없으면 `runtime/agents/<slug>/workspace`)가 Runtime과 verifier의 공통 실행 경로가 된다.
 4. `allowedTools`는 업무에 필요한 최소 집합만 부여한다.
 
-Codex는 `--ignore-user-config`를 사용하므로 host 전역 plugin/config가 자동 주입되지 않는다. 쓰기 가능한 직원은 Worker 컨테이너를 sandbox 경계로 사용하므로 Docker socket과 민감한 host volume을 mount하지 않는다.
+Codex는 `--ignore-user-config`를 사용하므로 host 전역 plugin/config가 자동 주입되지 않는다. Docker socket은 mount하지 않지만, 현재 Compose 쓰기 Runtime은 `danger-full-access`, Worker 환경 상속, 전체 agent workspace mount를 사용한다. 따라서 컨테이너는 협력적 내부 Runtime용 경계일 뿐 credential·DB·다른 Agent workspace를 적대적 Runtime에서 격리하지 않는다.
 
 ### HTTP JSON
 
@@ -83,13 +83,13 @@ DB migration, scheduler, 상태 저장 흐름 확인 전용이다. 실제 산출
 - 새 Wiki 지식과 Skill: 사람 승인
 - 외부 메시지, 배포, 결제, 삭제: 사람 승인
 - Runtime의 완료 요청: 최대 `in_review`
-- Issue `done`: Reviewer 검증 후 사람 확정
+- Issue `done`: Worker PASS batch → 현재 review cycle의 Reviewer 재실행 PASS batch → 신뢰된 내부 운영자의 review action 순서로 확정. API 인증 전에는 권한 통제가 아니다.
 - Goal `achieved`: 모든 Issue `done`과 work product 존재 필요
 - confidence 0.8 미만 또는 evidence 없는 기억: 자동 폐기
 
 ## 배포와 마이그레이션
 
-API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migration은 하나의 DB session에서 advisory lock을 유지하고 파일별 transaction으로 순차 적용된다.
+API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migration은 하나의 DB session에서 advisory lock을 유지하고 파일별 transaction으로 순차 적용된다. `009_issue_verifier_registry.sql`은 기존 Issue의 `acceptance_criteria`가 문자열 배열인지 preflight한다. 비문자 JSON 원소가 있으면 자동 변환하지 않고 migration을 중단하므로, 배포 전에 해당 legacy Issue를 명시적으로 정리해야 한다.
 
 운영 절차:
 
@@ -131,14 +131,15 @@ docker compose exec -T postgres pg_dump -U r2studio -d r2studio -Fc > r2studio.d
 - wake interval과 `last_heartbeat_at`을 확인한다.
 - 담당 Issue가 `todo|in_progress`이고 dependency가 해제되었는지 확인한다. `blocked` Issue는 운영자가 재개 전이를 결정해야 한다.
 - execution lock의 만료 시각을 확인한다.
-- 유효 실행 workspace(`project.workspace_path ?? agent.workspace_path`)가 컨테이너에서 존재하는지 확인한다.
+- 유효 실행 workspace(Project workspace가 있으면 그것, 없으면 Issue 담당 Agent workspace 또는 `runtime/agents/<slug>/workspace`)가 컨테이너에서 존재하는지 확인한다. Project `workspace_path`는 현재 root allowlist가 없으므로 신뢰된 내부 운영자만 설정한다.
 
 ### 완료가 `blocked`로 바뀜
 
-- checkpoint에는 HTTPS URL을 기록할 수 있지만, 자동 review 근거는 유효 실행 workspace 안의 실제 파일인지 확인한다.
-- 수락 조건 수 이상의 verification이 있는지 확인한다.
-- checkpoint blocker가 비어 있는지 확인한다.
-- 검증을 보강한 뒤 새 반복을 실행한다.
+- `/api/issues/:id/activity`의 최신 `verificationRuns`와 `verificationResults`를 먼저 확인한다. checkpoint `verification` 문자열은 관찰 메모이며 PASS 근거가 아니다.
+- current `criteriaRevision`의 모든 Worker result가 `pass`인지, legacy 또는 미등록 verifier가 없는지 확인한다.
+- `workspace.file.v1`이면 relative artifact path, SHA-256, size와 workspace mount를 확인한다. command verifier면 fixed key의 exit code, timeout, output excerpt를 확인한다.
+- Worker batch는 통과했지만 `done`이 거부되면 Reviewer Worker를 wake해 현재 `criteriaRevision`·`statusVersion`의 별도 Reviewer batch가 PASS했는지 확인한다. Reviewer run 자체가 `error`면 Issue는 `in_review`에 남으므로 runtime/DB 오류를 복구한 뒤 wake한다.
+- checkpoint blocker가 비어 있는지 확인한 뒤, verifier 설정 또는 실제 산출물을 보강하고 새 반복을 실행한다.
 
 ### DB 연결 실패
 

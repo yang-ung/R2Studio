@@ -2,8 +2,12 @@ import assert from "node:assert/strict";
 import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import test from "node:test";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { CodexCliRuntime, type RuntimeAgent } from "../src/worker/runtime.js";
+import { join, resolve } from "node:path";
+import { CodexCliRuntime, resolveWorkspacePath, type RuntimeAgent } from "../src/worker/runtime.js";
+
+test("workspace 미지정 Runtime과 verifier는 slug 기반 기본 경로를 공유한다", () => {
+  assert.equal(resolveWorkspacePath({ slug: "builder", workspacePath: null }), resolve(process.cwd(), "runtime", "agents", "builder", "workspace"));
+});
 
 test("Codex runtime은 직원별 workspace와 CODEX_HOME으로 구조화된 결과를 받는다", async () => {
   const root = await mkdtemp(join(tmpdir(), "r2studio-codex-test-"));

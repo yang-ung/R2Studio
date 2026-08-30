@@ -32,6 +32,7 @@ Zod 입력 검증 실패는 `400`, 존재하지 않는 자원은 `404`, 상태 �
 | Method | Path | 설명 |
 |---|---|---|
 | `GET` | `/health` | DB 연결 상태와 서버 시각 확인 |
+| `GET` | `/verifiers` | source-controlled verifier catalog 조회 |
 | `GET` | `/dashboard` | 회사, 직원, Task 집계, 기억 후보, 최근 실행 조회 |
 
 ### Goal
@@ -65,6 +66,7 @@ Zod 입력 검증 실패는 `400`, 존재하지 않는 자원은 `404`, 상태 �
 | `POST` | `/projects` | Project 생성 및 선택적 Goal 연결 |
 | `GET` | `/issues?projectId={uuid}` | Issue 목록; Project 필터는 선택, 각 row에 `statusVersion` 포함 |
 | `POST` | `/issues` | Issue 생성 |
+| `PUT` | `/issues/:id/acceptance-criteria` | 새 criterion revision 생성 |
 | `PATCH` | `/issues/:id/status` | 운영 상태 변경 및 선택적 comment 기록 |
 | `POST` | `/issues/:id/review` | 활성 Reviewer의 승인 또는 반려 결정 |
 | `POST` | `/issues/:id/dependencies` | blocker Issue 연결 |
@@ -80,12 +82,47 @@ Issue 생성 본문:
   "assigneeAgentId": "00000000-0000-4000-8000-000000000012",
   "title": "기능 구현",
   "description": "범위, 비범위, 제약을 포함한 실행 설명이다.",
-  "acceptanceCriteria": ["타입 검사와 테스트가 통과한다"],
+  "acceptanceCriteria": [
+    {
+      "id": "typecheck",
+      "description": "타입 검사가 통과한다.",
+      "verifierKey": "npm.typecheck.v1",
+      "verifierConfig": {}
+    },
+    {
+      "id": "report",
+      "description": "검증 보고서가 생성된다.",
+      "verifierKey": "workspace.file.v1",
+      "verifierConfig": { "artifactPath": "reports/verification.md" }
+    }
+  ],
   "priority": 2
 }
 ```
 
-`acceptanceCriteria`는 하나 이상 필수이며, 빈 배열은 `400`으로 거부된다. DB도 같은 불변조건을 강제한다. 달성 또는 취소된 Goal에는 Issue를 추가할 수 없다. 생성 응답에는 후속 상태 변경에 사용할 `statusVersion: 1`이 포함된다.
+`acceptanceCriteria`는 하나 이상 필수이며, 빈 배열·객체/문자열 혼합·중복 criterion ID·미등록 `verifierKey`는 `400`으로 거부된다. 구조화 criterion은 `id`, `description`, `verifierKey`, `verifierConfig`를 가진다. 허용 key는 `GET /api/verifiers`가 반환하며 현재 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`이다. criterion 입력은 명령·인자·환경을 정할 수 없다. 단, command verifier의 cwd는 Project workspace 또는 Issue 담당 Agent workspace로 결정되며, Project `workspacePath`는 현재 별도 API 정책 입력이고 root allowlist가 없다. 인증 전에는 신뢰된 로컬/내부 운영자만 이 값을 설정해야 한다.
+
+기존 클라이언트의 문자열 배열은 읽기 호환을 위해 계속 허용한다. 이 경우 서버는 `ac-001` 형식의 legacy criterion으로 저장하지만 verifier가 없으므로 자동 `in_review` 또는 `done` 근거가 될 수 없다. 생성 응답에는 후속 상태 변경에 사용할 `statusVersion: 1`, 현재 계약 버전 `criteriaRevision: 1`이 포함된다. `GET /issues`는 기존 `acceptanceCriteria: string[]`와 함께 현재 구조화 `criteria`, `criteriaRevision`, `statusVersion`을 반환한다.
+
+legacy 또는 실패한 계약은 다음 endpoint로 새 revision을 만든다.
+
+```json
+PUT /api/issues/{id}/acceptance-criteria
+{
+  "expectedStatusVersion": 1,
+  "acceptanceCriteria": [
+    {
+      "id": "report",
+      "description": "검증 보고서가 생성된다.",
+      "verifierKey": "workspace.file.v1",
+      "verifierConfig": { "artifactPath": "reports/verification.md" }
+    }
+  ],
+  "comment": "legacy criterion을 등록 verifier 계약으로 교체한다."
+}
+```
+
+이 endpoint는 `todo | blocked | failed` 상태에서만 현재 `statusVersion`과 일치할 때 동작한다. 과거 criterion과 verifier result는 삭제하지 않으며, 성공 시 `criteriaRevision`과 `statusVersion`이 각각 증가한다.
 
 Issue `identifier`는 서버가 PostgreSQL sequence로 생성하는 읽기 전용 값이다. 동시 생성 요청도 서로 다른 `R2-{number}` identifier를 받는다.
 
@@ -109,7 +146,7 @@ Issue `identifier`는 서버가 PostgreSQL sequence로 생성하는 읽기 전�
 | Worker | `todo → in_progress\|blocked\|in_review\|failed`, `in_progress → blocked\|in_review\|failed` |
 | Reviewer | `in_review → done\|blocked` |
 
-Worker가 `done` 또는 `in_review`를 요청하면 evidence gate를 통과한 경우에만 `in_review`로 저장된다. Issue별 Approval 흐름은 아직 없으므로 Worker의 `needs_approval` 요청은 `blocked`로 저장된다.
+Worker가 `done` 또는 `in_review`를 요청하면 checkpoint blocker가 비어 있고 **현재 criterion revision의 모든 source-controlled verifier batch가 PASS**한 경우에만 `in_review`로 저장된다. Runtime checkpoint의 `verification` 문자열과 artifact 목록은 사람이 읽는 관찰 기록이며 gate 입력이 아니다. `workspace.file.v1`은 유효 실행 workspace 안의 일반 파일을 `realpath`, 크기 제한, SHA-256으로 캡처한다. `npm.*` verifier는 고정 argv, 정리된 환경, timeout, 출력 상한으로 실행된다. Issue별 Approval 흐름은 아직 없으므로 Worker의 `needs_approval` 요청은 `blocked`로 저장된다.
 
 Reviewer 결정 본문은 다음과 같다.
 
@@ -122,7 +159,9 @@ Reviewer 결정 본문은 다음과 같다.
 }
 ```
 
-`reviewerAgentId`는 같은 회사의 활성 `Reviewer` 역할이어야 하며, `approve`는 `done`, `reject`는 `blocked`로 전환한다. `in_review`가 아닌 현재 상태, 오래된 version, 비활성 또는 비-Reviewer ID는 `409`으로 거부한다. 성공 시 comment와 `issue.review.approved` 또는 `issue.review.rejected` activity가 동일 transaction으로 남는다. 현재 API에는 caller 인증이 없으므로 이 ID 검사는 **workflow 경계일 뿐 권한 경계가 아니다**. 이 endpoint를 신뢰된 로컬/내부망 밖에 노출해서는 안 된다.
+`reviewerAgentId`는 같은 회사의 활성 `Reviewer` 역할이어야 하며, `approve`는 `done`, `reject`는 `blocked`로 전환한다. `approve`에는 현재 Issue의 `criteriaRevision`, `statusVersion`, registry digest와 일치하는 **Reviewer source PASS batch**가 추가로 필요하다. Reviewer Worker는 `in_review` Issue를 선택해 Builder와 같은 유효 실행 workspace에서 별도 heartbeat로 등록 verifier를 재실행한다. 정상 batch가 실패하면 Worker가 Issue를 `blocked`로 전환한다. `in_review`가 아닌 현재 상태, 오래된 version, 비활성 또는 비-Reviewer ID, Reviewer PASS batch 누락은 `409`으로 거부한다. 성공 시 comment와 `issue.review.approved` 또는 `issue.review.rejected` activity가 동일 transaction으로 남는다. 현재 API에는 caller 인증이 없으므로 이 ID 검사는 **workflow 경계일 뿐 권한 경계가 아니다**. 이 endpoint를 신뢰된 로컬/내부망 밖에 노출해서는 안 된다.
+
+`GET /issues/:id/activity`는 checkpoint의 관찰 메모와 별도로 `verificationRuns`(source, criterion revision, registry/contract/canonical-workspace-path fingerprint, artifact manifest)와 `verificationResults`(criterion ID, key, outcome, exit code, duration, output excerpt, artifact hash)를 반환한다. 여기의 workspace fingerprint는 파일 내용 snapshot이 아니다. output excerpt는 제한된 진단용 데이터이며 secret redaction은 아직 구현되지 않았다.
 
 ### Agent
 

@@ -53,11 +53,11 @@ npm run test:integration
 - `test/runtime.test.ts`: Runtime 결과 Zod 검증
 - `test/migrate.test.ts`: migration session lock·transaction·rollback 경로
 - `test/prompt.test.ts`: Wiki 선택 정책
-- `test/evidence-gate.test.ts`: 수락 조건, local artifact realpath, symlink escape, evidence gate
+- `test/evidence-gate.test.ts`: Runtime 자기보고 분리, legacy fail-closed, local artifact hash, symlink 거부, registry fingerprint gate
 - `test/issue-state.test.ts`: 역할별 Issue 상태 전이표와 terminal 상태 봉쇄
 - `test/openai-runtime.test.ts`: OpenAI adapter
 - `test/codex-runtime.test.ts`: Codex CLI 격리와 schema 호출
-- `test/integration.test.ts`: 실제 PostgreSQL/API/Worker 흐름, Reviewer 결정, CAS 충돌, evidence gate
+- `test/integration.test.ts`: 실제 PostgreSQL/API/Worker/Reviewer batch 흐름, criterion revision, legacy upgrade, CAS 충돌, evidence gate
 
 통합 테스트의 skip은 성공으로 간주하지 않는다. DB 또는 API를 변경했다면 의존 서비스를 기동해 반드시 실행한다.
 
@@ -80,7 +80,7 @@ npm run test:integration
 - TypeScript strict mode를 유지하고 `any` 대신 명시적 type을 사용한다.
 - DB 상태 변경은 불변조건이 여러 query에 걸치면 transaction과 lock을 사용한다.
 - 오류에는 비밀, prompt 전문, 인증 token을 포함하지 않는다.
-- filesystem 산출물은 유효 실행 workspace(`project.workspace_path ?? agent.workspace_path`) 내부 절대 경로만 허용한다.
+- verifier artifact는 Project workspace가 있으면 그것을, 없으면 Issue 담당 Agent workspace 또는 slug 기반 기본 workspace 안의 일반 파일만 허용한다. criterion config는 안전한 상대 경로·source-controlled verifier key만 사용한다. Project workspace path는 현재 root allowlist가 없어 신뢰된 내부 운영자만 설정한다.
 - 외부 action tool은 위험 등급, idempotency key, dry-run, 승인, audit를 갖추기 전 추가하지 않는다.
 
 ## PR/Issue 완료 템플릿

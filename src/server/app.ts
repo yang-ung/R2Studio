@@ -3,7 +3,9 @@ import express, { type NextFunction, type Request, type Response } from "express
 import type pg from "pg";
 import { z } from "zod";
 import { COMPANY_ID, withTransaction } from "./db.js";
+import { hasCurrentPassingVerificationBatch, insertIssueCriteria } from "./issue-verification.js";
 import { IssueTransitionError, transitionIssue } from "./issue-state.js";
+import { criteriaFromInput, issueAcceptanceCriteriaInputSchema, listVerifierCatalog } from "../worker/verifiers.js";
 
 const taskInput = z.object({
   title: z.string().min(3).max(180),
@@ -30,7 +32,8 @@ const skillInput = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/
 const agentPolicyInput = z.object({ runtimeType: z.enum(["deterministic", "openai_responses", "codex_cli", "http"]), model: z.string().max(120).nullable(), wakeIntervalSeconds: z.number().int().min(60).max(86_400), maxRuntimeSeconds: z.number().int().min(30).max(7_200), maxMonthlyCents: z.number().int().min(0), estimatedRunCents: z.number().int().min(0).max(1_000_000), allowedTools: z.array(z.enum(["filesystem", "git", "test", "web"])).max(8), status: z.enum(["active", "paused"]) });
 const goalInput = z.object({ title: z.string().min(3).max(180), description: z.string().min(10).max(5_000), acceptanceCriteria: z.array(z.string().min(3).max(1_000)).min(1).max(30), ownerAgentId: z.string().uuid().nullable().default(null), parentGoalId: z.string().uuid().nullable().default(null), targetAt: z.string().datetime().nullable().default(null) });
 const projectInput = z.object({ goalId: z.string().uuid().nullable().default(null), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().min(3).max(180), description: z.string().max(5_000).default(""), workspacePath: z.string().max(1_000).nullable().default(null) });
-const issueInput = z.object({ projectId: z.string().uuid().nullable().default(null), goalId: z.string().uuid().nullable().default(null), parentIssueId: z.string().uuid().nullable().default(null), assigneeAgentId: z.string().uuid().nullable().default(null), title: z.string().min(3).max(180), description: z.string().min(10).max(10_000), acceptanceCriteria: z.array(z.string().min(3).max(1_000)).min(1).max(30), priority: z.number().int().min(1).max(5).default(3) });
+const issueInput = z.object({ projectId: z.string().uuid().nullable().default(null), goalId: z.string().uuid().nullable().default(null), parentIssueId: z.string().uuid().nullable().default(null), assigneeAgentId: z.string().uuid().nullable().default(null), title: z.string().min(3).max(180), description: z.string().min(10).max(10_000), acceptanceCriteria: issueAcceptanceCriteriaInputSchema, priority: z.number().int().min(1).max(5).default(3) });
+const issueCriteriaUpdateInput = z.object({ acceptanceCriteria: issueAcceptanceCriteriaInputSchema, expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
 const issueStatusInput = z.object({ status: z.enum(["todo", "in_progress", "blocked", "failed"]), expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
 const issueReviewInput = z.object({ reviewerAgentId: z.string().uuid(), decision: z.enum(["approve", "reject"]), expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000) });
 const goalStatusInput = z.object({ status: z.enum(["draft", "active", "paused", "achieved", "cancelled"]), comment: z.string().min(3).max(5_000) });
@@ -42,6 +45,10 @@ export function createApp(pool: pg.Pool): express.Express {
   app.get("/api/health", async (_request, response) => {
     await pool.query("SELECT 1");
     response.json({ ok: true, now: new Date().toISOString() });
+  });
+
+  app.get("/api/verifiers", (_request, response) => {
+    response.json(listVerifierCatalog());
   });
 
   app.get("/api/dashboard", async (_request, response) => {
@@ -88,11 +95,12 @@ export function createApp(pool: pg.Pool): express.Express {
   });
   app.get("/api/issues", async (request, response) => {
     const projectId = z.string().uuid().optional().parse(request.query.projectId);
-    const result = await pool.query(`SELECT i.id, i.identifier, i.project_id AS "projectId", i.goal_id AS "goalId", i.parent_issue_id AS "parentIssueId", i.assignee_agent_id AS "assigneeAgentId", i.title, i.description, i.acceptance_criteria AS "acceptanceCriteria", i.status, i.priority, i.status_version AS "statusVersion", i.updated_at AS "updatedAt", a.name AS "assigneeName", p.name AS "projectName", g.title AS "goalTitle", (SELECT count(*)::int FROM issue_dependencies d JOIN issues b ON b.id = d.blocker_issue_id WHERE d.issue_id = i.id AND b.status <> 'done') AS "openBlockerCount" FROM issues i LEFT JOIN agents a ON a.id = i.assignee_agent_id LEFT JOIN projects p ON p.id = i.project_id LEFT JOIN goals g ON g.id = i.goal_id WHERE i.company_id = $1 ${projectId ? "AND i.project_id = $2" : ""} ORDER BY i.priority, i.updated_at DESC`, projectId ? [COMPANY_ID, projectId] : [COMPANY_ID]);
+    const result = await pool.query(`SELECT i.id, i.identifier, i.project_id AS "projectId", i.goal_id AS "goalId", i.parent_issue_id AS "parentIssueId", i.assignee_agent_id AS "assigneeAgentId", i.title, i.description, i.acceptance_criteria AS "acceptanceCriteria", i.status, i.priority, i.status_version AS "statusVersion", i.criteria_revision AS "criteriaRevision", i.updated_at AS "updatedAt", a.name AS "assigneeName", p.name AS "projectName", g.title AS "goalTitle", COALESCE((SELECT jsonb_agg(jsonb_build_object('id', c.criterion_id, 'description', c.description, 'verifierKey', c.verifier_key, 'verifierConfig', c.verifier_config, 'legacy', c.is_legacy) ORDER BY c.position) FROM issue_acceptance_criteria c WHERE c.issue_id = i.id AND c.criteria_revision = i.criteria_revision), '[]'::jsonb) AS criteria, (SELECT count(*)::int FROM issue_dependencies d JOIN issues b ON b.id = d.blocker_issue_id WHERE d.issue_id = i.id AND b.status <> 'done') AS "openBlockerCount" FROM issues i LEFT JOIN agents a ON a.id = i.assignee_agent_id LEFT JOIN projects p ON p.id = i.project_id LEFT JOIN goals g ON g.id = i.goal_id WHERE i.company_id = $1 ${projectId ? "AND i.project_id = $2" : ""} ORDER BY i.priority, i.updated_at DESC`, projectId ? [COMPANY_ID, projectId] : [COMPANY_ID]);
     response.json(result.rows);
   });
   app.post("/api/issues", async (request, response) => {
     const input = issueInput.parse(request.body);
+    const criteria = criteriaFromInput(input.acceptanceCriteria);
     if (input.assigneeAgentId) await assertAgent(pool, input.assigneeAgentId);
     if (input.goalId) {
       const goal = await pool.query<{ status: string }>("SELECT status FROM goals WHERE id = $1 AND company_id = $2", [input.goalId, COMPANY_ID]);
@@ -103,9 +111,32 @@ export function createApp(pool: pg.Pool): express.Express {
       const sequence = await client.query<{ next: string }>("SELECT nextval('issue_identifier_sequence')::text AS next");
       const next = sequence.rows[0]?.next;
       if (!next) throw new Error("Issue identifier sequence에서 다음 값을 읽지 못했습니다.");
-      return client.query("INSERT INTO issues (company_id, project_id, goal_id, parent_issue_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id, identifier, title, status, status_version AS \"statusVersion\"", [COMPANY_ID, input.projectId, input.goalId, input.parentIssueId, input.assigneeAgentId, `R2-${next}`, input.title, input.description, JSON.stringify(input.acceptanceCriteria), input.priority]);
+      const created = await client.query("INSERT INTO issues (company_id, project_id, goal_id, parent_issue_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id, identifier, title, status, status_version AS \"statusVersion\", criteria_revision AS \"criteriaRevision\"", [COMPANY_ID, input.projectId, input.goalId, input.parentIssueId, input.assigneeAgentId, `R2-${next}`, input.title, input.description, JSON.stringify(criteria.map((criterion) => criterion.description)), input.priority]);
+      const issue = created.rows[0];
+      if (!issue) throw new Error("생성한 Issue를 읽지 못했습니다.");
+      await insertIssueCriteria(client, issue.id, issue.criteriaRevision, criteria);
+      return created;
     });
     await activity(pool, result.rows[0].id, "human", null, "issue.created", { identifier: result.rows[0].identifier }); response.status(201).json(result.rows[0]);
+  });
+  app.put("/api/issues/:id/acceptance-criteria", async (request, response) => {
+    const input = issueCriteriaUpdateInput.parse(request.body);
+    const criteria = criteriaFromInput(input.acceptanceCriteria);
+    const result = await withTransaction(pool, async (client) => {
+      const current = await client.query<{ status: string; statusVersion: number; criteriaRevision: number }>("SELECT status::text AS status, status_version AS \"statusVersion\", criteria_revision AS \"criteriaRevision\" FROM issues WHERE id = $1 AND company_id = $2 FOR UPDATE", [request.params.id, COMPANY_ID]);
+      const issue = current.rows[0];
+      if (!issue) throw new IssueTransitionError(404, "Issue를 찾을 수 없습니다.");
+      if (issue.statusVersion !== input.expectedStatusVersion) throw new IssueTransitionError(409, "다른 실행이 Issue 계약을 변경했습니다. 최신 상태를 다시 읽으십시오.");
+      if (!(["todo", "blocked", "failed"] as const).includes(issue.status as "todo" | "blocked" | "failed")) throw new IssueTransitionError(409, "수락 조건은 todo, blocked, failed 상태에서만 바꿀 수 있습니다.");
+      const updated = await client.query<{ id: string; criteriaRevision: number; statusVersion: number }>("UPDATE issues SET acceptance_criteria = $1, criteria_revision = criteria_revision + 1, status_version = status_version + 1 WHERE id = $2 AND company_id = $3 AND status_version = $4 RETURNING id, criteria_revision AS \"criteriaRevision\", status_version AS \"statusVersion\"", [JSON.stringify(criteria.map((criterion) => criterion.description)), request.params.id, COMPANY_ID, input.expectedStatusVersion]);
+      const next = updated.rows[0];
+      if (!next) throw new IssueTransitionError(409, "다른 실행이 Issue 계약을 변경했습니다. 최신 상태를 다시 읽으십시오.");
+      await insertIssueCriteria(client, next.id, next.criteriaRevision, criteria);
+      if (input.comment) await client.query("INSERT INTO issue_comments (issue_id, actor_type, body_markdown) VALUES ($1, 'human', $2)", [next.id, input.comment]);
+      await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, event_type, payload) VALUES ($1, $2, 'human', 'issue.criteria.updated', $3)", [COMPANY_ID, next.id, JSON.stringify({ criteriaRevision: next.criteriaRevision, statusVersion: next.statusVersion })]);
+      return next;
+    });
+    response.json(result);
   });
   app.patch("/api/issues/:id/status", async (request, response) => {
     const input = issueStatusInput.parse(request.body);
@@ -124,6 +155,7 @@ export function createApp(pool: pg.Pool): express.Express {
     const result = await withTransaction(pool, async (client) => {
       const reviewer = await client.query("SELECT id FROM agents WHERE id = $1 AND company_id = $2 AND role = 'Reviewer' AND status = 'active'", [input.reviewerAgentId, COMPANY_ID]);
       if (!reviewer.rowCount) throw new IssueTransitionError(409, "활성 Reviewer만 Issue 검토를 결정할 수 있습니다.");
+      if (input.decision === "approve" && !(await hasCurrentPassingVerificationBatch(client, request.params.id, "reviewer"))) throw new IssueTransitionError(409, "현재 criterion revision에 대한 Reviewer verifier PASS batch가 없어 완료를 결정할 수 없습니다.");
       const transition = await transitionIssue(client, { issueId: request.params.id, companyId: COMPANY_ID, actor: "reviewer", expectedStatusVersion: input.expectedStatusVersion, targetStatus });
       await client.query("INSERT INTO issue_comments (issue_id, actor_type, actor_id, body_markdown) VALUES ($1, 'agent', $2, $3)", [request.params.id, input.reviewerAgentId, input.comment]);
       await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, $4, $5)", [COMPANY_ID, request.params.id, input.reviewerAgentId, reviewEventType, JSON.stringify({ status: transition.status, statusVersion: transition.statusVersion, comment: input.comment })]);
@@ -138,13 +170,15 @@ export function createApp(pool: pg.Pool): express.Express {
     await activity(pool, request.params.id, "human", null, "issue.dependency.added", { blockerIssueId }); response.status(204).end();
   });
   app.get("/api/issues/:id/activity", async (request, response) => {
-    const [comments, events, products, checkpoints, runs] = await Promise.all([
+    const [comments, events, products, checkpoints, runs, verificationRuns, verificationResults] = await Promise.all([
       pool.query("SELECT id, actor_type AS \"actorType\", body_markdown AS \"bodyMarkdown\", created_at AS \"createdAt\" FROM issue_comments WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
       pool.query("SELECT id, actor_type AS \"actorType\", event_type AS \"eventType\", payload, created_at AS \"createdAt\" FROM activity_events WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
       pool.query("SELECT id, kind, title, reference, verification, created_at AS \"createdAt\" FROM work_products WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
       pool.query("SELECT id, summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
-      pool.query("SELECT id, status, summary, error_message AS \"errorMessage\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 20", [request.params.id])
-    ]); response.json({ comments: comments.rows, events: events.rows, workProducts: products.rows, checkpoints: checkpoints.rows, runs: runs.rows });
+      pool.query("SELECT id, status, summary, error_message AS \"errorMessage\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 20", [request.params.id]),
+      pool.query("SELECT id, source, outcome, criteria_revision AS \"criteriaRevision\", registry_fingerprint_sha256 AS \"registryDigest\", criteria_fingerprint_sha256 AS \"contractDigest\", workspace_fingerprint_sha256 AS \"workspaceFingerprint\", environment_fingerprint AS \"environmentFingerprint\", artifact_manifest AS \"artifactManifest\", artifact_manifest_sha256 AS \"artifactManifestSha256\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM issue_verification_runs WHERE issue_id = $1 ORDER BY finished_at DESC LIMIT 20", [request.params.id]),
+      pool.query("SELECT verification_run_id AS \"verificationRunId\", criterion_id AS \"criterionId\", verifier_key AS \"verifierKey\", outcome, exit_code AS \"exitCode\", duration_ms AS \"durationMs\", output_excerpt AS \"outputExcerpt\", artifact_relative_path AS \"artifactRelativePath\", artifact_sha256 AS \"artifactSha256\", artifact_byte_size AS \"artifactByteSize\" FROM issue_verification_results WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id])
+    ]); response.json({ comments: comments.rows, events: events.rows, workProducts: products.rows, checkpoints: checkpoints.rows, runs: runs.rows, verificationRuns: verificationRuns.rows, verificationResults: verificationResults.rows });
   });
 
   app.get("/api/agents", async (_request, response) => {

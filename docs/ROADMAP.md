@@ -45,11 +45,12 @@
 - 일반 상태 PATCH에서 `in_review`, `done`, `needs_approval` 직접 전환을 제거했다.
 - `status_version` CAS로 stale API 요청과 오래된 Worker 결과의 상태 덮어쓰기를 거부한다.
 - 활성 Reviewer agent ID와 comment를 요구하는 전용 review action이 `in_review → done | blocked`를 기록한다.
+- Reviewer Worker가 현재 criterion revision·status version·registry digest의 registry를 별도 batch로 재실행하며, `done`에는 Reviewer PASS batch가 필요하다.
 
 추가 구현:
 
 - 인증된 caller의 Reviewer RBAC
-- Reviewer의 독립 verifier 재실행과 immutable review artifact
+- Reviewer verifier의 read-only sandbox와 immutable review artifact
 - Issue별 Approval 레코드, 승인/반려 resume·rollback 경로
 - Worker CAS 충돌을 실패 대신 `superseded` 실행으로 보존
 
@@ -57,7 +58,7 @@
 
 - 일반 API, Worker, Reviewer의 상태 전이가 역할별 통합 테스트로 재현된다.
 - stale status update와 중복 review decision이 `409`로 거부된다.
-- 인증된 Reviewer만 독립 verifier PASS 근거와 함께 `done`을 확정한다.
+- 인증된 Reviewer만 read-only sandbox에서 재현한 PASS 근거와 함께 `done`을 확정한다.
 
 ### 외부 행동 승인 — 부분 구현
 
@@ -89,18 +90,23 @@ Approval 데이터 모델과 결정 API는 있으나 실제 action adapter와 �
 
 ## P1 — 정확성과 검증 가능성
 
-### Verifier registry — 미구현
+### Verifier registry — 부분 구현
 
-- acceptance criterion과 deterministic verifier 연결
-- typecheck/test/build/schema/HTTP/SQL verifier 표준 interface
-- 결과 원문 artifact, exit code, duration, environment fingerprint
-- Generator와 Reviewer 분리
+- Issue criterion ID와 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`의 source-controlled verifier를 연결했다.
+- Worker/Reviewer가 별도 batch로 exit code, duration, stdout/stderr hash, environment/workspace/contract/registry fingerprint, artifact manifest를 남긴다.
+- Runtime의 `checkpoint.verification`은 관찰 메모로 분리했고, legacy 문자열 criterion은 fail-closed 한다.
+
+추가 구현:
+
+- schema/HTTP/SQL verifier 표준 interface와 typed result artifact
+- read-only verifier image/asset, immutable evidence copy, timeout/exit fixture 확장
+- registry 변경 RBAC와 command가 Agent-modified package script를 신뢰하지 않도록 하는 sandbox
 
 완료 기준:
 
 - 각 수락 조건이 verifier 결과 하나 이상과 식별자로 연결된다.
 - 모델 자기보고만으로 `in_review`에 갈 수 없다.
-- verifier 실패·timeout·서로 모순되는 결과가 구분된다.
+- verifier 실패·timeout·서로 모순되는 결과가 구분되고 immutable evidence copy로 재현된다.
 
 ### TaskContract v1 — 부분 구현
 

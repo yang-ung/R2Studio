@@ -18,8 +18,8 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 
 - Worker는 기한이 된 직원을 선택하고, 해당 직원에게 할당된 실행 가능한 Issue를 원자적으로 checkout한다.
 - Runtime은 역할·업무·승인된 Wiki·승인된 Skill을 받아 구조화된 결과를 반환한다.
-- Worker는 산출물 경로, 수락 조건별 검증 근거, blocker를 검사한다.
-- 근거가 충분한 완료 요청은 자동 `done`이 아니라 `in_review`로 전환된다.
+- Worker는 Issue criterion마다 source-controlled verifier를 실행하고, Runtime의 자기보고와 분리된 batch 결과를 저장한다.
+- Worker batch가 PASS한 완료 요청은 자동 `done`이 아니라 `in_review`로 전환되고, Reviewer Worker가 현재 review cycle용 별도 batch를 재실행한 뒤 **신뢰된 내부 운영자의** review action으로만 `done`이 된다. API caller 인증 전에는 이 workflow를 권한 경계로 간주하지 않는다.
 - 근거가 없거나 blocker가 있으면 `blocked`로 전환되고 다음 행동을 checkpoint에 남긴다.
 - 기억 후보는 근거와 신뢰도 검사를 통과해도 사람이 승인하기 전에는 Wiki 컨텍스트에 포함되지 않는다.
 
@@ -29,7 +29,7 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 - 직원별 heartbeat 주기, 런타임 제한, 월 예산 예약, 실행 잠금
 - OpenAI Responses, Codex CLI, HTTP JSON, 결정론적 런타임
 - Wiki 범위·태그·권위·만료·출처 기반 컨텍스트 선택
-- TaskContract와 evidence gate 기반 완료 검증
+- criterion ID·revision·registry batch·artifact hash 기반 완료 검증
 - Issue 의존성 차단, checkpoint, work product, activity 기록
 - 기억 후보 승인·반려 및 회사 Wiki 승격
 - React 운영 대시보드와 Express REST API
@@ -99,7 +99,7 @@ docs/                설계·운영·개발 문서
 runtime/             직원별 workspace 예시와 실행 상태
 schemas/             Runtime JSON Schema
 src/server/          Express API, DB 연결, 마이그레이션 실행기
-src/worker/          scheduler, runtime adapter, prompt, evidence gate
+src/worker/          scheduler, runtime adapter, prompt, source-controlled verifier registry
 test/                단위·통합 테스트
 web/                 React/Vite 운영 대시보드
 ```

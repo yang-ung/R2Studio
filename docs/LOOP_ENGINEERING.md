@@ -74,14 +74,14 @@ Checkpoint는 다음을 포함한다.
 }
 ```
 
-summary에는 추측과 완료 주장을 섞지 않는다. artifact는 workspace 내부 절대 경로 또는 HTTPS URL이어야 한다. HTTPS URL은 checkpoint 기록에는 허용되지만 현재 자동 `in_review` evidence에는 사용할 수 없다. verification은 수락 조건과 대응되어야 한다.
+summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact는 현재 사람이 읽는 임의 reference이며 경로 containment나 hash를 강제하지 않는다. HTTPS URL도 checkpoint 기록에는 허용되지만 자동 `in_review` evidence에는 사용할 수 없다. containment·SHA-256은 `workspace.file.v1`의 `verifierConfig.artifactPath`에만 적용된다. `verification`은 사람이 읽는 관찰 메모이며, criterion PASS의 권위 근거는 등록 verifier batch/result다.
 
 ## 4. Generator와 Evaluator 분리
 
 - Generator는 변경을 제안하거나 수행한다.
 - Deterministic evaluator는 typecheck, test, build, schema, SQL constraint, 정적 분석처럼 기계적 판정을 담당한다.
 - Reviewer는 요구사항 적합성, 누락, 보안, 유지보수성을 독립적으로 검토한다.
-- 최종 승인자는 외부 행동과 `done` 전환을 결정한다.
+- 최종 승인자는 외부 행동과 `done` 전환을 결정한다. 현재 API 인증 전에는 신뢰된 내부 운영자만 이 역할을 수행한다.
 
 같은 모델의 “잘 되었다”는 완료 증거가 아니다. 가능하면 생성에 사용하지 않은 verifier, 별도 fixture, 별도 Reviewer를 사용한다. 평가 기준은 생성 결과를 보기 전에 Issue에 고정한다.
 
@@ -89,17 +89,17 @@ summary에는 추측과 완료 주장을 섞지 않는다. artifact는 workspace
 
 | 관찰 결과 | 상태 | 다음 처리 |
 |---|---|---|
-| 모든 수락 조건 PASS, artifact 존재, blocker 없음 | `in_review` | Reviewer/사람에게 인계 |
+| 현재 revision의 모든 등록 verifier PASS, blocker 없음 | `in_review` | Reviewer verifier 재실행 후 사람에게 인계 |
 | 미충족 조건이 있고 다음 행동이 명확하며 예산 잔여 | `in_progress` | 다음 heartbeat |
 | 사람 입력, credential, 외부 시스템을 기다림 | `blocked` | blocker와 해제 조건 기록 |
-| 고위험·비가역 action 직전 | `needs_approval` | action plan과 rollback 제출 |
+| 고위험·비가역 action 직전 | Legacy Task는 `needs_approval`, Issue는 현재 `blocked` | action plan과 rollback 제출 |
 | 일시적 Runtime/네트워크 오류이며 재시도 여유 | `in_progress` | backoff 후 재시도 |
 | 반복 불가능한 계약/데이터/환경 오류 | `failed` | 오류 분류와 재현 절차 기록 |
-| Reviewer가 모든 근거를 수락 | `done` | Goal 집계 및 지식 후보 검토 |
+| Reviewer batch PASS 뒤 신뢰된 내부 운영자가 모든 근거를 수락 | `done` | Goal 집계 및 지식 후보 검토 |
 
 ### 현재 Issue 상태 경계
 
-R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 evidence gate를 통과한 완료 후보만 `in_review`로 올리고, 최종 `done`은 활성 Reviewer agent ID와 review comment를 가진 전용 review action만 수행한다. 현재 Reviewer ID는 권한 인증이 아니므로 P0-3 RBAC 전에는 신뢰된 로컬 환경에서만 사용한다.
+R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 현재 criterion revision 전체의 등록 verifier PASS batch가 있는 완료 후보만 `in_review`로 올린다. Reviewer Worker는 같은 Issue workspace에서 현재 `criteriaRevision`·`statusVersion`·registry digest용 batch를 별도 heartbeat로 다시 실행하고, 최종 `done`은 그 Reviewer PASS batch, 활성 Reviewer agent ID, review comment를 가진 전용 review action만 수행한다. 현재 Reviewer ID는 권한 인증이 아니므로 P0-3 RBAC 전에는 신뢰된 로컬 환경에서만 사용한다.
 
 Issue별 Approval 모델은 아직 없어 Worker의 `needs_approval` 요청은 `blocked`로 바뀐다. 이를 실제 승인 대기 상태로 바꾸려면 approval 레코드, 승인자 identity, resume/rollback 계약과 통합 검증을 함께 추가해야 한다. 이 문서의 scope, verifier, risk, budget, stop, rollback, escalation 계약은 아직 Issue DB/API에서 필수화되지 않아 checkout도 막지 않는다. 해당 계약 필수화는 P0-2의 미완료 수락 조건이다.
 
@@ -199,8 +199,8 @@ Issue별 Approval 모델은 아직 없어 Worker의 `needs_approval` 요청은 `
 - Issue별 `max_iterations`, `max_failures`, `deadline`, `cost_budget_cents`
 - 반복 번호, 오류 fingerprint, progress score, stop reason 저장
 - transient 오류의 exponential backoff와 dead-letter 상태
-- deterministic verifier registry와 수락 조건 매핑
-- Generator/Reviewer 역할 분리와 review artifact
+- read-only verifier image/asset과 immutable evidence store
+- verifier command가 수정된 workspace script를 신뢰하지 않도록 하는 sandbox 분리
 - context/token/cost/latency telemetry
 - loop pause/resume/cancel과 operator override
 - benchmark Issue suite와 회귀 dashboard

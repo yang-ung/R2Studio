@@ -1,50 +1,67 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { runtimeResultSchema } from "../src/worker/runtime.js";
-import { hasVerifiableEvidence } from "../src/contract.js";
-import { artifactsExistWithinWorkspace } from "../src/contract.js";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import test from "node:test";
+import { runtimeResultSchema } from "../src/worker/runtime.js";
+import { VERIFIER_REGISTRY_DIGEST, criteriaFromInput, evaluateVerificationBatch, isCompletePassingBatch, structuredIssueCriterionSchema } from "../src/worker/verifiers.js";
 
-test("완료 결과는 산출물과 검증 근거를 함께 구조화해야 한다", () => {
-  const result = runtimeResultSchema.parse({ summary: "검증을 완료했다.", taskPatch: { status: "done", nextAction: "검토 요청" }, checkpoint: { artifacts: ["/workspace/report.md"], verification: ["파일 존재와 내용 검증"], blockers: [], nextAction: "사람 검토" }, memoryCandidates: [] });
-  assert.equal(result.checkpoint?.artifacts.length, 1);
-  assert.equal(result.checkpoint?.verification.length, 1);
+function workspaceFileCriterion(id: string, artifactPath: string): ReturnType<typeof structuredIssueCriterionSchema.parse> {
+  return structuredIssueCriterionSchema.parse({ id, description: "등록된 산출물 파일이 workspace 안에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath } });
+}
+
+test("Runtime checkpoint의 verification 문자열은 완료 gate 입력이 아니다", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "r2studio-verifier-"));
+  try {
+    await writeFile(join(workspace, "report.md"), "verified", "utf8");
+    const result = runtimeResultSchema.parse({ summary: "검증을 완료했다고 주장한다.", taskPatch: { status: "done", nextAction: "검토 요청" }, checkpoint: { artifacts: ["https://example.com/not-evidence"], verification: ["npm test: exit 0", "sh -c touch sentinel"], blockers: [], nextAction: "검토 진행" }, memoryCandidates: [] });
+    const criteria = criteriaFromInput([workspaceFileCriterion("report-exists", "report.md")]);
+    const batch = await evaluateVerificationBatch({ criteria, workspacePath: workspace });
+    assert.equal(result.checkpoint?.verification.length, 2);
+    assert.equal(batch.outcome, "passed");
+    assert.equal(isCompletePassingBatch(criteria, batch, batch.results), true);
+    assert.equal(batch.registryDigest, VERIFIER_REGISTRY_DIGEST);
+    assert.equal(batch.results[0]?.artifact?.relativePath, "report.md");
+    assert.match(batch.results[0]?.artifact?.sha256 ?? "", /^[0-9a-f]{64}$/);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
 });
 
-test("로컬 산출물은 realpath 기준으로 workspace 내부에 있어야 한다", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "r2studio-evidence-"));
-  const outside = await mkdtemp(join(tmpdir(), "r2studio-outside-"));
-  const report = join(workspace, "report.md");
-  const external = join(outside, "external.md");
-  const linked = join(workspace, "linked.md");
+test("workspace verifier는 누락 파일과 symbolic link escape를 fail-closed로 기록한다", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "r2studio-verifier-workspace-"));
+  const outside = await mkdtemp(join(tmpdir(), "r2studio-verifier-outside-"));
   try {
-    await writeFile(report, "verified", "utf8");
-    await writeFile(external, "outside", "utf8");
-    await symlink(external, linked);
-
-    assert.equal(await artifactsExistWithinWorkspace([report], workspace), true);
-    assert.equal(await artifactsExistWithinWorkspace(["https://example.com/evidence"], workspace), false);
-    assert.equal(await artifactsExistWithinWorkspace(["/missing/report.md"], workspace), false);
-    assert.equal(await artifactsExistWithinWorkspace([linked], workspace), false);
+    await writeFile(join(outside, "external.md"), "outside", "utf8");
+    await symlink(join(outside, "external.md"), join(workspace, "linked.md"));
+    const missingCriteria = criteriaFromInput([workspaceFileCriterion("missing", "missing.md")]);
+    const linkedCriteria = criteriaFromInput([workspaceFileCriterion("linked", "linked.md")]);
+    const missing = await evaluateVerificationBatch({ criteria: missingCriteria, workspacePath: workspace });
+    const linked = await evaluateVerificationBatch({ criteria: linkedCriteria, workspacePath: workspace });
+    assert.equal(missing.outcome, "failed");
+    assert.equal(linked.outcome, "failed");
+    assert.equal(isCompletePassingBatch(missingCriteria, missing, missing.results), false);
+    assert.equal(isCompletePassingBatch(linkedCriteria, linked, linked.results), false);
   } finally {
     await rm(workspace, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
   }
 });
 
-test("evidence gate는 수락 조건별 검증·경로 형식·차단 요소를 확인한다", () => {
-  assert.equal(hasVerifiableEvidence({ artifacts: ["/workspace/report.md"], verification: ["기준 1", "기준 2"], blockers: [] }, 2), true);
-  assert.equal(hasVerifiableEvidence({ artifacts: ["/workspace/report.md"], verification: [], blockers: [] }, 0), false);
-  assert.equal(hasVerifiableEvidence({ artifacts: ["report.md"], verification: ["기준 1", "기준 2"], blockers: [] }, 2), false);
-  assert.equal(hasVerifiableEvidence({ artifacts: ["https://example.com/report"], verification: ["기준 1", "기준 2"], blockers: [] }, 2), false);
-  assert.equal(hasVerifiableEvidence({ artifacts: ["https://example.com/report"], verification: ["기준 1"], blockers: [] }, 2), false);
-  assert.equal(hasVerifiableEvidence({ artifacts: ["/workspace/report.md"], verification: ["기준 1", "기준 2"], blockers: ["대기"] }, 2), false);
-});
+test("legacy criterion, 누락 결과, registry fingerprint 불일치는 PASS를 만들지 못한다", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "r2studio-verifier-contract-"));
+  try {
+    await writeFile(join(workspace, "report.md"), "verified", "utf8");
+    const legacy = criteriaFromInput(["예전 문자열 수락 조건"]);
+    const legacyBatch = await evaluateVerificationBatch({ criteria: legacy, workspacePath: workspace });
+    assert.equal(legacyBatch.outcome, "configuration_error");
+    assert.equal(isCompletePassingBatch(legacy, legacyBatch, legacyBatch.results), false);
 
-test("증거 없는 완료는 runtime 결과로 표현되더라도 완료 gate를 통과할 수 없다", () => {
-  const result = runtimeResultSchema.parse({ summary: "근거가 없다.", taskPatch: { status: "done", nextAction: "근거 추가" }, checkpoint: { artifacts: [], verification: [], blockers: [], nextAction: "근거 추가" }, memoryCandidates: [] });
-  assert.equal(result.taskPatch?.status, "done");
-  assert.equal(Boolean(result.checkpoint?.artifacts.length && result.checkpoint?.verification.length), false);
+    const criteria = criteriaFromInput([workspaceFileCriterion("report", "report.md")]);
+    const batch = await evaluateVerificationBatch({ criteria, workspacePath: workspace });
+    assert.equal(isCompletePassingBatch(criteria, { ...batch, registryDigest: "0".repeat(64) }, batch.results), false);
+    assert.equal(isCompletePassingBatch(criteria, batch, []), false);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
 });

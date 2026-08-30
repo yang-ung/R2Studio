@@ -20,7 +20,7 @@ R2Studio는 여러 LLM 직원을 지속적으로 실행하면서도 업무 상�
 | Worker | scheduler, checkout, prompt 구성, Runtime 호출, 결과 저장 | `src/worker/` |
 | Runtime | OpenAI Responses, Codex CLI, HTTP, deterministic adapter | `src/worker/runtime.ts` |
 | PostgreSQL | 상태, lock, migration, audit | `db/` |
-| Workspace | Project workspace가 있으면 우선하고 없으면 Agent workspace를 쓰는 유효 실행 경계 | `projects.workspace_path ?? agents.workspace_path` |
+| Workspace | Project workspace가 있으면 우선하고, 없으면 Issue 담당 Agent의 workspace(없으면 `runtime/agents/<slug>/workspace`)를 쓰는 유효 실행 경계. Reviewer도 같은 Issue workspace를 재사용 | `projects.workspace_path ?? issue assignee workspace ?? default` |
 
 ## 배포 구조
 
@@ -43,14 +43,16 @@ Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migra
 1. Worker가 `active`이고 wake interval이 지난 직원을 조회한다.
 2. 직원별 execution lock을 획득한다.
 3. blocker가 없고 해당 직원에게 할당된 Issue를 우선 선택한다. 없으면 Legacy Task를 선택한다.
-4. Issue가 Project workspace에 연결되어 있으면 그것을, 아니면 직원 기본 workspace를 유효 실행 workspace로 사용한다.
+4. Issue가 Project workspace에 연결되어 있으면 그것을, 아니면 Issue 담당 Agent의 workspace(없으면 직원 slug 기반 기본 workspace)를 유효 실행 workspace로 사용한다. Reviewer도 동일 Issue workspace를 사용한다.
 5. 승인·범위·만료를 만족하는 Wiki 최대 12개와 승인된 Skill을 선택한다.
 6. 역할 정책, 업무, 수락 조건, 컨텍스트, JSON 출력 계약으로 prompt를 구성한다.
 7. 예상 비용을 월 예산에 원자적으로 예약하고 Runtime을 호출한다.
 8. Zod schema로 결과를 검증한다.
-9. 완료 요청은 evidence gate와 중앙 전이 모듈을 거쳐 `in_review` 또는 `blocked`로 결정한다.
-10. 상태 변경, checkpoint, work product, memory proposal, heartbeat run, activity/audit event를 동일 transaction으로 원자 저장한다.
-11. lock을 해제하고 다음 scheduler tick을 기다린다.
+9. 완료 후보면 Runtime checkpoint의 blocker를 확인한 뒤, 현재 criterion revision의 source-controlled verifier batch를 유효 실행 workspace에서 실행한다.
+10. Worker batch가 모든 criterion을 PASS하면 `in_review`, 아니면 `blocked`로 결정한다. `checkpoint.verification`은 관찰 메모로만 저장한다.
+11. 상태 변경, checkpoint, work product, verifier batch/result, memory proposal, heartbeat run, activity/audit event를 동일 transaction으로 원자 저장한다.
+12. `in_review` Issue는 Reviewer Worker가 현재 `status_version`과 registry digest용 verifier를 별도 heartbeat에서 재실행한다. Reviewer batch가 PASS한 뒤 신뢰된 내부 운영자의 review action이 `done`을 확정한다.
+13. lock을 해제하고 다음 scheduler tick을 기다린다.
 
 할당 업무가 없는 직원은 `last_heartbeat_at`만 갱신하며 LLM 호출과 heartbeat run을 만들지 않는다.
 
@@ -65,9 +67,9 @@ Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migra
 - 일반 `PATCH /issues/:id/status`는 `todo`, `in_progress`, `blocked`, `failed` 사이의 정해진 운영 전이만 수행한다. `in_review`, `done`, `needs_approval`은 이 경로에서 입력 검증으로 거부한다.
 - 모든 Issue 상태 변경은 읽은 `status_version`을 `expectedStatusVersion`으로 제출하는 compare-and-swap(CAS)다. version 또는 출발 상태가 달라지면 `409`이고, 상태·comment·activity는 같은 transaction에서 rollback된다.
 - 미완료 dependency가 있으면 진행·리뷰·완료 상태로 전환할 수 없다.
-- `done` 또는 `in_review`를 요청한 Runtime 결과에 하나 이상의 수락 조건, 수락 조건 수 이상의 검증, 유효 artifact가 있으면 `in_review`가 된다.
-- artifact가 없거나 blocker가 있거나 HTTPS URL·workspace 밖·symlink escape 로컬 경로이면 `blocked`가 된다. Issue별 Approval 모델이 아직 없으므로 Worker의 `needs_approval` 요청도 `blocked`로 바꾼다.
-- 활성 `Reviewer` agent ID를 지정한 review action만 `in_review → done | blocked`를 기록한다. 현재 agent ID 검사는 인증이 아니라 구조적 workflow 분리이며, P0-3 RBAC 전에는 신뢰 경계가 아니다.
+- `done` 또는 `in_review`를 요청한 Runtime 결과는 blocker 없는 checkpoint와 현재 criterion revision 전체의 Worker verifier PASS batch가 있을 때만 `in_review`가 된다. 모델의 verification 문장 수와 artifact 선언은 gate에 사용하지 않는다.
+- `workspace.file.v1`은 유효 실행 workspace 내부의 일반 파일을 `realpath`, 크기 상한, SHA-256으로 확인한다. `npm.*` key는 source-controlled 고정 argv, 정리된 환경, timeout, 출력 상한으로 실행한다. legacy criterion·미등록 key·missing/symlink artifact는 fail-closed다.
+- Reviewer Worker가 `in_review` Issue의 registry를 별도 batch로 재실행한다. batch는 현재 `criteria_revision`, `status_version`, registry digest와 일치해야 하며, 정상 결과 batch의 실패는 `blocked`, PASS batch는 신뢰된 내부 운영자의 review action을 통해 `done` 또는 `blocked`를 기록한다. 현재 agent ID 검사는 인증이 아니라 구조적 workflow 분리이며, P0-3 RBAC 전에는 신뢰 경계가 아니다.
 - Goal의 `achieved`는 연결 Issue가 하나 이상이고 모두 `done`이며 work product가 있을 때만 허용된다.
 
 세부 반복 계약은 [루프 엔지니어링](LOOP_ENGINEERING.md), API 상태 규칙은 [API 문서](API.md)를 따른다.
@@ -111,7 +113,8 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 ## 안전 경계
 
 - API와 Runtime 출력을 구조적으로 검증한다.
-- filesystem artifact는 유효 실행 workspace 안의 실제 파일이어야 한다.
+- filesystem verifier artifact는 유효 실행 workspace 안의 일반 파일이어야 하며, DB에는 host 절대 경로 대신 상대 경로·hash·크기·media type·resolved path hash만 남긴다.
+- verifier registry는 source code에 고정되어 있고 criterion Runtime/API 입력은 command, argv, 환경을 제공할 수 없다. 다만 Project `workspacePath`는 별도 API 정책 입력이며 현재 root allowlist가 없어 command verifier cwd의 보안 경계가 아니다.
 - 승인되지 않은 Wiki와 Skill은 컨텍스트에 포함하지 않는다.
 - 외부 발송, 배포, 결제, 삭제는 현재 도구로 제공하지 않는다.
 - `allowedTools`는 정책 선언이며 외부 행동 adapter가 아니다.
@@ -126,6 +129,8 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 - 실제 비용 정산, token telemetry, retry backoff 부재
 - OpenAPI, pagination, API versioning 부재
 - 자동 backup, retention, distributed tracing 부재
-- verifier registry와 benchmark suite 부재
+- registry command가 Agent write workspace의 package script를 실행하고 Project workspace root allowlist가 없으므로 read-only verifier image/evidence store 부재
+- workspace fingerprint가 파일 내용 snapshot이 아니고 verifier output excerpt redaction이 부재
+- benchmark suite 부재
 
 구현 우선순위와 완료 정의는 [로드맵](ROADMAP.md)에 있다.

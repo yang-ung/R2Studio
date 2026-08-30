@@ -26,7 +26,7 @@
 |---|---|---|---|---|
 | P0 | 해소 | migration runner가 `Pool`의 여러 연결에서 advisory lock·transaction을 수행 | API와 Worker 동시 기동 시 migration 직렬화·원자성이 깨질 수 있었음 | PostgreSQL의 과거 lock/transaction 경고와 `src/server/migrate.ts` |
 | P0 | 해소 | Issue identifier가 `MAX + 1` 방식 | 동시 생성에서 unique violation과 작업 생성 실패가 가능했음 | 과거 PostgreSQL unique violation 로그와 `src/server/app.ts` |
-| P0 | 부분 구현 | evidence가 verification 문자열 수에 의존하고 독립 verifier가 없음 | 일반 API의 `done` 우회는 차단했지만 근거의 의미적 검증은 아직 불가 | `src/contract.ts`, `src/server/issue-state.ts`, `src/worker/worker.ts` |
+| P0 | in_review | Runtime verification 문자열 수에 의존하던 완료 gate | criterion ID·고정 registry·Worker/Reviewer 별도 batch로 자기보고 우회를 차단했으나 read-only verifier sandbox와 immutable evidence copy는 아직 없다 | `src/worker/verifiers.ts`, `src/server/issue-verification.ts`, `src/worker/worker.ts` |
 | P0 | Issue 계약에 scope, verifier, risk, budget, stop, rollback, escalation이 없음 | Worker가 실행 가능한 계약과 단순 메모를 구분할 수 없음 | `docs/LOOP_ENGINEERING.md`, Issue 입력 schema |
 | P0 | 인증·권한·tenant 격리·workspace root allowlist가 없음 | 외부 노출 또는 잘못된 내부 호출이 정책·지식·상태를 변조할 수 있음 | `docs/SECURITY.md` |
 | P1 | Worker lifecycle과 Compose recovery가 검증되지 않음 | DB 종료 시 Worker가 비정상 종료하고 복구 경로가 불명확 | 기존 container log, `src/worker/index.ts` |
@@ -70,7 +70,7 @@ rollback:
 
 ### P0-1 — criterion-ID 기반 verifier와 완료 gate
 
-상태: `in_progress`
+상태: `in_review`
 
 범위:
 
@@ -79,30 +79,36 @@ rollback:
 3. 모든 criterion이 독립 verifier에서 PASS하지 않으면 Worker와 API 모두 `in_review`·`done` 전환을 거부한다.
 4. completion evidence로 사용할 로컬 artifact는 workspace의 `realpath`와 SHA-256을 확인한다. HTTPS URL은 P0 완료 근거에서 제외한다.
 
-현재 구현한 선행 경계:
+구현한 범위:
 
-- API와 DB는 빈 `acceptanceCriteria` Issue를 거부한다.
-- Runtime의 `done`과 `in_review` 요청 모두 동일 evidence gate를 통과한다.
-- 자동 review 근거는 workspace 내부의 realpath 검증을 통과한 절대 로컬 파일만 허용한다. HTTPS URL과 symlink escape는 거부한다.
+- `009_issue_verifier_registry.sql`은 기존 문자열 배열을 `ac-001` legacy criterion으로 additive backfill한다. 새 API는 구조화 criterion과 `criteriaRevision`을 저장하고, legacy Issue는 자동 완료에서 fail-closed 한다.
+- source-controlled registry는 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`의 고정 key/argv만 허용한다. criterion Runtime/API 입력은 command, argv, environment를 줄 수 없다. 단, Project `workspacePath`는 별도 정책 입력이고 root allowlist가 없어 verifier cwd의 권한 경계가 아니다.
+- Worker는 checkpoint blocker가 비어 있는 완료 후보에 대해 전체 criterion batch를 실행해 outcome, exit code, duration, stdout/stderr hash, environment/contract/registry fingerprint, canonical workspace 경로 hash, artifact manifest SHA-256을 저장한다. `checkpoint.verification`은 audit 메모로만 남긴다.
+- Runtime prompt는 criterion ID·설명과 verifier key/config를 받아 필요한 artifact 위치를 알 수 있다. Runtime은 config를 수정하거나 PASS를 선언할 수 없다.
+- Reviewer Worker는 `in_review` Issue의 같은 유효 실행 workspace에서 현재 `criteriaRevision`·`statusVersion`·registry digest용 batch를 별도 heartbeat에서 재실행한다. API `approve`는 해당 review cycle의 Reviewer PASS batch가 없으면 `409`이다.
+- `workspace.file.v1`은 안전한 상대 경로, `lstat`/`realpath`, 일반 파일, 10 MiB 상한, streaming SHA-256을 적용하며 symlink와 HTTPS를 완료 근거로 거부한다.
 
 남은 범위:
 
-- criterion ID, 독립 verifier registry, exit code/duration/environment fingerprint, artifact hash, Reviewer의 독립 verifier 재실행은 아직 구현하지 않았다. 최소 Reviewer 전용 완료 endpoint와 audit은 P0-2에서 구현했다.
+- command verifier는 Agent가 쓰기 가능한 workspace의 package script를 실행한다. Project workspace root allowlist가 없고 Compose 쓰기 Runtime은 Worker 환경·전체 agent workspace를 상속한다. workspace fingerprint는 내용 snapshot이 아니고 artifact immutable copy도 없으며, verifier output excerpt의 secret redaction도 없다. 읽기 전용 verifier image/asset, immutable evidence copy, registry 변경 RBAC, path allowlist, child env/DB network 분리, redaction 정책이 필요하다.
+- timeout/spawn-error fixture와 artifact 변경 후 Reviewer 재검증 regression은 P1에서 확장한다.
 
 검증 checkpoint (2026-08-30):
 
-- `npm run typecheck`과 `npm test` 통과. evidence gate unit test는 local file, HTTPS URL, 누락 파일, symlink escape, 빈 수락 조건을 확인한다.
-- `docker compose up -d --build api`가 `008_issue_acceptance_criteria.sql`을 적용하고 `/api/health`가 200을 반환했다.
-- `npm run test:integration` 통과: 9개 통과, skip 0. API와 DB의 빈 수락 조건 거부, local `done`, local `in_review`, HTTPS URL, 증거 누락의 Worker 상태 전이를 확인했다.
+- `npm run typecheck` 통과.
+- `npm test` 통과: 14개 통과, API/DB integration 9개는 환경 미주입으로 skip. verifier unit test는 Runtime 자기보고 분리, legacy fail-closed, local file SHA-256, 누락 파일, symlink와 Runtime/verifier 기본 workspace 일치를 확인한다.
+- `docker compose up -d --build postgres api`가 `009_issue_verifier_registry.sql`을 적용하고 `/api/health` 200을 반환했다.
+- `npm run test:integration` 통과: 9개 통과, skip 0. structured/legacy/mixed criteria API, revision upgrade, Worker PASS/FAIL batch, Builder/Reviewer workspace 일치, review-cycle freshness, Reviewer batch 없는 `done` 거부, verifier activity를 확인했다.
 
 수락 조건과 verifier:
 
 | 수락 조건 | 실제 verifier |
 |---|---|
-| 모델이 verification 문장만 제출해도 review에 들어가지 못한다 | 고정 Runtime 통합 테스트에서 `blocked` 확인 |
-| 모든 criterion의 PASS 결과가 있을 때만 `in_review`가 된다 | pass/fail/timeout fixture 통합 테스트 |
-| symlink 또는 workspace 밖 artifact가 거부된다 | filesystem 보안 단위 테스트 |
-| verifier 결과와 review 결정이 Issue activity에서 추적된다 | API e2e assertion |
+| 모델이 verification 문장만 제출해도 review에 들어가지 못한다 | 고정 Runtime이 shell 문자열을 checkpoint에 넣어도 missing criterion에서 `blocked`인지 통합 테스트 |
+| 모든 criterion의 PASS 결과가 있을 때만 `in_review`가 된다 | Worker PASS/FAIL batch 통합 테스트 |
+| symlink 또는 workspace 밖 artifact가 거부된다 | filesystem verifier 단위 테스트 |
+| 이전 review cycle의 PASS가 재사용되지 않고 현재 Reviewer 재실행 PASS가 있어야 `done`이 된다 | API/Worker 통합 테스트 |
+| verifier 결과와 review 결정이 Issue activity에서 추적된다 | activity API e2e assertion |
 
 ### P0-2 — 실행 계약·Reviewer 상태 전이·낙관적 동시성
 
@@ -124,7 +130,7 @@ rollback:
 남은 범위:
 
 - Issue 입력에 scope, allowed tools, risk class, budget, stop conditions, rollback, escalation owner를 추가한다.
-- Reviewer의 caller 인증·RBAC와 독립 verifier 재실행을 구현한다.
+- Reviewer의 caller 인증·RBAC와 read-only verifier sandbox/immutable evidence를 구현한다.
 - CAS 충돌 Worker run을 `failed`가 아닌 명시적 `superseded` 상태로 보존한다.
 
 수락 조건과 verifier:
