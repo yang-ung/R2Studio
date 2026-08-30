@@ -50,3 +50,5 @@
 5. 독립 Reviewer와 사람이 source apply 또는 production rollout을 별도로 승인한다.
 
 현재 단계에서는 1번 운영자 결정이 없으므로 2번의 live provider activation을 수행하지 않는다.
+
+`src/runner/live-writer-config.ts`는 `R2STUDIO_LIVE_WRITER_APPROVAL_MANIFEST_FILE`의 approved JSON manifest를 closed schema로 읽는다. 경로 미설정은 capability 비광고이며, 상대 경로·JSON 오류·draft 상태·비HTTPS origin·mutable image digest·자동 source apply 권한은 fail-closed다. 현재 executor가 없으므로 유효 manifest를 읽어도 runner는 writer/codex capability를 광고하지 않는다.

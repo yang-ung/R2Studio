@@ -6,6 +6,7 @@ import { FixedVerificationBatchExecutor } from "./verification-batch-executor.js
 import { FixedWorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
 import { assertStageFreshnessServerReady, UnixSocketStageFreshnessValidator } from "./stage-freshness.js";
 import { CandidateWorkspaceManager } from "./candidate-workspace.js";
+import { loadApprovedLiveWriterConfig } from "./live-writer-config.js";
 import { acquireRunnerSupervisorLease } from "./supervisor-lease.js";
 import { parseWorkspaceRoots } from "../worker/workspace-policy.js";
 import { redactText } from "../shared/redaction.js";
@@ -29,6 +30,8 @@ const RUNNER_CANDIDATE_ROOT_ENV = "R2STUDIO_RUNNER_CANDIDATE_ROOT";
 const RUNNER_SHUTDOWN_TIMEOUT_MS = 30_000;
 
 async function main(): Promise<void> {
+  const liveWriterConfig = loadApprovedLiveWriterConfig();
+  if (liveWriterConfig) console.warn("승인된 live writer manifest를 읽었지만 writer executor가 설치되지 않아 capability를 광고하지 않습니다.");
   const token = loadToken(process.env);
   if (Buffer.byteLength(token, "utf8") < 32) throw new Error(`${RUNNER_TOKEN_ENV}은 최소 32 byte의 무작위 값이어야 합니다.`);
   const rootsSerialized = process.env[RUNNER_WORKSPACE_ROOTS_ENV]?.trim();
