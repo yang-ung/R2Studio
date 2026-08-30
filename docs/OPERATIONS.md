@@ -381,6 +381,7 @@ preflight blocker는 heartbeat run과 Runtime 비용을 만들지 않는다. 같
 - 해당 process의 `DATABASE_URL`과 `R2STUDIO_*_DATABASE_URL`, DNS, credential, connection 수를 확인한다. API는 `r2studio_api`, Worker는 `r2studio_worker`, migration은 `r2studio_migrator`여야 한다.
 - Worker는 유휴 PostgreSQL connection의 error event를 기록하고 다음 single-flight tick에서 pool이 만든 새 connection으로 재시도한다. Compose Worker는 `unless-stopped` restart policy를 사용한다. 실제 DB restart 뒤 `worker`가 계속 `Up`인지 확인한다.
 - Worker `127.0.0.1:3003/ready`는 마지막 tick 실패를 `503`으로 노출하고 다음 성공 tick에서만 복구한다. 이는 durable Worker instance record, Runtime abort, stale lease recovery를 제공하지 않는다. DB 장기 장애나 shutdown timeout 뒤에는 Issue lease/run을 사람이 점검하고 P1 recovery 절차를 적용한다.
+- failed Issue run은 activity, checkpoint, `heartbeat_runs`에 같은 `errorClass`/`errorFingerprint`를 남긴다. fingerprint가 같으면 UUID·digest·숫자만 다른 같은 구조의 오류로 보고 먼저 runner/DB/계약 환경을 한 번 수정한 뒤 재개한다. fingerprint 자체는 자동 재시도·backoff 권한이 아니며, Issue는 계속 `blocked`로 남는다.
 - 실패한 Runtime 결과로 업무 상태를 수동 완료 처리하지 않는다.
 
 ## 변경 후 검증

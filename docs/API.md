@@ -120,6 +120,8 @@ Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/members
 | `POST` | `/issues/:id/dependencies` | blocker Issue 연결 |
 | `GET` | `/issues/:id/activity` | comment, activity, 산출물, checkpoint, 실행 기록 조회 |
 
+`GET /issues/:id/activity`의 failed run과 그 Issue checkpoint에는 `errorClass`, `errorFingerprint`가 포함된다. fingerprint는 redaction한 오류에서 execution별 UUID·SHA-256·숫자를 제거해 만든 64자리 SHA-256이며, 동일 오류 집계용 값이지 자동 재시도 승인이나 원문 오류의 대체물이 아니다.
+
 Project 생성 본문은 raw host path 대신 선택적인 logical workspace를 쓴다.
 
 ```json

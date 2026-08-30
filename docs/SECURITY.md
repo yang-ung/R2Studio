@@ -76,7 +76,7 @@ HTTP allowlist는 fetch 직전 URL 검증일 뿐 DNS pinning, hostname 재해석
 - Builder/Reviewer의 분리된 verifier batch, Builder original logical workspace·generation·workspace fingerprint·control profile pin, 현재 revision/digest 검사, 인증된 `owner`/`reviewer` review action
 - API mutation의 업무 row와 audit/activity event를 하나의 transaction으로 기록해 event insert 실패 시 업무 변경도 rollback
 - 유휴 PostgreSQL 연결 오류 listener, 단일 in-flight Worker scheduler, 마지막 tick 결과를 반영하는 loopback readiness, SIGTERM drain, Compose restart 정책
-- request/response payload, Worker 오류·checkpoint·audit/activity payload, verifier excerpt에 대한 best-effort redaction
+- request/response payload, Worker 오류·checkpoint·audit/activity payload, verifier excerpt에 대한 best-effort redaction. Worker failure fingerprint는 redaction 뒤 error class·source·정규화 message만 SHA-256으로 계산하며 credential·raw workspace·실행별 UUID/digest를 별도 관측 식별자로 보존하지 않는다.
 - `X-Request-Id`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`
 - API는 `R2STUDIO_API_CORS_ALLOWED_ORIGINS`의 exact HTTPS origin 외 browser 요청을 `403`으로 거부하고, cookie credential CORS를 열지 않는다. empty allowlist가 기본값이다. `/health`, `/ready`, 성공한 preflight 외 `/api`는 socket peer IP별 process-local bounded rate limit을 적용하며 proxy header는 신뢰하지 않는다. 추적 map은 10,000 client로 상한을 두고 포화 시 새 client를 `429`로 fail-closed한다.
 

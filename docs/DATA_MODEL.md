@@ -146,6 +146,8 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 
 ## 알려진 데이터 위험
 
+- `022_worker_failure_metadata.sql`은 `heartbeat_runs`, `task_checkpoints`, `issue_checkpoints`에 nullable `error_class`와 64자리 SHA-256 `error_fingerprint`를 additive하게 추가한다. 실패 기록 경로는 redaction 뒤 오류 class·source·UUID/SHA/numeric value를 정규화한 message digest를 같은 transaction으로 저장한다. 기존 실패 행은 무리한 backfill 없이 `NULL`로 남는다. fingerprint는 동일한 구조의 실패를 묶는 관측 key일 뿐 자동 재개·backoff·stale lease 회수를 수행하지 않는다.
+
 - dependency cycle 검사가 없다.
 - dependency를 `in_review` 또는 `done` Issue에 추가하는 정책과 cycle 검사가 아직 없다.
 - Runtime 실행 중 checkout lease 또는 계약 revision이 바뀌면 heartbeat는 `superseded`로 남기지만, 그 Runtime의 checkpoint·산출물·verifier 결과는 현재 Issue 상태에 저장하지 않는다. 실행 시작 뒤 계약을 바꿔도 이미 수행된 모델 호출을 취소하거나 격리하지는 못한다.

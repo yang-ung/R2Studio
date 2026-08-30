@@ -8,6 +8,7 @@ import { createRunnerClientFromEnvironment, type IsolatedRunnerOperation, type R
 import { runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
 import { VERIFIER_REGISTRY_DIGEST, evaluateVerificationBatch, getVerifierDefinition, hasResolvedVerificationTarget, hasVerificationGeneration, isCompletePassingBatch, sameResolvedVerificationTarget, type IssueCriterionContract, type VerificationBatch } from "./verifiers.js";
 import { validateWorkspaceReference, WorkspacePolicyError } from "./workspace-policy.js";
+import { classifyWorkerFailure } from "./failure-classification.js";
 import { redactText, redactValue } from "../shared/redaction.js";
 import { candidateWorkspaceScopeSha256, sameCandidateGenerationPin } from "../shared/candidate-generation.js";
 import { sameRunnerWorkspaceReference } from "../shared/runner-generation.js";
@@ -350,12 +351,16 @@ export class CompanyWorker {
             }
           }
         }
-        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: persistedStatus, statusVersion: persistedStatusVersion, evidenceComplete, completionBlockerCode, deliveryMode: contract.contract.deliveryMode, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationRunId, verificationOutcome: verificationBatch?.outcome ?? null, verificationTargetKind: verificationBatch?.resolvedVerificationTarget?.kind ?? null, ...publicActivityGeneration(verificationBatch), nextAction })]);
+        const verifierRejectedCompletion = completionRequested && !evidenceComplete;
+        const failure = verifierRejectedCompletion
+          ? classifyWorkerFailure("worker", new Error(candidateReceiptMissing ? "candidate_required Issue에 sealed candidate receipt가 없습니다." : "완료 요청이 현재 verifier evidence를 통과하지 못했습니다."), completionBlockerCode ?? "verification_evidence_incomplete")
+          : undefined;
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: persistedStatus, statusVersion: persistedStatusVersion, evidenceComplete, completionBlockerCode, errorClass: failure?.errorClass ?? null, errorFingerprint: failure?.errorFingerprint ?? null, deliveryMode: contract.contract.deliveryMode, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationRunId, verificationOutcome: verificationBatch?.outcome ?? null, verificationTargetKind: verificationBatch?.resolvedVerificationTarget?.kind ?? null, ...publicActivityGeneration(verificationBatch), nextAction })]);
         if (result.checkpoint) {
           const checkpointBlockers = candidateReceiptMissing
             ? [...new Set([...result.checkpoint.blockers, "candidate_receipt_missing"])]
             : result.checkpoint.blockers;
-          await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [issue.id, agent.id, runId, result.summary, JSON.stringify(result.checkpoint.artifacts), JSON.stringify(result.checkpoint.verification), JSON.stringify(checkpointBlockers), nextAction]);
+          await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action, error_class, error_fingerprint) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)", [issue.id, agent.id, runId, result.summary, JSON.stringify(result.checkpoint.artifacts), JSON.stringify(result.checkpoint.verification), JSON.stringify(checkpointBlockers), nextAction, failure?.errorClass ?? null, failure?.errorFingerprint ?? null]);
           for (const reference of result.checkpoint.artifacts) {
             const kind = reference.startsWith("http://") || reference.startsWith("https://") ? "url" : reference.endsWith(".md") ? "document" : "file";
             await client.query(
@@ -367,9 +372,8 @@ export class CompanyWorker {
           }
         }
         await this.persistMemoryCandidates(client, agent.id, null, result.memoryCandidates);
-        const verifierRejectedCompletion = completionRequested && !evidenceComplete;
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
-        await client.query("UPDATE heartbeat_runs SET status = $1, summary = $2, error_message = $3, finished_at = now() WHERE id = $4", [verifierRejectedCompletion ? "failed" : "succeeded", result.summary, verifierRejectedCompletion ? candidateReceiptMissing ? "candidate_required Issue에 sealed candidate receipt가 없습니다." : "완료 요청이 현재 verifier evidence를 통과하지 못했습니다." : null, runId]);
+        await client.query("UPDATE heartbeat_runs SET status = $1, summary = $2, error_message = $3, error_class = $4, error_fingerprint = $5, finished_at = now() WHERE id = $6", [verifierRejectedCompletion ? "failed" : "succeeded", result.summary, failure?.message ?? null, failure?.errorClass ?? null, failure?.errorFingerprint ?? null, runId]);
         await this.releaseIssueLease(client, issue.id, runId);
         await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, $3, $4)", [COMPANY_ID, agent.id, verifierRejectedCompletion ? "heartbeat.issue.verification_failed" : "heartbeat.succeeded", JSON.stringify({ runId, issueId: issue.id, executionContractRevision: contract.revision })]);
       });
@@ -723,7 +727,7 @@ export class CompanyWorker {
   }
 
   private async failClaimedIssueRun(agentId: string, claim: IssueExecutionClaim | ReviewExecutionClaim, source: "worker" | "reviewer", error: unknown): Promise<void> {
-    const message = redactText(error instanceof Error ? error.message : String(error));
+    const failure = classifyWorkerFailure(source, error);
     const settled = await withTransaction(this.pool, async (client) => {
       const updated = await client.query<{ statusVersion: number }>(
         `UPDATE issues
@@ -738,11 +742,11 @@ export class CompanyWorker {
       const transition = updated.rows[0];
       if (!transition) return false;
       const blockerCode = `${source}_run_failed`;
-      await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, '[]'::jsonb, '[]'::jsonb, $5, $6)", [claim.issue.id, agentId, claim.runId, `${source} 실행이 실패해 자동 재시도를 중단했습니다: ${message.slice(0, 2_000)}`, JSON.stringify([blockerCode]), "오류를 재현하고 계약·환경·rollback 계획을 갱신한 뒤 운영자가 todo로 재개하십시오."]);
-      await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'system', $3, 'issue.execution.failed', $4)", [COMPANY_ID, claim.issue.id, agentId, JSON.stringify(redactValue({ runId: claim.runId, source, error: message.slice(0, 1_000), reasonCode: blockerCode, statusVersion: transition.statusVersion, executionContractRevision: claim.contract.revision, executionContractDigest: claim.contract.digest }))]);
-      await client.query("UPDATE heartbeat_runs SET status = 'failed', error_message = $1, finished_at = now() WHERE id = $2", [message.slice(0, 5_000), claim.runId]);
+      await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action, error_class, error_fingerprint) VALUES ($1, $2, $3, $4, '[]'::jsonb, '[]'::jsonb, $5, $6, $7, $8)", [claim.issue.id, agentId, claim.runId, `${source} 실행이 실패해 자동 재시도를 중단했습니다: ${failure.message.slice(0, 2_000)}`, JSON.stringify([blockerCode]), "오류를 재현하고 계약·환경·rollback 계획을 갱신한 뒤 운영자가 todo로 재개하십시오.", failure.errorClass, failure.errorFingerprint]);
+      await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'system', $3, 'issue.execution.failed', $4)", [COMPANY_ID, claim.issue.id, agentId, JSON.stringify(redactValue({ runId: claim.runId, source, error: failure.message.slice(0, 1_000), errorClass: failure.errorClass, errorFingerprint: failure.errorFingerprint, reasonCode: blockerCode, statusVersion: transition.statusVersion, executionContractRevision: claim.contract.revision, executionContractDigest: claim.contract.digest }))]);
+      await client.query("UPDATE heartbeat_runs SET status = 'failed', error_message = $1, error_class = $2, error_fingerprint = $3, finished_at = now() WHERE id = $4", [failure.message, failure.errorClass, failure.errorFingerprint, claim.runId]);
       await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agentId]);
-      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.issue.failed', $3)", [COMPANY_ID, agentId, JSON.stringify(redactValue({ runId: claim.runId, issueId: claim.issue.id, source, error: message.slice(0, 1_000) }))]);
+      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.issue.failed', $3)", [COMPANY_ID, agentId, JSON.stringify(redactValue({ runId: claim.runId, issueId: claim.issue.id, source, error: failure.message.slice(0, 1_000), errorClass: failure.errorClass, errorFingerprint: failure.errorFingerprint }))]);
       return true;
     });
     if (!settled) await this.supersedeRun(agentId, claim.runId, "Issue checkout lease가 다른 실행으로 대체되어 결과를 저장하지 않았습니다.");
@@ -783,11 +787,14 @@ export class CompanyWorker {
   }
 
   private async failTaskRun(agentId: string, runId: string, taskId: string, error: unknown): Promise<void> {
-    const message = redactText(error instanceof Error ? error.message : String(error));
-    await this.pool.query("UPDATE agents SET status = 'error' WHERE id = $1", [agentId]);
-    await this.pool.query("UPDATE heartbeat_runs SET status = 'failed', error_message = $1, finished_at = now() WHERE id = $2", [message.slice(0, 5_000), runId]);
-    await this.pool.query("UPDATE tasks SET run_attempts = run_attempts + 1, last_error = $1 WHERE id = $2", [message.slice(0, 5_000), taskId]);
-    await this.pool.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.failed', $3)", [COMPANY_ID, agentId, JSON.stringify(redactValue({ runId, error: message.slice(0, 1_000) }))]);
+    const failure = classifyWorkerFailure("task", error);
+    await withTransaction(this.pool, async (client) => {
+      await client.query("UPDATE agents SET status = 'error' WHERE id = $1", [agentId]);
+      await client.query("UPDATE heartbeat_runs SET status = 'failed', error_message = $1, error_class = $2, error_fingerprint = $3, finished_at = now() WHERE id = $4", [failure.message, failure.errorClass, failure.errorFingerprint, runId]);
+      await client.query("UPDATE tasks SET run_attempts = run_attempts + 1, last_error = $1 WHERE id = $2", [failure.message, taskId]);
+      await client.query("INSERT INTO task_checkpoints (task_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action, error_class, error_fingerprint) VALUES ($1, $2, $3, $4, '[]'::jsonb, '[]'::jsonb, $5, $6, $7, $8)", [taskId, agentId, runId, `Task 실행이 실패해 자동 재시도를 중단했습니다: ${failure.message.slice(0, 2_000)}`, JSON.stringify(["task_run_failed"]), "오류를 재현하고 업무·환경·rollback 계획을 갱신한 뒤 운영자가 재개하십시오.", failure.errorClass, failure.errorFingerprint]);
+      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.failed', $3)", [COMPANY_ID, agentId, JSON.stringify(redactValue({ runId, error: failure.message.slice(0, 1_000), errorClass: failure.errorClass, errorFingerprint: failure.errorFingerprint }))]);
+    });
   }
 
   private async loadRuntimeContext(agent: AgentRow, executionAgent: AgentRow, work: TaskRow, checkpointKind: "task" | "issue", checkpointId: string): Promise<{ runtime: LlmRuntime; prompt: string; wiki: WikiContext[]; skills: unknown[] }> {

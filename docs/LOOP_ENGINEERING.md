@@ -141,7 +141,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 
 권장 초기값은 작은 코드 Issue 기준 최대 8회 반복, 연속 실패 3회, 동일 오류 2회, 총 60분이다. 이는 기본값이지 보편적 정답이 아니다. 업무 크기와 verifier 비용에 따라 사람이 승인해 조정한다.
 
-현재 기계적으로 중단하는 조건은 계약/Agent 예산 상한, 계약 누락·무결성 실패, 도구 불일치, 고위험, 외부 action 예산, Codex·command verifier·workspace file verifier가 필요할 때 runner URL/token 부재 또는 인증된 health의 `ready`/capability 부재다. 마지막 조건은 `isolated_runner_unavailable` checkpoint를 남기며 heartbeat run·lease·비용 예약 전에 차단한다. Runtime/Reviewer 오류도 Issue를 `blocked`로 전환한다. 동일 오류 fingerprint, 두 checkpoint의 무진전, scope 위반 실제 탐지, verifier 모순 분류는 P1에서 별도 측정과 stop reason으로 구현해야 한다.
+현재 기계적으로 중단하는 조건은 계약/Agent 예산 상한, 계약 누락·무결성 실패, 도구 불일치, 고위험, 외부 action 예산, Codex·command verifier·workspace file verifier가 필요할 때 runner URL/token 부재 또는 인증된 health의 `ready`/capability 부재다. 마지막 조건은 `isolated_runner_unavailable` checkpoint를 남기며 heartbeat run·lease·비용 예약 전에 차단한다. Runtime/Reviewer 오류도 Issue를 `blocked`로 전환한다. failed run은 redaction 뒤 class·source·정규화한 message의 `errorFingerprint`를 run/checkpoint/activity에 함께 기록해 동일 구조 오류를 운영자가 판정할 수 있다. 자동 backoff·재개와 두 checkpoint의 무진전, scope 위반 실제 탐지, verifier 모순 분류는 여전히 P1 후속이다.
 
 ## 7. 실패 분류와 재시도
 
