@@ -26,7 +26,7 @@ export async function applyMigrations(
     await markInitialMigrationWhenSchemaAlreadyExists(client);
 
     const applied: string[] = [];
-    for (const name of (await readdir(directory)).filter((file) => file.endsWith(".sql")).sort()) {
+    for (const name of await listMigrationNames(directory)) {
       const alreadyApplied = await client.query("SELECT 1 FROM schema_migrations WHERE name = $1", [name]);
       if (alreadyApplied.rowCount) continue;
 
@@ -48,6 +48,10 @@ export async function applyMigrations(
     if (lockHeld) await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]);
     client.release();
   }
+}
+
+export async function listMigrationNames(directory = migrationsDirectory): Promise<string[]> {
+  return (await readdir(directory)).filter((file) => file.endsWith(".sql")).sort();
 }
 
 async function ensureMigrationTable(client: pg.PoolClient): Promise<void> {

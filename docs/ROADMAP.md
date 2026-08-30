@@ -29,6 +29,23 @@
 - 다른 company 자원 ID가 application-level과 DB-level 모두에서 접근 불가하다.
 - Worker와 API가 서로 다른 최소 권한 DB/service identity를 사용한다.
 
+### API deployment readiness — 부분 구현
+
+- 공개 `/api/health`는 최소 DB 연결을, 공개 `/api/ready`는 API migration 집합·usable 인증 주체·expected/build revision 일치를 구분해 판정한다. `bootstrap`과 `preprovisioned` startup mode는 명시적으로 분리되며 Docker target image에는 build revision OCI label이 기록된다.
+- Compose API healthcheck는 `/api/ready`를 사용하고, `npm run test:e2e:compose-ready` 및 GitHub Actions는 고유 Compose stack에서 API/Web readiness, revision label, Worker process smoke를 검증한다.
+- API ready는 Worker scheduler/lease recovery, Runtime credential·egress, runner health/profile, candidate provider/writer를 포함하지 않는다. Worker durable readiness/healthcheck는 여전히 미구현이다.
+
+추가 구현:
+
+- deployment controller의 immutable revision/attestation 검증과 release promotion 정책
+- `schema_migrations`에 적용 migration SHA-256을 저장하고 artifact manifest와 대조해, 금지된 기존 migration 본문 변경을 ready `503`으로 검출
+- Worker durable readiness, run/lease recovery 상태와 runner preflight를 별도 운영 신호로 노출
+
+완료 기준:
+
+- revision mismatch·migration 파일명 drift·usable 인증 부재가 API ready `503`과 기계 판정 가능한 사유로 재현되고, P1 checksum 도입 뒤에는 적용 SQL 본문 drift도 같은 방식으로 재현된다.
+- API ready와 Worker/runner operational readiness가 별도 signal과 장애 대응 절차로 검증된다.
+
 ### 루프 제어 plane — 부분 구현
 
 현재 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, timeout, 예산 예약이 구현되어 있다.

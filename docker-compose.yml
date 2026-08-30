@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: r2studio
       POSTGRES_DB: r2studio
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${R2STUDIO_POSTGRES_PORT-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./db/migrations/001_initial.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
@@ -20,22 +20,36 @@ services:
     build:
       context: .
       target: api
+      args:
+        R2STUDIO_BUILD_REVISION: ${R2STUDIO_BUILD_REVISION:-development-unverified}
     environment:
       DATABASE_URL: postgresql://r2studio:r2studio@postgres:5432/r2studio
       PORT: 3001
+      # 기본은 bootstrap이지만, 이미 활성 인증 주체를 공급한 배포는 preprovisioned를
+      # 명시해 새 owner token을 만들지 않는다. 어느 mode든 runtime-config가 fail-closed한다.
+      R2STUDIO_AUTH_MODE: ${R2STUDIO_AUTH_MODE:-bootstrap}
       R2STUDIO_BOOTSTRAP_TOKEN: ${R2STUDIO_BOOTSTRAP_TOKEN:-}
       R2STUDIO_BOOTSTRAP_COMPANY_ID: ${R2STUDIO_BOOTSTRAP_COMPANY_ID:-}
       R2STUDIO_BOOTSTRAP_SUBJECT: ${R2STUDIO_BOOTSTRAP_SUBJECT:-local-owner}
       R2STUDIO_BOOTSTRAP_DISPLAY_NAME: ${R2STUDIO_BOOTSTRAP_DISPLAY_NAME:-Local Owner}
+      R2STUDIO_EXPECTED_BUILD_REVISION: ${R2STUDIO_EXPECTED_BUILD_REVISION:-${R2STUDIO_BUILD_REVISION:-development-unverified}}
       R2STUDIO_WORKSPACE_ROOTS_JSON: '${R2STUDIO_WORKSPACE_ROOTS_JSON:-{"agents":"/app/runtime/agents","projects":"/app/runtime/projects"}}'
-    ports: ["127.0.0.1:3001:3001"]
+    ports: ["127.0.0.1:${R2STUDIO_API_PORT-3001}:3001"]
     depends_on:
       postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "node -e 'fetch(\"http://127.0.0.1:3001/api/ready\").then((response) => process.exit(response.status === 200 ? 0 : 1)).catch(() => process.exit(1))'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
     restart: unless-stopped
   worker:
     build:
       context: .
       target: worker
+      args:
+        R2STUDIO_BUILD_REVISION: ${R2STUDIO_BUILD_REVISION:-development-unverified}
     environment:
       DATABASE_URL: postgresql://r2studio:r2studio@postgres:5432/r2studio
       WORKER_TICK_MS: 30000
@@ -65,6 +79,8 @@ services:
     build:
       context: .
       target: runner
+      args:
+        R2STUDIO_BUILD_REVISION: ${R2STUDIO_BUILD_REVISION:-development-unverified}
     environment:
       R2STUDIO_RUNNER_PORT: 3002
       R2STUDIO_RUNNER_TOKEN: ${R2STUDIO_RUNNER_TOKEN:-}
@@ -109,6 +125,8 @@ services:
     build:
       context: .
       target: runner-job
+      args:
+        R2STUDIO_BUILD_REVISION: ${R2STUDIO_BUILD_REVISION:-development-unverified}
     # runner와 동일한 immutable reference를 보게 해, test/CI의 고유 image tag와
     # 운영 deployment의 reviewed image@sha256 override가 서로 어긋나지 않게 한다.
     image: ${R2STUDIO_RUNNER_JOB_IMAGE:-r2studio-runner-job:latest}
@@ -125,6 +143,8 @@ services:
     build:
       context: .
       target: runner-stage
+      args:
+        R2STUDIO_BUILD_REVISION: ${R2STUDIO_BUILD_REVISION:-development-unverified}
     environment:
       R2STUDIO_RUNNER_STAGE_AGENT_SOURCE: /source/agents
       R2STUDIO_RUNNER_STAGE_PROJECT_SOURCE: /source/project
@@ -166,10 +186,13 @@ services:
     build:
       context: .
       target: web
+      args:
+        R2STUDIO_BUILD_REVISION: ${R2STUDIO_BUILD_REVISION:-development-unverified}
     environment:
       API_PROXY_TARGET: http://api:3001
-    ports: ["127.0.0.1:${R2STUDIO_WEB_PORT:-5174}:5173"]
-    depends_on: [api]
+    ports: ["127.0.0.1:${R2STUDIO_WEB_PORT-5174}:5173"]
+    depends_on:
+      api: { condition: service_healthy }
     restart: unless-stopped
 volumes:
   postgres_data:

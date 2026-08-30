@@ -1,25 +1,21 @@
 import { createApp } from "./app.js";
-import { ensureBootstrapAccessToken } from "./auth.js";
+import { ensureBootstrapAccessToken, hashAccessToken } from "./auth.js";
 import { createPool } from "./db.js";
+import { listMigrationNames } from "./migrate.js";
+import { loadApiStartupConfig } from "./runtime-config.js";
 
 const port = Number(process.env.PORT ?? 3001);
+const startupConfig = loadApiStartupConfig(process.env);
+const expectedMigrationNames = await listMigrationNames();
 const pool = createPool();
-const bootstrapToken = process.env.R2STUDIO_BOOTSTRAP_TOKEN;
-if (bootstrapToken) {
-  const bootstrapCompanyId = process.env.R2STUDIO_BOOTSTRAP_COMPANY_ID;
-  await ensureBootstrapAccessToken(pool, {
-    token: bootstrapToken,
-    principalSubject: process.env.R2STUDIO_BOOTSTRAP_SUBJECT ?? "local-owner",
-    displayName: process.env.R2STUDIO_BOOTSTRAP_DISPLAY_NAME ?? "Local Owner",
-    kind: "human",
-    role: "owner",
-    tokenLabel: "bootstrap",
-    ...(bootstrapCompanyId ? { companyId: bootstrapCompanyId } : {})
-  });
-} else {
-  console.warn("R2STUDIO_BOOTSTRAP_TOKEN이 없어 API 인증 주체를 생성하지 않았습니다.");
-}
-const app = createApp(pool);
+if (startupConfig.bootstrapAccessToken) await ensureBootstrapAccessToken(pool, startupConfig.bootstrapAccessToken);
+const app = createApp(pool, {
+  readiness: {
+    runtime: startupConfig.runtime,
+    expectedMigrationNames,
+    ...(startupConfig.bootstrapAccessToken ? { bootstrapTokenHash: hashAccessToken(startupConfig.bootstrapAccessToken.token) } : {})
+  }
+});
 const server = app.listen(port, () => console.log(`R2Studio API listening on :${port}`));
 
 async function stop(): Promise<void> {

@@ -51,17 +51,24 @@ jobs:
 
       - name: Validate Compose
         run: |
-          docker compose config --quiet
-          docker compose --profile runner config --quiet
+          R2STUDIO_AUTH_MODE=bootstrap R2STUDIO_BOOTSTRAP_TOKEN=compose-config-token R2STUDIO_BUILD_REVISION=ci-config R2STUDIO_EXPECTED_BUILD_REVISION=ci-config docker compose config --quiet
+          R2STUDIO_AUTH_MODE=bootstrap R2STUDIO_BOOTSTRAP_TOKEN=compose-config-token R2STUDIO_BUILD_REVISION=ci-config R2STUDIO_EXPECTED_BUILD_REVISION=ci-config docker compose --profile runner config --quiet
+          R2STUDIO_AUTH_MODE=preprovisioned R2STUDIO_BOOTSTRAP_TOKEN='' R2STUDIO_BUILD_REVISION=ci-config R2STUDIO_EXPECTED_BUILD_REVISION=ci-config docker compose config --format json | jq -e '.services.api.environment.R2STUDIO_AUTH_MODE == "preprovisioned"' >/dev/null
 
       - name: Actual Docker runner E2E
         run: npm run test:e2e:runner
+
+      - name: Actual Compose readiness E2E
+        run: npm run test:e2e:compose-ready
 
       - name: PostgreSQL/API integration
         env:
           DATABASE_URL: postgresql://r2studio:r2studio@127.0.0.1:5432/r2studio
           R2STUDIO_API_URL: http://127.0.0.1:3001
           PORT: "3001"
+          R2STUDIO_AUTH_MODE: preprovisioned
+          R2STUDIO_BUILD_REVISION: ci-host-api
+          R2STUDIO_EXPECTED_BUILD_REVISION: ci-host-api
         run: |
           set -euo pipefail
           npm run db:migrate
@@ -91,6 +98,14 @@ jobs:
         with:
           name: runner-e2e-diagnostics
           path: .r2studio/runner-e2e
+          if-no-files-found: ignore
+
+      - name: Upload Compose readiness E2E diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compose-readiness-e2e-diagnostics
+          path: .r2studio/compose-readiness-e2e
           if-no-files-found: ignore
 
       - name: Upload API integration diagnostics

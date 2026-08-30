@@ -393,6 +393,33 @@ test("execution contract delivery mode migration은 기존 snapshot digest를 �
   }
 });
 
+test("API readiness는 공개 liveness와 달리 migration·인증·build revision을 함께 확인한다", { skip: integrationSkip }, async () => {
+  const health = await fetch(`${apiBase}/api/health`);
+  assert.equal(health.status, 200);
+
+  const readiness = await fetch(`${apiBase}/api/ready`);
+  assert.equal(readiness.status, 200);
+  const body = await readiness.json() as {
+    ready: boolean;
+    authMode: string;
+    buildRevision: string;
+    expectedBuildRevision: string | null;
+    authUsable: boolean;
+    migration: { missing: string[]; unexpected: string[] };
+    reasons: string[];
+  };
+  assert.equal(body.ready, true);
+  assert.equal(body.authMode, "preprovisioned");
+  assert.notEqual(body.buildRevision, "development-unverified");
+  assert.equal(body.expectedBuildRevision, body.buildRevision);
+  if (process.env.R2STUDIO_BUILD_REVISION) assert.equal(body.buildRevision, process.env.R2STUDIO_BUILD_REVISION);
+  if (process.env.R2STUDIO_EXPECTED_BUILD_REVISION) assert.equal(body.expectedBuildRevision, process.env.R2STUDIO_EXPECTED_BUILD_REVISION);
+  assert.equal(body.authUsable, true);
+  assert.deepEqual(body.migration.missing, []);
+  assert.deepEqual(body.migration.unexpected, []);
+  assert.deepEqual(body.reasons, []);
+});
+
 test("보호 API는 Bearer token이 없으면 401, viewer mutation이면 403을 반환하고 세션 역할을 노출한다", { skip: integrationSkip }, async () => {
   const unauthenticated = await fetch(`${apiBase}/api/goals`, {
     method: "POST",

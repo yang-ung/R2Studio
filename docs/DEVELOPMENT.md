@@ -14,6 +14,13 @@
 cp .env.example .env
 docker compose up -d postgres
 npm ci
+set -a
+. ./.env
+set +a
+export R2STUDIO_AUTH_MODE=bootstrap
+export R2STUDIO_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
+export R2STUDIO_BUILD_REVISION=local-dev
+export R2STUDIO_EXPECTED_BUILD_REVISION=local-dev
 npm run db:migrate
 npm run dev
 ```
@@ -38,6 +45,7 @@ npm test
 npm run build
 docker compose config --quiet
 npm run test:e2e:runner
+npm run test:e2e:compose-ready
 ```
 
 DB/API 변경:
@@ -64,13 +72,15 @@ npm run test:integration
 - `test/docker-job-executor.test.ts`: disposable Docker verifier payload·batch-stable Docker image ID·빈 entrypoint/image-owned watchdog command·selected generation subpath, inspect invariant drift, sandbox 오류/cleanup fail-closed, graceful shutdown 중 in-flight settle 대기
 - `test/runner-workspace-stage.test.ts`: credential·생성물 exclusion, symbolic link 거부, executable bit fingerprint, atomic generation publish/current pointer, 이전 generation 보존, snapshot entry·byte·deadline/취소 초과 시 pointer·publishing cleanup 보존, UDS probe·absolute deadline·bounded queue·idle shutdown
 - `test/candidate-receipt.test.ts`: sealed candidate receipt의 current parent/binding 재확인과 foreign·tamper fail-closed
+- `test/runtime-config.test.ts`: API bootstrap/preprovisioned startup mode와 build revision 입력 fail-closed
+- `test/readiness.test.ts`: API migration·usable 인증·expected/build revision readiness 및 503 사유
 - `test/integration.test.ts`: 실제 PostgreSQL/API/Builder/Reviewer stage·candidate exact target/image provenance pin 흐름, criterion/실행 계약 revision, legacy in-review fail-closed, CAS·checkout lease 충돌, 계약 preflight fail-closed, evidence gate
 
 통합 테스트의 skip은 성공으로 간주하지 않는다. DB 또는 API를 변경했다면 의존 서비스를 기동해 반드시 실행한다.
 
-`test/docker-job-executor.test.ts`의 Docker Engine 호출은 contract double로 격리한다. `npm run test:e2e:runner`는 이를 보완하는 실제 Engine gate다. 고유 Compose project·stage volume·job image·supervisor ID와 임시 candidate를 만들고, actual `npm.test.v1` batch의 baseline receipt, runner/anchor/sandbox image binding, 실행 중 job inspect, artifact-only request의 control-profile FAIL, own orphan 회수와 같은 volume·다른 supervisor ID 및 scope-version 없는 legacy orphan 보존, 종료 후 container·volume·image 정리를 확인한다. Docker daemon/API v1.46/seccomp가 없으면 skip하지 않고 실패한다. 사용자 Compose project·volume·workspace를 재사용하거나 삭제하지 않는다.
+`test/docker-job-executor.test.ts`의 Docker Engine 호출은 contract double로 격리한다. `npm run test:e2e:runner`는 이를 보완하는 실제 Engine gate다. 고유 Compose project·stage volume·job image·supervisor ID와 임시 candidate를 만들고, runner/runner-stage/runner-job OCI revision label, actual `npm.test.v1` batch의 baseline receipt, runner/anchor/sandbox image binding, 실행 중 job inspect, artifact-only request의 control-profile FAIL, own orphan 회수와 같은 volume·다른 supervisor ID 및 scope-version 없는 legacy orphan 보존, 종료 후 container·volume·image 정리를 확인한다. Docker daemon/API v1.46/seccomp가 없으면 skip하지 않고 실패한다. 사용자 Compose project·volume·workspace를 재사용하거나 삭제하지 않는다.
 
-GitHub Actions의 `quality-and-runner-e2e` job은 `typecheck`, unit test, build, Compose config와 이 E2E를 필수 실행하며, 실패 시 `.r2studio/runner-e2e`의 Compose log·inspect artifact를 업로드한다. 같은 job은 격리 PostgreSQL service에서 `npm run db:migrate`, `npm run db:seed`, API health probe, `npm run test:integration`을 skip 0으로 실행하고 실패 시 API log를 업로드한다. 로컬 DB/API 변경도 개발자가 같은 integration command를 실행해야 한다.
+GitHub Actions의 `quality-and-runner-e2e` job은 `typecheck`, unit test, build, Compose config, `npm run test:e2e:runner`, `npm run test:e2e:compose-ready`를 필수 실행하며, 실패 시 runner E2E의 `.r2studio/runner-e2e`와 readiness E2E의 `.r2studio/compose-readiness-e2e` Compose log·inspect artifact를 각각 업로드한다. readiness E2E는 고유 Compose stack에서 bootstrap API의 `/api/health`·`/api/ready`, Web proxy, API/Worker/Web revision label과 Worker process smoke를 검사한다. 이는 Worker scheduler·runner readiness를 API ready에 포함시키지 않는다. 같은 job은 격리 PostgreSQL service에서 `R2STUDIO_AUTH_MODE=preprovisioned` API를 `npm run db:migrate` → `npm run db:seed` → health probe → `npm run test:integration` 순으로 skip 0 실행하고, integration test가 `/api/ready`를 확인한다. 실패 시 API log를 업로드한다. 로컬 DB/API 변경도 개발자가 같은 integration command를 실행해야 한다.
 
 ## 문서 동기화 규칙
 

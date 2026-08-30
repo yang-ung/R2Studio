@@ -46,6 +46,7 @@ interface E2eStack {
   candidateRoot: string;
   candidateProject: string;
   agentsRoot: string;
+  buildRevision: string;
   emptyEnvFile: string;
   projectName: string;
   jobImage: string;
@@ -291,6 +292,7 @@ async function createStack(kind: CandidateKind): Promise<E2eStack> {
 
   const nonce = randomBytes(8).toString("hex");
   const projectName = `r2e2e${nonce}`;
+  const buildRevision = `runner-e2e-${nonce}`;
   const jobImage = `r2studio-runner-e2e:${nonce}`;
   const stageVolumeName = `r2studio_e2e_stage_${nonce}`;
   const candidateVolumeName = `r2studio_e2e_candidate_${nonce}`;
@@ -303,6 +305,7 @@ async function createStack(kind: CandidateKind): Promise<E2eStack> {
     candidateRoot,
     candidateProject,
     agentsRoot,
+    buildRevision,
     emptyEnvFile,
     projectName,
     jobImage,
@@ -311,6 +314,7 @@ async function createStack(kind: CandidateKind): Promise<E2eStack> {
     supervisorId,
     token,
     environment: composeEnvironment({
+      R2STUDIO_BUILD_REVISION: buildRevision,
       R2STUDIO_RUNNER_TOKEN: token,
       R2STUDIO_RUNNER_JOB_IMAGE: jobImage,
       R2STUDIO_RUNNER_STAGE_VOLUME_NAME: stageVolumeName,
@@ -576,11 +580,17 @@ async function assertJobImageWiring(stack: E2eStack): Promise<string> {
   if (typeof imageId !== "string" || !/^sha256:[a-f0-9]{64}$/u.test(imageId)) throw new Error("E2E job image ID가 SHA-256 Docker image ID가 아닙니다.");
   const tags = imageRecord.RepoTags;
   assert.ok(Array.isArray(tags) && tags.includes(stack.jobImage), "E2E job image tag가 resolved image에 연결되어야 합니다.");
+  await assertImageRevisionLabel(stack, imageId, "runner-job-image");
 
   const anchor = await inspectComposeService(stack, "runner-job-image");
   assert.equal(anchor.Image, imageId, "runner-job-image anchor가 E2E job image ID를 사용해야 합니다.");
 
   const runner = await inspectComposeService(stack, "runner");
+  if (typeof runner.Image !== "string") throw new Error("runner image ID를 읽지 못했습니다.");
+  await assertImageRevisionLabel(stack, runner.Image, "runner");
+  const stage = await inspectComposeService(stack, "runner-stage");
+  if (typeof stage.Image !== "string") throw new Error("runner-stage image ID를 읽지 못했습니다.");
+  await assertImageRevisionLabel(stack, stage.Image, "runner-stage");
   const runnerConfig = asRecord(runner.Config, "runner Config");
   const runnerEnvironment = runnerConfig.Env;
   assert.ok(Array.isArray(runnerEnvironment), "runner Config.Env가 배열이어야 합니다.");
@@ -590,6 +600,16 @@ async function assertJobImageWiring(stack: E2eStack): Promise<string> {
   assert.ok(runnerEnvironment.includes("R2STUDIO_RUNNER_CANDIDATE_ROOT=/runner-candidates"), "runner가 candidate root를 받아야 합니다.");
   assertRunnerCandidateMount(runner, stack.candidateVolumeName);
   return imageId;
+}
+
+async function assertImageRevisionLabel(stack: E2eStack, image: string, name: string): Promise<void> {
+  const result = await runRequired("docker", ["image", "inspect", "--format", "{{ index .Config.Labels \"org.opencontainers.image.revision\" }}", image], {
+    cwd: projectRoot,
+    env: stack.environment,
+    label: `${name} OCI revision label inspect`,
+    timeoutMs: 20_000
+  });
+  assert.equal(result.stdout.trim(), stack.buildRevision, `${name} image는 E2E revision label을 가져야 합니다.`);
 }
 
 /** P0-4b.1은 image-owned fixture가 만든 sealed pin을 candidate-only verifier target으로 재사용한다. 외부 Codex/provider capability는 열지 않는다. */
@@ -665,7 +685,7 @@ function assertRunnerCandidateMount(runner: DockerInspect, candidateVolumeName: 
   assert.equal(stageMount.RW, false, "runner stage mount는 candidate writer에게 writable하면 안 됩니다.");
 }
 
-async function inspectComposeService(stack: E2eStack, service: "runner" | "runner-job-image"): Promise<DockerInspect> {
+async function inspectComposeService(stack: E2eStack, service: "runner" | "runner-job-image" | "runner-stage"): Promise<DockerInspect> {
   const serviceIds = await runCompose(stack, ["ps", "-q", "--all", service], `${service} container ID 조회`, 20_000);
   const ids = serviceIds.stdout.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean);
   assert.equal(ids.length, 1, `${service} container가 정확히 하나여야 합니다.`);

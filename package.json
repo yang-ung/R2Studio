@@ -17,6 +17,7 @@
     "build": "vite build --config web/vite.config.ts",
     "test": "tsx --test test/*.test.ts",
     "test:e2e:runner": "tsx scripts/runner-compose-e2e.ts",
+    "test:e2e:compose-ready": "tsx scripts/compose-readiness-e2e.ts",
     "test:integration": "R2STUDIO_API_URL=${R2STUDIO_API_URL:-http://127.0.0.1:3001} DATABASE_URL=${DATABASE_URL:-postgresql://r2studio:r2studio@127.0.0.1:5432/r2studio} tsx --test test/integration.test.ts"
   },
   "devDependencies": {

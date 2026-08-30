@@ -1,5 +1,10 @@
+ARG R2STUDIO_BUILD_REVISION=development-unverified
+
 FROM node:25-alpine AS base
 WORKDIR /app
+ARG R2STUDIO_BUILD_REVISION
+LABEL org.opencontainers.image.revision=$R2STUDIO_BUILD_REVISION
+ENV R2STUDIO_BUILD_REVISION=$R2STUDIO_BUILD_REVISION
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
@@ -14,6 +19,9 @@ CMD ["sh", "-c", "npm run db:migrate && exec npm run worker"]
 
 FROM node:25-alpine AS runner-base
 WORKDIR /app
+ARG R2STUDIO_BUILD_REVISION
+LABEL org.opencontainers.image.revision=$R2STUDIO_BUILD_REVISION
+ENV R2STUDIO_BUILD_REVISION=$R2STUDIO_BUILD_REVISION
 COPY package.json package-lock.json ./
 # runner image를 만드는 control-plane build에서도 repository lifecycle script를 실행하지
 # 않는다. 실제 운영에서는 이 build context 자체를 untrusted workspace와 분리한 reviewed
@@ -34,6 +42,10 @@ CMD ["/usr/local/bin/node", "--import", "/app/node_modules/tsx/dist/loader.mjs",
 
 FROM node:25-alpine AS runner-job
 WORKDIR /app
+ARG R2STUDIO_BUILD_REVISION
+LABEL org.opencontainers.image.revision=$R2STUDIO_BUILD_REVISION
+# verifier job은 closed-set 실행 환경을 유지한다. revision은 OCI label로만 증명하고
+# untrusted sandbox에 새 control-plane 환경변수를 전달하지 않는다.
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts \
   && addgroup -S -g 10002 r2job \

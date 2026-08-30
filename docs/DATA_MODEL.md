@@ -113,7 +113,7 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 
 ## 마이그레이션
 
-`src/server/migrate.ts`는 파일명을 정렬해 한 번씩 적용하고 `schema_migrations`에 기록한다. migration runner는 하나의 `PoolClient`에서 session advisory lock을 획득하고, 각 파일의 `BEGIN`/SQL/기록/`COMMIT`을 같은 연결에서 수행한 뒤 lock을 해제한다. 따라서 API와 Worker가 동시에 시작해도 migration 적용은 직렬화되고 파일 단위 transaction은 원자적으로 처리된다.
+`src/server/migrate.ts`는 파일명을 정렬해 한 번씩 적용하고 현재는 이름만 `schema_migrations`에 기록한다. migration runner는 하나의 `PoolClient`에서 session advisory lock을 획득하고, 각 파일의 `BEGIN`/SQL/기록/`COMMIT`을 같은 연결에서 수행한 뒤 lock을 해제한다. 따라서 API와 Worker가 동시에 시작해도 migration 적용은 직렬화되고 파일 단위 transaction은 원자적으로 처리된다. 적용 migration 본문은 변경 금지 정책으로만 보호되며, SHA-256 저장·artifact 대조는 P1이다.
 
 새 마이그레이션 규칙:
 

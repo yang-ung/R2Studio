@@ -34,11 +34,11 @@ generation workspace
 
 ### API principal과 권한
 
-- `/api/health`를 제외한 API는 `Authorization: Bearer <opaque-token>`을 요구한다.
+- `/api/health`, `/api/ready`만 인증 없이 호출할 수 있다. `/api/health`는 최소 DB 연결만 확인하고, `/api/ready`는 API migration 집합·usable 인증 주체·expected/build revision만 판정한다. `/api/ready=200`은 Worker scheduler, Runtime credential/egress, runner health/profile, candidate provider/writer 준비 상태를 뜻하지 않는다.
 - token 원문 대신 SHA-256 hash를 저장하고, 비활성 principal/membership, revoked token, 다중 membership의 모호한 company 선택을 fail-closed한다.
 - 활성 membership이 둘 이상인 principal은 `X-R2-Company-Id`를 명시해야 한다. 이 header는 하이픈 UUID 표기 하나만 받으며, 형식 오류는 token DB 조회 전에 `400`으로 끝난다.
 - `owner`, `operator`, `reviewer`, `approver`, `viewer` 역할을 endpoint에서 검사하고, human activity/audit에는 `actor_principal_id`를 기록한다.
-- API 시작 시 `R2STUDIO_BOOTSTRAP_TOKEN`으로 없는 local owner identity를 만들 수 있다. 기존 disabled principal/membership, revoked 또는 만료된 현재 bootstrap token은 재활성화하지 않고 API 시작을 fail-closed 한다. 활성 identity에서만 같은 bootstrap label의 이전 활성 token을 rotation 때 revoke한다.
+- API 시작은 `R2STUDIO_AUTH_MODE=bootstrap | preprovisioned`를 명시한다. `bootstrap`은 `R2STUDIO_BOOTSTRAP_TOKEN`으로 없는 local owner identity를 만들 수 있고, readiness는 바로 그 token hash의 active binding을 요구한다. `preprovisioned`는 bootstrap token 없이 미리 provision된 active token을 사용한다. 기존 disabled principal/membership, revoked 또는 만료된 현재 bootstrap token은 재활성화하지 않고 API 시작을 fail-closed 한다. 활성 identity에서만 같은 bootstrap label의 이전 활성 token을 rotation 때 revoke한다.
 
 이는 application-level 인증/인가다. 인증 주체가 DB 권한으로 분리되지 않았고, public token 발급·만료 관리 API, MFA, OIDC, service-to-service identity는 없다.
 

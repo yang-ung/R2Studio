@@ -11,6 +11,8 @@ import { IssueTransitionError, transitionIssue } from "./issue-state.js";
 import { criteriaFromInput, issueAcceptanceCriteriaInputSchema, listVerifierCatalog } from "../worker/verifiers.js";
 import { WorkspacePolicyError, loadWorkspaceRoots, validateWorkspaceReference, type WorkspaceReference } from "../worker/workspace-policy.js";
 import { redactText, redactValue } from "../shared/redaction.js";
+import { inspectApiReadiness, type ApiReadinessConfig } from "./readiness.js";
+import { unconfiguredApiRuntimeConfig } from "./runtime-config.js";
 
 const taskInput = z.object({
   title: z.string().min(3).max(180),
@@ -47,7 +49,12 @@ const goalStatusInput = z.object({ status: z.enum(["draft", "active", "paused", 
 const requestAuthStorage = new AsyncLocalStorage<AuthenticatedRequest>();
 type Queryable = pg.Pool | pg.PoolClient;
 
-export function createApp(pool: pg.Pool): express.Express {
+export interface CreateAppOptions {
+  readiness?: ApiReadinessConfig;
+}
+
+export function createApp(pool: pg.Pool, options: CreateAppOptions = {}): express.Express {
+  const readinessConfig = options.readiness ?? { runtime: unconfiguredApiRuntimeConfig(), expectedMigrationNames: [] };
   const app = express();
   app.use((request, response, next) => {
     const requestId = request.get("x-request-id");
@@ -70,6 +77,11 @@ export function createApp(pool: pg.Pool): express.Express {
   app.get("/api/health", async (_request, response) => {
     await pool.query("SELECT 1");
     response.json({ ok: true, now: new Date().toISOString() });
+  });
+
+  app.get("/api/ready", async (_request, response) => {
+    const readiness = await inspectApiReadiness(pool, readinessConfig);
+    response.status(readiness.ready ? 200 : 503).json(readiness);
   });
 
   app.use("/api", (request, _response, next) => {

@@ -17,7 +17,7 @@ R2Studio는 여러 LLM 직원을 지속적으로 실행하면서도 업무 상�
 | 컴포넌트 | 책임 | 구현 |
 |---|---|---|
 | Web | 운영 대시보드 | React/Vite. Bearer token·선택 회사 ID를 sessionStorage에서 읽어 API 요청에 넣고, Project/Agent logical workspace와 Agent 실행 profile을 사용해 Issue 계약 기본값을 만든다. |
-| API | Bearer principal 인증, company/role 검사, 입력 검증, 상태 전이, 조회, 승인 | Express/Zod, `src/server/` |
+| API | Bearer principal 인증, company/role 검사, 입력 검증, 상태 전이, 조회, 승인, API deployment readiness 판정 | Express/Zod, `src/server/` |
 | Worker | scheduler, checkout, prompt 구성, Runtime 호출, 결과 저장 | `src/worker/` |
 | Runtime | OpenAI Responses, Codex CLI, HTTP, deterministic adapter | `src/worker/runtime.ts` |
 | PostgreSQL | 상태, lock, migration, audit | `db/` |
@@ -48,6 +48,14 @@ raw source → network-none runner-stage → named generation volume (read-only)
 각 disposable runner-job은 stage volume, candidate volume, stable deployment supervisor ID에서 파생한 v3 scope label을 가진다. Compose 기본값은 project별 두 volume과 supervisor ID를 함께 분리하고, runner 재기동의 orphan recovery는 정확히 이 v3 scope가 같은 이전 job만 회수한다. custom volume 또는 Compose 밖 배포는 고유·안정적인 supervisor ID와 두 volume 이름을 명시해야 하며, 같은 ID의 runner는 동시에 하나만 활성화할 수 있다. v2 또는 scope-version 없는 legacy container는 자동 회수하지 않는다. 별도 candidate volume은 runner만 writable로 mount하며, P0-4a/4b.0 manager가 pinned stage generation을 copy-on-write candidate로 seal한다. P0-4b.1은 full sealed candidate pin을 재검사한 뒤 `candidates/<executionId>/workspace`만 verifier에 read-only로 전달한다. `candidate.v2.json`은 parent generation·scope·변경 digest뿐 아니라 Issue·heartbeat run·실행 계약 revision/digest binding을 content digest와 exact manifest pin에 함께 묶는다. P0-4b.2에서 Worker는 internal trusted receipt provider가 준 pin을 자체 binding 검증 뒤에만 evidence로 소비하고, DB/review source에는 exact target·candidate full provenance·batch-stable local verifier image ID를 저장한다. `candidate_required` 계약은 provider가 없으면 `candidate_receipt_provider_unavailable`으로 Runtime 전 checkout을 막고, completion receipt가 없으면 `candidate_receipt_missing`으로 current-stage fallback 없이 막는다. v1 `delivery_mode = NULL` snapshot은 기존 SHA를 보존한 채 API/UI에서 후보 요구 미기록으로 구분된다. 이 경계는 public receipt endpoint나 live writer, candidate diff/review bundle, source apply가 아니며 P0-4c 승인 전에는 `codex` capability도 없다. `scripts/runner-compose-e2e.ts`는 own orphan 회수, 같은 volume·다른 supervisor ID와 legacy sentinel 보존, batch-stable runner/anchor/sandbox job image binding, exact candidate subpath mount·fixture candidate manifest/binding·cleanup을 실제 Engine에서 검증하며 GitHub Actions gate에 포함된다.
 
 Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migration runner는 하나의 DB session에서 advisory lock과 파일 단위 transaction을 유지하므로 동시에 시작해도 한 프로세스씩 적용한다. Worker scheduler는 single-flight라 긴 heartbeat가 다음 interval과 겹치지 않으며, 유휴 PostgreSQL 연결 오류를 기록한 뒤 다음 tick에서 새 연결로 재시도한다. Compose는 Worker에 `init`, `unless-stopped` restart policy, 2분 stop grace를 준다. 이는 단일 process의 개발 복원력이며 durable queue·lease recovery·physical runner isolation은 아니다.
+
+### API liveness와 deployment readiness
+
+API는 시작 시 `R2STUDIO_AUTH_MODE`를 `bootstrap` 또는 `preprovisioned`로 명시적으로 해석한다. `bootstrap`은 bootstrap token으로 local owner를 만들 수 있고, `preprovisioned`는 bootstrap token 없이 이미 provision된 인증 주체만 사용한다. Docker build는 모든 target image의 OCI `org.opencontainers.image.revision` label에 `R2STUDIO_BUILD_REVISION`을 bake한다. API·Worker·Web·trusted runner/runner-stage에는 runtime 환경변수도 bake하지만, disposable `runner-job`은 closed-set sandbox 환경을 보존하기 위해 label만 사용한다.
+
+공개 `/api/health`는 최소 DB 연결만 확인한다. 공개 `/api/ready`는 현재 API artifact가 아는 migration 집합과 DB 적용 집합의 정확한 일치, usable API 인증 주체, 기대 revision과 baked revision의 일치, unverified revision이 아님을 함께 판정한다. API Compose healthcheck와 Web의 `depends_on`은 이 endpoint를 사용한다.
+
+`/api/ready=200`은 API data plane에만 대한 신호다. Worker는 PostgreSQL healthcheck만 기다려 기동하며 자체 durable readiness endpoint가 없고, runner는 기본 비활성 Compose profile의 별도 authenticated health/capability 경계다. 따라서 API ready는 Worker scheduler·lease recovery, Runtime credential/egress, runner, `candidate_required` provider/writer의 준비 상태를 포함하거나 보장하지 않는다.
 
 ## 업무 실행 흐름
 

@@ -5,12 +5,12 @@
 - Base URL: `/api`
 - 요청·응답: `application/json` (`204 No Content` 제외)
 - 요청 본문 제한: 256 KiB
-- 인증: `GET /health`를 제외한 모든 endpoint는 `Authorization: Bearer <opaque-token>`을 요구한다.
+- 인증: `GET /health`, `GET /ready`를 제외한 모든 endpoint는 `Authorization: Bearer <opaque-token>`을 요구한다.
 - 회사 범위: token의 활성 membership 하나를 사용한다. 활성 membership이 둘 이상이면 `X-R2-Company-Id: <uuid>`로 하나를 선택해야 한다. 이 header는 하이픈 UUID 표기 하나여야 하며 빈 값, 복수 값, 비 UUID 값은 token DB 조회 전에 거부한다.
 - 날짜: ISO 8601 UTC 문자열
 - ID: UUID. Issue 표시 식별자는 `R2-{number}` 형식이다.
 
-token 원문은 DB에 저장하지 않고 SHA-256 hash만 저장한다. `R2STUDIO_BOOTSTRAP_TOKEN`을 API 시작 시 제공하면 없는 local owner principal, membership, token만 만든다. 기존 principal/membership이 `disabled`이거나 현재 bootstrap token이 `revoked` 또는 만료되었으면 API는 이를 재활성화하지 않고 시작을 중단한다. 활성 bootstrap identity에서 token 값을 바꾸면 같은 label의 이전 **활성** token만 revoke한다. public token 발급·만료 관리 API와 OIDC는 아직 없다.
+token 원문은 DB에 저장하지 않고 SHA-256 hash만 저장한다. API 시작에는 `R2STUDIO_AUTH_MODE=bootstrap | preprovisioned`를 명시해야 한다. `bootstrap`은 유효한 `R2STUDIO_BOOTSTRAP_TOKEN`을 반드시 요구하고, 없는 local owner principal, membership, token만 만든다. 기존 principal/membership이 `disabled`이거나 현재 bootstrap token이 `revoked` 또는 만료되었으면 API는 이를 재활성화하지 않고 시작을 중단한다. 활성 bootstrap identity에서 token 값을 바꾸면 같은 label의 이전 **활성** token만 revoke한다. `preprovisioned`는 bootstrap token을 허용하지 않으며, 이미 provision된 active token·principal·membership을 사용한다. public token 발급·만료 관리 API와 OIDC는 아직 없다.
 
 `owner`는 모든 endpoint를 수행할 수 있다. `operator`는 Goal/Project/Issue/Task 변경, agent wake, Skill 제안을 수행할 수 있고, `reviewer`는 Issue review, `approver`는 Wiki·memory·Skill·Legacy Approval 결정을 수행한다. `viewer`는 역할 제한이 없는 조회만 수행한다. 모든 resource query는 선택된 company ID로 application level filter를 적용한다. PostgreSQL RLS/service role은 아직 없으므로, 직접 DB connection은 이 API의 company filter와 RBAC를 우회한다.
 
@@ -39,10 +39,35 @@ Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/members
 
 | Method | Path | 설명 |
 |---|---|---|
-| `GET` | `/health` | 인증 없이 DB 연결 상태와 서버 시각 확인 |
+| `GET` | `/health` | 인증 없이 최소 DB 연결과 서버 시각 확인 |
+| `GET` | `/ready` | 인증 없이 API migration·인증·release revision readiness 확인 |
 | `GET` | `/session` | 현재 Bearer token으로 확정된 principal, company, membership role 조회 |
 | `GET` | `/verifiers` | source-controlled verifier catalog 조회 |
 | `GET` | `/dashboard` | 회사, 직원, Task 집계, 기억 후보, 최근 실행 조회 |
+
+`GET /health`는 `SELECT 1`이 성공하면 `200`과 `{ "ok": true, "now": "..." }`를 반환한다. migration 집합, usable 인증 주체, build revision은 검사하지 않는다.
+
+`GET /ready`는 API process의 deployment readiness다. 현재 artifact가 아는 migration **파일명** 집합과 `schema_migrations`의 적용 파일명 집합이 정확히 같고, `bootstrap` mode에서는 현재 bootstrap token hash에, `preprovisioned` mode에서는 임의의 만료되지 않은 active token에 active principal과 active membership이 연결되며, `R2STUDIO_EXPECTED_BUILD_REVISION`이 있고 API runtime의 `R2STUDIO_BUILD_REVISION`과 같고 `development-unverified`가 아닐 때만 `200`을 반환한다. 적용 migration SQL 본문 SHA-256은 아직 저장·대조하지 않으므로 이미 적용된 파일의 본문 변경 검출은 P1이다. 그 외에는 같은 JSON 형태로 `503`을 반환한다.
+
+```json
+{
+  "ready": true,
+  "checkedAt": "2026-08-30T00:00:00.000Z",
+  "authMode": "bootstrap",
+  "buildRevision": "release-20260830",
+  "expectedBuildRevision": "release-20260830",
+  "migration": {
+    "expectedCount": 15,
+    "appliedCount": 15,
+    "missing": [],
+    "unexpected": []
+  },
+  "authUsable": true,
+  "reasons": []
+}
+```
+
+`reasons`에는 `migration_manifest_missing`, `migration_state_unavailable`, `migration_missing`, `migration_unexpected`, `bootstrap_token_binding_missing`, `authentication_state_unavailable`, `authentication_unusable`, `build_revision_expected_missing`, `build_revision_mismatch`, `build_revision_unverified`가 들어갈 수 있다. `ready`는 Worker scheduler·lease recovery, Runtime credential/egress, `runner`의 authenticated `/v1/health`, runner profile, candidate provider/writer의 가용성을 검사하거나 포함하지 않는다. 이 항목들은 Worker 및 runner의 별도 preflight 경계다.
 
 `GET /session` 응답은 token 원문이나 token hash를 포함하지 않는다.
 

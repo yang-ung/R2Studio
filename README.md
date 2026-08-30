@@ -49,12 +49,19 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 ```bash
 cp .env.example .env
 export R2STUDIO_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
+export R2STUDIO_BUILD_REVISION="local-$(git rev-parse --short HEAD)"
+export R2STUDIO_EXPECTED_BUILD_REVISION="$R2STUDIO_BUILD_REVISION"
 docker compose up --build
 ```
 
 - 대시보드: `http://127.0.0.1:5174` (`R2STUDIO_WEB_PORT`로 변경 가능)
 - API 요청: `Authorization: Bearer $R2STUDIO_BOOTSTRAP_TOKEN`
-- API 상태: `http://127.0.0.1:3001/api/health`
+- API liveness: `http://127.0.0.1:3001/api/health`
+- API deployment readiness: `http://127.0.0.1:3001/api/ready`
+
+Compose는 `R2STUDIO_AUTH_MODE`가 없을 때 `bootstrap` mode로 기동하므로 이 경우 유효한 `R2STUDIO_BOOTSTRAP_TOKEN`이 필수다. 이미 active 인증 주체를 provision한 배포는 `R2STUDIO_AUTH_MODE=preprovisioned`으로 override하고 bootstrap token을 비워야 한다. `R2STUDIO_BUILD_REVISION`은 이미지에 bake되고 OCI `org.opencontainers.image.revision` label에도 기록되며, `R2STUDIO_EXPECTED_BUILD_REVISION`은 API가 받아야 할 release revision이다. `development-unverified` 또는 두 revision의 불일치는 `/api/ready`를 `503`으로 남긴다. `200`인 `/api/ready`는 API의 migration·인증·revision 조건만 뜻하며 Worker scheduler, Runtime, runner profile 또는 live candidate provider의 준비 상태는 뜻하지 않는다.
+
+`R2STUDIO_POSTGRES_PORT`, `R2STUDIO_API_PORT`, `R2STUDIO_WEB_PORT`를 unset하면 각각 `5432`, `3001`, `5174`의 loopback port를 유지한다. 변수를 명시적으로 빈 값으로 두면 Docker가 임시 host port를 배정하므로 병렬 E2E/일회성 stack에 쓸 수 있지만, 위의 고정 URL은 더 이상 유효하지 않다. 이 경우 `docker compose port postgres 5432`, `docker compose port api 3001`, `docker compose port web 5173`로 실제 port를 확인한다.
 
 ```bash
 curl --fail \
@@ -86,7 +93,13 @@ stage는 자동 동기화되지 않는다. `runner-stage`는 시작 때 새 sani
 cp .env.example .env
 docker compose up -d postgres
 npm ci
+set -a
+. ./.env
+set +a
+export R2STUDIO_AUTH_MODE=bootstrap
 export R2STUDIO_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
+export R2STUDIO_BUILD_REVISION=local-dev
+export R2STUDIO_EXPECTED_BUILD_REVISION=local-dev
 npm run db:migrate
 npm run dev
 ```
@@ -101,6 +114,7 @@ npm test
 npm run build
 docker compose config --quiet
 npm run test:e2e:runner
+npm run test:e2e:compose-ready
 ```
 
 PostgreSQL과 API를 실행한 상태에서는 다음 통합 검증을 추가한다.
@@ -109,7 +123,7 @@ PostgreSQL과 API를 실행한 상태에서는 다음 통합 검증을 추가한
 npm run test:integration
 ```
 
-`test:e2e:runner`는 고유 Compose project·stage/candidate volume·job image·supervisor ID와 임시 candidate source를 만들고 실제 `verification_batch`, batch 시작에 고정한 runner/anchor/sandbox local image ID binding, 실행 중 Docker inspect, artifact-only baseline 실패, full sealed candidate pin의 exact `candidates/<executionId>/workspace` read-only mount, 같은 v3 scope에서 own orphan 회수, 다른 supervisor ID와 scope-version 없는 legacy orphan sentinel 보존, cleanup을 검증한다. GitHub Actions는 별도 PostgreSQL service와 API를 기동해 `db:migrate`, `db:seed`, `npm run test:integration`도 skip 없이 실행한다. Docker daemon 부재는 skip이 아니라 실패다. 이 경계는 same-repository image build의 `self_hosted_untrusted` provenance 한계를 해소하지는 않는다.
+`test:e2e:runner`는 고유 Compose project·stage/candidate volume·job image·supervisor ID와 임시 candidate source를 만들고 실제 `verification_batch`, runner/runner-stage/runner-job OCI revision label과 batch 시작에 고정한 runner/anchor/sandbox local image ID binding, 실행 중 Docker inspect, artifact-only baseline 실패, full sealed candidate pin의 exact `candidates/<executionId>/workspace` read-only mount, 같은 v3 scope에서 own orphan 회수, 다른 supervisor ID와 scope-version 없는 legacy orphan sentinel 보존, cleanup을 검증한다. `test:e2e:compose-ready`는 별도 Compose project에서 PostgreSQL·API·Worker·Web을 빌드해 bootstrap 인증, `/api/health`와 `/api/ready`, Web proxy, API/Worker/Web OCI revision label, Worker container 실행 상태를 확인하고 자원을 정리한다. 이 smoke는 Worker scheduler 또는 runner readiness를 API ready에 포함시키지 않는다. GitHub Actions는 두 Docker E2E와 별도 PostgreSQL service/API의 `db:migrate`, `db:seed`, `npm run test:integration`을 skip 없이 실행한다. Docker daemon 부재는 skip이 아니라 실패다. 이 경계는 same-repository image build의 `self_hosted_untrusted` provenance 한계를 해소하지는 않는다.
 
 ## 문서 지도
 
