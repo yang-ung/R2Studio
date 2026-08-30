@@ -359,6 +359,19 @@ Reviewer profile 네 필드와 local verifier image ID는 Builder source run과 
 
 `GET /agents/execution-profiles`는 `owner` 또는 `operator`가 호출할 수 있다. 각 row는 `id`, `name`, `role`, `status`, `allowedTools`, `workspaceConfigured`를 반환한다. `workspaceConfigured: false`는 legacy raw `workspace_path`가 남아 Worker가 실행 전에 차단한다는 뜻이다. 이 endpoint는 예산·model·raw host path를 노출하지 않으며, Issue form이 실제 Agent policy 밖의 도구를 기본 선택하지 않도록 하기 위한 read-only 보조 정보다.
 
+### 직원 프롬프트 프로필
+
+직원별 prompt는 `agents.system_prompt`를 직접 수정하지 않는다. 활성 `agent_prompt_profiles` revision을 Worker가 heartbeat 시작 시 고정한다. `GET /agents`의 owner 응답은 `activePromptProfileId`, `activePromptProfileVersion`, `activePromptProfileDigest`를 추가로 제공한다.
+
+| Method | Path | 권한 | 동작 |
+| --- | --- | --- | --- |
+| `GET` | `/agents/:id/prompt-profiles` | owner | 해당 직원의 revision과 템플릿/overlay 원문 조회 |
+| `POST` | `/agents/:id/prompt-profiles` | owner | 새 immutable `draft` revision 생성 |
+| `POST` | `/agents/:id/prompt-profiles/:profileId/approve` | owner | `draft → approved` |
+| `POST` | `/agents/:id/prompt-profiles/:profileId/activate` | owner | `approved → active`, 기존 active는 `retired` |
+
+새 revision 본문은 `roleTemplateName`, `roleTemplateMarkdown`, 선택 `agentOverlayMarkdown`이다. 활성화 전에는 draft를 먼저 승인해야 하며, 실행 중인 heartbeat를 바꾸지 않는다. heartbeat run은 `promptProfileId`, `promptProfileVersion`, `promptProfileDigest`, `effectivePromptDigest`를 저장한다. activity API의 `runs`는 version과 digest만 노출하며 프롬프트 원문은 owner 전용 profile API로 제한한다.
+
 허용 도구 값은 `filesystem | git | test | web`이다. 이 필드는 정책 표현이며, 실제 도구 adapter와 승인 계층이 구현되기 전까지 외부 행동 권한을 의미하지 않는다.
 
 `runtimeType: "http"`는 `LLM_RUNTIME_URL`과 `R2STUDIO_HTTP_RUNTIME_ORIGINS`가 Worker 환경에 함께 있어야 한다. allowlist는 `["https://runtime.example.com"]`처럼 path, query, fragment, trailing slash, default port 표기가 없는 canonical exact HTTPS origin JSON 배열이다. 비어 있는 allowlist, HTTP, userinfo, fragment, IP literal, loopback host, allowlist 밖 origin은 Runtime 시작 전에 거부되며 fetch redirect도 허용하지 않는다. 이는 hostname DNS 재해석을 막는 proxy/egress firewall을 대체하지 않는다.

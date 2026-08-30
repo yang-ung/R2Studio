@@ -5,7 +5,8 @@
 ```text
 Company
 ├─ CompanyMembership ─ AuthPrincipal ─ ApiAccessToken
-├─ Department ─ Agent ─ AgentSkillAssignment ─ Skill
+├─ Department ─ Agent ─┬─ AgentPromptProfile
+│                      └─ AgentSkillAssignment ─ Skill
 ├─ Goal ─ Project ─ Issue ─┬─ IssueDependency
 │                          ├─ IssueAcceptanceCriterion ─ VerificationRun ─ VerificationResult
 │                          ├─ review_source_verification_run_id ───────────┘
@@ -34,7 +35,8 @@ Company
 | `api_access_tokens` | opaque Bearer credential hash | token 원문 대신 SHA-256 hash 고유 저장, active/revoked·만료 시각 지원 |
 | `r2studio_worker_service_identities` | Worker DB service identity | 현재 `r2studio_worker` login을 seed 기본 회사 하나에만 매핑; runtime role에 direct grant 없음 |
 | `departments` | 조직 정책 범위 | 회사 내 slug 고유 |
-| `agents` | 역할·Runtime·예산·실행 정책 | 회사 내 slug 고유, wake ≥ 60초, runtime ≤ 7200초, logical workspace pair 또는 legacy raw path |
+| `agents` | 역할·Runtime·예산·실행 정책 | 회사 내 slug 고유, wake ≥ 60초, runtime ≤ 7200초, logical workspace pair 또는 legacy raw path, active prompt profile 참조 |
+| `agent_prompt_profiles` | 직원별 역할 템플릿과 추가 지침의 append-only revision | `(company, agent, version)` 고유, draft→approved→active→retired, 직원당 active 1개 |
 | `goals` | 수락 조건을 가진 성과 목표 | 상태는 draft부터 achieved/cancelled까지 |
 | `projects` | logical workspace와 Goal 연결 | 회사 내 slug 고유, `{workspace_root_key, workspace_relative_path}`는 함께 설정 |
 | `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, 비어 있지 않은 호환용 문자열 배열, `criteria_revision`, nullable `execution_contract_revision`, priority 1–5, `status_version` CAS, nullable `review_source_verification_run_id` |
@@ -43,7 +45,7 @@ Company
 | `issue_verification_runs` | 한 revision 전체를 평가한 Builder/Reviewer batch | criterion/실행 계약 revision과 digest, registry/workspace fingerprint, original logical workspace, generation ID/content SHA-256/stage format, resolved target kind, candidate full pin+image provenance, 환경 fingerprint, artifact manifest, outcome을 함께 저장 |
 | `issue_verification_results` | batch 안의 criterion별 고정 verifier 결과 | batch당 criterion 하나, 현재 revision criterion FK, outcome/exit code/duration/output·artifact hash 저장 |
 | `issue_dependencies` | Issue blocker 그래프 | 자기 참조 금지, pair 고유; cycle은 아직 DB에서 차단하지 않음 |
-| `heartbeat_runs` | Runtime 호출 단위 | started/succeeded/failed/superseded, 예약 비용·대상·실행 계약 revision/digest 기록 |
+| `heartbeat_runs` | Runtime 호출 단위 | started/succeeded/failed/superseded, 예약 비용·대상·실행 계약 및 prompt profile revision/digest, 최종 조합 prompt digest 기록 |
 | `issue_checkpoints` | 반복 간 구조화 상태 | summary, artifacts, verification 관찰 메모, blockers, next action; 자동 완료 근거는 아님 |
 | `issue_comments` | 상태·리뷰 근거 | agent actor 또는 human `actor_principal_id`와 Markdown 의견을 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `work_products` | 검토 가능한 산출물 | file/url/commit/test_report/document/other |

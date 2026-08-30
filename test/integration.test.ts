@@ -480,6 +480,38 @@ test("보호 API는 Bearer token이 없으면 401, viewer mutation이면 403을 
   assert.equal(typeof builderProfile.workspaceConfigured, "boolean");
 });
 
+test("owner는 직원 프롬프트 프로필을 draft·승인·활성화하고 실행 기본 버전을 읽는다", { skip: integrationSkip }, async () => {
+  const owner = currentAuthenticationFixtures().owner;
+  const initial = await fetch(`${apiBase}/api/agents/${builderAgentId}/prompt-profiles`, { headers: authenticatedHeaders(owner) });
+  assert.equal(initial.status, 200);
+  const initialProfiles = await initial.json() as Array<{ id: string; version: number; status: string; isActive: boolean }>;
+  assert.equal(initialProfiles.filter((profile) => profile.isActive).length, 1);
+
+  const createdResponse = await fetch(`${apiBase}/api/agents/${builderAgentId}/prompt-profiles`, {
+    method: "POST",
+    headers: { ...authenticatedHeaders(owner), "content-type": "application/json" },
+    body: JSON.stringify({ roleTemplateName: "builder-integration-v2", roleTemplateMarkdown: "후보 변경을 만들고 독립 verifier 결과를 기다린다.", agentOverlayMarkdown: "통합 테스트에서만 생성한 overlay다." })
+  });
+  assert.equal(createdResponse.status, 201);
+  const created = await createdResponse.json() as { id: string; version: number; status: string; contentSha256: string };
+  assert.equal(created.status, "draft");
+  assert.match(created.contentSha256, /^[0-9a-f]{64}$/);
+
+  const prematureActivation = await fetch(`${apiBase}/api/agents/${builderAgentId}/prompt-profiles/${created.id}/activate`, { method: "POST", headers: { ...authenticatedHeaders(owner), "content-type": "application/json" }, body: "{}" });
+  assert.equal(prematureActivation.status, 400);
+  const approved = await fetch(`${apiBase}/api/agents/${builderAgentId}/prompt-profiles/${created.id}/approve`, { method: "POST", headers: { ...authenticatedHeaders(owner), "content-type": "application/json" }, body: "{}" });
+  assert.equal(approved.status, 200);
+  const activated = await fetch(`${apiBase}/api/agents/${builderAgentId}/prompt-profiles/${created.id}/activate`, { method: "POST", headers: { ...authenticatedHeaders(owner), "content-type": "application/json" }, body: "{}" });
+  assert.equal(activated.status, 200);
+
+  const agents = await fetch(`${apiBase}/api/agents`, { headers: authenticatedHeaders(owner) });
+  assert.equal(agents.status, 200);
+  const builder = (await agents.json() as Array<{ id: string; activePromptProfileId: string | null; activePromptProfileVersion: number | null; activePromptProfileDigest: string | null }>).find((agent) => agent.id === builderAgentId);
+  assert.equal(builder?.activePromptProfileId, created.id);
+  assert.equal(builder?.activePromptProfileVersion, created.version);
+  assert.equal(builder?.activePromptProfileDigest, created.contentSha256);
+});
+
 test("다른 회사 owner는 현재 회사 resource를 404로 관찰한다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   let goalId: string | undefined;

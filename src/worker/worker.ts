@@ -13,6 +13,7 @@ import { redactText, redactValue } from "../shared/redaction.js";
 import { candidateWorkspaceScopeSha256, sameCandidateGenerationPin } from "../shared/candidate-generation.js";
 import { sameRunnerWorkspaceReference } from "../shared/runner-generation.js";
 import { runnerCandidateReceiptSchema, type RunnerCandidateReceipt, type RunnerWorkspaceReference } from "../shared/runner-contract.js";
+import { effectivePromptSha256 } from "../shared/prompt-profile.js";
 
 const VERIFIER_MAX_SECONDS = 120;
 const LEASE_GRACE_SECONDS = 90;
@@ -39,7 +40,12 @@ const issueSelectColumns = `i.id, i.title, i.description, i.status::text AS stat
   owner.slug AS "assigneeSlug", owner.workspace_path AS "assigneeWorkspacePath", owner.workspace_root_key AS "assigneeWorkspaceRootKey", owner.workspace_relative_path AS "assigneeWorkspaceRelativePath"`;
 
 interface AgentRow extends RuntimeAgent {
-  system_prompt: string;
+  promptProfileId: string;
+  promptProfileVersion: number;
+  promptProfileSha256: string;
+  roleTemplateName: string;
+  roleTemplateMarkdown: string;
+  agentOverlayMarkdown: string;
   allowed_actions: string[];
   department_policy: string | null;
   department_slug: string | null;
@@ -185,13 +191,14 @@ export class CompanyWorker {
   private async tickForCompany(): Promise<number> {
     await this.recoverStaleHeartbeatRuns();
     const due = await this.pool.query<AgentRow>(
-      `SELECT a.id, a.slug, a.name, a.role, a.system_prompt, a.allowed_actions, a.runtime_type AS "runtimeType", a.model,
+      `SELECT a.id, a.slug, a.name, a.role, profile.id AS "promptProfileId", profile.version AS "promptProfileVersion", profile.content_sha256 AS "promptProfileSha256", profile.role_template_name AS "roleTemplateName", profile.role_template_markdown AS "roleTemplateMarkdown", profile.agent_overlay_markdown AS "agentOverlayMarkdown", a.allowed_actions, a.runtime_type AS "runtimeType", a.model,
               a.workspace_path AS "workspacePath", a.workspace_root_key AS "workspaceRootKey", a.workspace_relative_path AS "workspaceRelativePath", a.codex_home_path AS "codexHomePath", a.max_runtime_seconds AS "maxRuntimeSeconds",
               a.max_monthly_cents AS "maxMonthlyCents", a.monthly_spend_cents AS "monthlySpendCents",
               a.estimated_run_cents AS "estimatedRunCents", a.allowed_tools AS "allowedTools",
               d.policy_markdown AS department_policy, d.slug AS department_slug
        FROM agents a
        LEFT JOIN departments d ON d.id = a.department_id
+       JOIN agent_prompt_profiles profile ON profile.id = a.active_prompt_profile_id AND profile.status = 'active'
        WHERE a.company_id = $1 AND a.status = 'active'
          AND (a.last_heartbeat_at IS NULL OR a.last_heartbeat_at + a.wake_interval_seconds * interval '1 second' <= now())
        ORDER BY a.last_heartbeat_at NULLS FIRST`,
@@ -307,6 +314,7 @@ export class CompanyWorker {
       if (!budget.rowCount) throw new Error("월 실행 예산이 소진되었습니다. 정책을 조정한 뒤 재개해야 합니다.");
       await this.pool.query("UPDATE heartbeat_runs SET reserved_cents = $1 WHERE id = $2", [budget.rows[0]?.reservedCents ?? 0, runId]);
       const context = await this.loadRuntimeContext(agent, executionAgent, task, "task", task.id);
+      await this.pool.query("UPDATE heartbeat_runs SET effective_prompt_sha256 = $1 WHERE id = $2 AND status = 'started'", [effectivePromptSha256(context.prompt), runId]);
       const result = redactRuntimeResult(await context.runtime.run({ prompt: context.prompt, agent: executionAgent, task, wiki: context.wiki, skills: context.skills }));
       await withTransaction(this.pool, async (client) => {
         if (result.taskPatch) {
@@ -337,6 +345,7 @@ export class CompanyWorker {
     try {
       const work = this.issueWork(issue, criteria, contract.contract);
       const context = await this.loadRuntimeContext(agent, executionAgent, work, "issue", issue.id);
+      await this.pool.query("UPDATE heartbeat_runs SET effective_prompt_sha256 = $1 WHERE id = $2 AND status = 'started'", [effectivePromptSha256(context.prompt), runId]);
       const result = redactRuntimeResult(await this.runIssueRuntimeWithCancellationWatch(agent.id, claim, context.runtime, { prompt: context.prompt, agent: executionAgent, task: work, wiki: context.wiki, skills: context.skills }));
       const requestedStatus = result.taskPatch?.status;
       const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
@@ -626,7 +635,7 @@ export class CompanyWorker {
           return { kind: "blocked", issueId: issue.id };
         }
         const leaseSeconds = this.issueLeaseSeconds(executionAgent.maxRuntimeSeconds, criteria.length);
-        const started = await client.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, issue_id, status, execution_contract_revision, execution_contract_sha256) VALUES ($1, $2, $3, 'started', $4, $5) RETURNING id", [COMPANY_ID, agent.id, issue.id, contract.revision, contract.digest]);
+        const started = await client.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, issue_id, status, execution_contract_revision, execution_contract_sha256, prompt_profile_id, prompt_profile_version, prompt_profile_sha256) VALUES ($1, $2, $3, 'started', $4, $5, $6, $7, $8) RETURNING id", [COMPANY_ID, agent.id, issue.id, contract.revision, contract.digest, agent.promptProfileId, agent.promptProfileVersion, agent.promptProfileSha256]);
         const runId = started.rows[0]?.id;
         if (!runId) throw new Error("Issue heartbeat run을 생성하지 못했습니다.");
         if (!(await this.acquireAgentLock(client, agent.id, runId, leaseSeconds))) {
@@ -717,7 +726,7 @@ export class CompanyWorker {
           return { kind: "blocked", issueId: issue.id };
         }
         const leaseSeconds = this.issueLeaseSeconds(0, criteria.length);
-        const started = await client.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, issue_id, status, execution_contract_revision, execution_contract_sha256) VALUES ($1, $2, $3, 'started', $4, $5) RETURNING id", [COMPANY_ID, agent.id, issue.id, contract.revision, contract.digest]);
+        const started = await client.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, issue_id, status, execution_contract_revision, execution_contract_sha256, prompt_profile_id, prompt_profile_version, prompt_profile_sha256) VALUES ($1, $2, $3, 'started', $4, $5, $6, $7, $8) RETURNING id", [COMPANY_ID, agent.id, issue.id, contract.revision, contract.digest, agent.promptProfileId, agent.promptProfileVersion, agent.promptProfileSha256]);
         const runId = started.rows[0]?.id;
         if (!runId) throw new Error("Reviewer heartbeat run을 생성하지 못했습니다.");
         if (!(await this.acquireAgentLock(client, agent.id, runId, leaseSeconds))) {
@@ -960,7 +969,7 @@ export class CompanyWorker {
   }
 
   private async startTaskRun(agent: AgentRow, taskId: string): Promise<string | undefined> {
-    const started = await this.pool.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, task_id, status) VALUES ($1, $2, $3, 'started') RETURNING id", [COMPANY_ID, agent.id, taskId]);
+    const started = await this.pool.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, task_id, status, prompt_profile_id, prompt_profile_version, prompt_profile_sha256) VALUES ($1, $2, $3, 'started', $4, $5, $6) RETURNING id", [COMPANY_ID, agent.id, taskId, agent.promptProfileId, agent.promptProfileVersion, agent.promptProfileSha256]);
     const runId = started.rows[0]?.id;
     if (!runId) throw new Error("heartbeat run을 생성하지 못했습니다.");
     const lock = await this.pool.query(
@@ -1003,7 +1012,7 @@ export class CompanyWorker {
       this.pool.query<SkillContext>("SELECT s.slug, s.title, s.description, s.content_markdown AS \"contentMarkdown\" FROM skills s JOIN agent_skill_assignments asa ON asa.skill_id = s.id WHERE asa.agent_id = $1 AND asa.enabled = true AND s.status = 'approved' ORDER BY asa.required DESC, s.updated_at DESC", [agent.id])
     ]);
     const selectedWiki = selectWiki(wiki.rows, { departmentSlug: agent.department_slug, agentSlug: agent.slug, projectSlug: work.project_slug, taskText: [work.title, work.objective, work.next_action].join(" ") });
-    const prompt = redactText(compilePrompt({ companyMission: company.rows[0]?.mission ?? "", agent: { name: agent.name, role: agent.role, systemPrompt: agent.system_prompt, departmentPolicy: agent.department_policy, allowedActions: agent.allowed_actions, allowedTools: executionAgent.allowedTools }, task: { title: work.title, objective: work.objective, nextAction: work.next_action, status: work.status }, checkpoint: checkpoint.rows[0], wiki: selectedWiki, skills: skills.rows }));
+    const prompt = redactText(compilePrompt({ companyMission: company.rows[0]?.mission ?? "", agent: { name: agent.name, role: agent.role, roleTemplateName: agent.roleTemplateName, roleTemplateMarkdown: agent.roleTemplateMarkdown, agentOverlayMarkdown: agent.agentOverlayMarkdown, departmentPolicy: agent.department_policy, allowedActions: agent.allowed_actions, allowedTools: executionAgent.allowedTools }, task: { title: work.title, objective: work.objective, nextAction: work.next_action, status: work.status }, checkpoint: checkpoint.rows[0], wiki: selectedWiki, skills: skills.rows }));
     return { runtime: this.fallbackRuntime ?? selectRuntime(executionAgent, this.runnerClient), prompt, wiki: selectedWiki, skills: skills.rows };
   }
 

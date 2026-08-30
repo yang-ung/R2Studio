@@ -15,14 +15,15 @@ export function selectWiki(pages: readonly WikiContext[], input: { departmentSlu
     .slice(0, limit).map(({ page }) => page);
 }
 
-export function compilePrompt(input: { companyMission: string; agent: { name: string; role: string; systemPrompt: string; departmentPolicy: string | null; allowedActions: string[]; allowedTools: string[] }; task: { title: string; objective: string; nextAction: string; status: string } | undefined; checkpoint: CheckpointContext | undefined; wiki: readonly WikiContext[]; skills: readonly SkillContext[] }): string {
+export function compilePrompt(input: { companyMission: string; agent: { name: string; role: string; roleTemplateName: string; roleTemplateMarkdown: string; agentOverlayMarkdown: string; departmentPolicy: string | null; allowedActions: string[]; allowedTools: string[] }; task: { title: string; objective: string; nextAction: string; status: string } | undefined; checkpoint: CheckpointContext | undefined; wiki: readonly WikiContext[]; skills: readonly SkillContext[] }): string {
   const task = input.task ? `제목: ${input.task.title}\n목표: ${input.task.objective}\n상태: ${input.task.status}\n다음 행동: ${input.task.nextAction}` : "할당 업무 없음. 새 외부 행동을 만들지 말고 상태를 점검한다.";
   const checkpoint = input.checkpoint ? `요약: ${input.checkpoint.summary}\n산출물: ${input.checkpoint.artifacts.join(", ") || "없음"}\n검증: ${input.checkpoint.verification.join(", ") || "없음"}\n차단: ${input.checkpoint.blockers.join(", ") || "없음"}\n다음 행동: ${input.checkpoint.nextAction}` : "이전 체크포인트 없음";
   const wiki = input.wiki.map((page) => `### ${page.title} (${page.path})\n${page.bodyMarkdown}`).join("\n\n");
   const skills = input.skills.map((skill) => `### ${skill.title}\n${skill.contentMarkdown}`).join("\n\n");
   return [
     "# 회사 미션", input.companyMission,
-    "# 직원", `${input.agent.name} / ${input.agent.role}\n${input.agent.systemPrompt}`,
+    "# 직원", `${input.agent.name} / ${input.agent.role}\n적용 역할 템플릿: ${input.agent.roleTemplateName}\n\n${input.agent.roleTemplateMarkdown}`,
+    "# 직원별 추가 지침", input.agent.agentOverlayMarkdown || "없음",
     "# 부서 정책", input.agent.departmentPolicy || "없음",
     "# 권한", `허용 행동: ${input.agent.allowedActions.join(", ") || "없음"}\n허용 도구: ${input.agent.allowedTools.join(", ") || "없음"}\n금지: 승인 없는 외부 발송, 배포, 결제, 데이터 삭제, 권한 확대.`,
     "# 현재 업무", task,

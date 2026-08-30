@@ -160,6 +160,8 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 
 ## 8. 컨텍스트와 기억
 
+- 직원 지침은 활성 `agent_prompt_profiles` revision을 checkout 시점에 pin한다. 실행 중 프로필을 활성화해도 이미 시작한 heartbeat에는 적용하지 않으며, run은 profile ID/version/content digest와 최종 조합 prompt digest를 남긴다.
+- 역할 템플릿과 직원별 overlay는 새 draft revision으로만 변경하고, owner가 승인·활성화한다. prompt는 권한 부여 수단이 아니며 실제 tool·workspace·network 경계는 Runner가 별도로 집행해야 한다.
 - 매 반복에 전체 대화와 전체 Wiki를 주입하지 않는다.
 - 목표, 현재 Issue, 직전 checkpoint, 관련 정책, 승인된 Skill, 관련 Wiki만 선택한다.
 - 관찰 결과는 원문 로그 전체가 아니라 artifact reference와 검증 요약으로 압축한다.

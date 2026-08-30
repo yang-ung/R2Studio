@@ -14,6 +14,7 @@ import { redactText, redactValue } from "../shared/redaction.js";
 import { inspectApiReadiness, type ApiReadinessConfig } from "./readiness.js";
 import { createBoundedRateLimitMiddleware, createCorsAllowlistMiddleware, loadApiEdgeSecurityConfig, type ApiEdgeSecurityConfig } from "./edge-security.js";
 import { unconfiguredApiRuntimeConfig } from "./runtime-config.js";
+import { promptProfileContentSha256, type PromptProfileStatus } from "../shared/prompt-profile.js";
 
 const taskInput = z.object({
   title: z.string().min(3).max(180),
@@ -38,6 +39,11 @@ const taskStatusInput = z.object({ status: z.enum(["todo", "in_progress", "block
 const decisionInput = z.object({ decisionNote: z.string().min(3).max(2_000) });
 const skillInput = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), title: z.string().min(3).max(180), description: z.string().min(10).max(1_000), contentMarkdown: z.string().min(20).max(50_000), scope: z.enum(["company", "department", "agent", "project"]), scopeRef: z.string().max(100).nullable() });
 const agentPolicyInput = z.object({ runtimeType: z.enum(["deterministic", "openai_responses", "codex_cli", "http"]), model: z.string().max(120).nullable(), wakeIntervalSeconds: z.number().int().min(60).max(86_400), maxRuntimeSeconds: z.number().int().min(30).max(7_200), maxMonthlyCents: z.number().int().min(0), estimatedRunCents: z.number().int().min(0).max(1_000_000), allowedTools: z.array(z.enum(["filesystem", "git", "test", "web"])).max(8), status: z.enum(["active", "paused"]), workspace: z.unknown().nullable().optional() });
+const promptProfileInput = z.object({
+  roleTemplateName: z.string().trim().min(2).max(120),
+  roleTemplateMarkdown: z.string().trim().min(10).max(50_000),
+  agentOverlayMarkdown: z.string().trim().max(50_000).default("")
+});
 const goalInput = z.object({ title: z.string().min(3).max(180), description: z.string().min(10).max(5_000), acceptanceCriteria: z.array(z.string().min(3).max(1_000)).min(1).max(30), ownerAgentId: z.string().uuid().nullable().default(null), parentGoalId: z.string().uuid().nullable().default(null), targetAt: z.string().datetime().nullable().default(null) });
 const projectInput = z.object({ goalId: z.string().uuid().nullable().default(null), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().min(3).max(180), description: z.string().max(5_000).default(""), workspace: z.unknown().nullable().default(null) }).strict();
 const issueInput = z.object({ projectId: z.string().uuid().nullable().default(null), goalId: z.string().uuid().nullable().default(null), parentIssueId: z.string().uuid().nullable().default(null), assigneeAgentId: z.string().uuid().nullable().default(null), title: z.string().min(3).max(180), description: z.string().min(10).max(10_000), acceptanceCriteria: issueAcceptanceCriteriaInputSchema, executionContract: executionContractInputSchema, priority: z.number().int().min(1).max(5).default(3) });
@@ -379,7 +385,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
       pool.query("SELECT id, actor_type AS \"actorType\", event_type AS \"eventType\", payload, created_at AS \"createdAt\" FROM activity_events WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
       pool.query("SELECT id, kind, title, reference, verification, created_at AS \"createdAt\" FROM work_products WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
       pool.query("SELECT id, summary, artifacts, verification, blockers, next_action AS \"nextAction\", error_class AS \"errorClass\", error_fingerprint AS \"errorFingerprint\", created_at AS \"createdAt\" FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
-      pool.query("SELECT id, status, summary, error_message AS \"errorMessage\", error_class AS \"errorClass\", error_fingerprint AS \"errorFingerprint\", execution_contract_revision AS \"executionContractRevision\", execution_contract_sha256 AS \"executionContractDigest\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 20", [request.params.id]),
+      pool.query("SELECT id, status, summary, error_message AS \"errorMessage\", error_class AS \"errorClass\", error_fingerprint AS \"errorFingerprint\", execution_contract_revision AS \"executionContractRevision\", execution_contract_sha256 AS \"executionContractDigest\", prompt_profile_version AS \"promptProfileVersion\", prompt_profile_sha256 AS \"promptProfileDigest\", effective_prompt_sha256 AS \"effectivePromptDigest\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 20", [request.params.id]),
       // CandidateGenerationPin은 Worker 내부의 capability이므로 activity API에 그 일부를
       // 조합해 재생할 수 있는 execution/generation/workspace 값을 노출하지 않는다.
       pool.query("SELECT id, source, outcome, criteria_revision AS \"criteriaRevision\", execution_contract_revision AS \"executionContractRevision\", execution_contract_sha256 AS \"executionContractDigest\", registry_fingerprint_sha256 AS \"registryDigest\", criteria_fingerprint_sha256 AS \"contractDigest\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_fingerprint_sha256 END AS \"workspaceFingerprint\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_id END AS \"generationId\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_content_sha256 END AS \"generationContentSha256\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_stage_format_version END AS \"generationStageFormatVersion\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_root_key END AS \"generationWorkspaceRootKey\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_relative_path END AS \"generationWorkspaceRelativePath\", verification_target_kind AS \"verificationTargetKind\", verifier_image_digest AS \"verifierImageDigest\", CASE WHEN verification_target_kind = 'candidate' THEN environment_fingerprint - 'controlProfileReceipt' ELSE environment_fingerprint END AS \"environmentFingerprint\", artifact_manifest AS \"artifactManifest\", artifact_manifest_sha256 AS \"artifactManifestSha256\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM issue_verification_runs WHERE issue_id = $1 ORDER BY finished_at DESC LIMIT 20", [request.params.id]),
@@ -391,7 +397,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
 
   app.get("/api/agents", async (_request, response) => {
     requireAnyRole("owner");
-    const result = await pool.query("SELECT id, slug, name, role, runtime_type AS \"runtimeType\", model, wake_interval_seconds AS \"wakeIntervalSeconds\", max_runtime_seconds AS \"maxRuntimeSeconds\", max_monthly_cents AS \"maxMonthlyCents\", monthly_spend_cents AS \"monthlySpendCents\", estimated_run_cents AS \"estimatedRunCents\", allowed_tools AS \"allowedTools\", workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\", status FROM agents WHERE company_id = $1 ORDER BY role", [currentCompanyId()]);
+    const result = await pool.query("SELECT a.id, a.slug, a.name, a.role, a.runtime_type AS \"runtimeType\", a.model, a.wake_interval_seconds AS \"wakeIntervalSeconds\", a.max_runtime_seconds AS \"maxRuntimeSeconds\", a.max_monthly_cents AS \"maxMonthlyCents\", a.monthly_spend_cents AS \"monthlySpendCents\", a.estimated_run_cents AS \"estimatedRunCents\", a.allowed_tools AS \"allowedTools\", a.workspace_root_key AS \"workspaceRootKey\", a.workspace_relative_path AS \"workspaceRelativePath\", a.status, profile.id AS \"activePromptProfileId\", profile.version AS \"activePromptProfileVersion\", profile.content_sha256 AS \"activePromptProfileDigest\" FROM agents a LEFT JOIN agent_prompt_profiles profile ON profile.id = a.active_prompt_profile_id WHERE a.company_id = $1 ORDER BY a.role", [currentCompanyId()]);
     response.json(result.rows);
   });
 
@@ -406,6 +412,57 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
       [currentCompanyId()]
     );
     response.json(result.rows);
+  });
+
+  app.get("/api/agents/:id/prompt-profiles", async (request, response) => {
+    requireAnyRole("owner");
+    await assertAgent(pool, request.params.id);
+    const result = await pool.query(
+      `SELECT profile.id, profile.version, profile.status, profile.role_template_name AS "roleTemplateName",
+              profile.role_template_markdown AS "roleTemplateMarkdown", profile.agent_overlay_markdown AS "agentOverlayMarkdown",
+              profile.content_sha256 AS "contentSha256", profile.approved_at AS "approvedAt",
+              profile.activated_at AS "activatedAt", profile.created_at AS "createdAt",
+              (agent.active_prompt_profile_id = profile.id) AS "isActive"
+       FROM agent_prompt_profiles profile
+       JOIN agents agent ON agent.id = profile.agent_id
+       WHERE profile.company_id = $1 AND profile.agent_id = $2
+       ORDER BY profile.version DESC`,
+      [currentCompanyId(), request.params.id]
+    );
+    response.json(result.rows);
+  });
+
+  app.post("/api/agents/:id/prompt-profiles", async (request, response) => {
+    requireAnyRole("owner");
+    const input = promptProfileInput.parse(request.body);
+    const created = await withTransaction(pool, async (client) => {
+      await assertAgent(client, request.params.id);
+      // 같은 Agent row lock으로 revision 번호 생성 경쟁을 직렬화한다. 집계 SELECT에는 FOR UPDATE를 붙일 수 없다.
+      await client.query("SELECT id FROM agents WHERE id = $1 AND company_id = $2 FOR UPDATE", [request.params.id, currentCompanyId()]);
+      const version = await client.query<{ version: number }>("SELECT COALESCE(max(version), 0)::int + 1 AS version FROM agent_prompt_profiles WHERE company_id = $1 AND agent_id = $2", [currentCompanyId(), request.params.id]);
+      const nextVersion = version.rows[0]?.version;
+      if (!nextVersion) throw new Error("프롬프트 프로필 version을 만들지 못했습니다.");
+      const contentSha256 = promptProfileContentSha256(input);
+      const result = await client.query(
+        `INSERT INTO agent_prompt_profiles (company_id, agent_id, version, status, role_template_name, role_template_markdown, agent_overlay_markdown, content_sha256)
+         VALUES ($1, $2, $3, 'draft', $4, $5, $6, $7)
+         RETURNING id, version, status, role_template_name AS "roleTemplateName", role_template_markdown AS "roleTemplateMarkdown", agent_overlay_markdown AS "agentOverlayMarkdown", content_sha256 AS "contentSha256", created_at AS "createdAt"`,
+        [currentCompanyId(), request.params.id, nextVersion, input.roleTemplateName, input.roleTemplateMarkdown, input.agentOverlayMarkdown, contentSha256]
+      );
+      await audit(client, "human", null, "agent.prompt_profile.drafted", { agentId: request.params.id, version: nextVersion, contentSha256 });
+      return result.rows[0];
+    });
+    response.status(201).json(created);
+  });
+
+  app.post("/api/agents/:id/prompt-profiles/:profileId/approve", async (request, response) => {
+    requireAnyRole("owner");
+    response.json(await transitionPromptProfile(pool, request.params.id, request.params.profileId, "approve"));
+  });
+
+  app.post("/api/agents/:id/prompt-profiles/:profileId/activate", async (request, response) => {
+    requireAnyRole("owner");
+    response.json(await transitionPromptProfile(pool, request.params.id, request.params.profileId, "activate"));
   });
 
   app.patch("/api/agents/:id/policy", async (request, response) => {
@@ -732,6 +789,30 @@ async function audit(client: pg.PoolClient, actorType: "human" | "agent" | "syst
 async function activity(client: pg.PoolClient, issueId: string | null, actorType: "human" | "agent" | "system", actorId: string | null, eventType: string, payload: object): Promise<void> {
   const actorPrincipalId = actorType === "human" ? currentAuth().principalId : null;
   await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, actor_principal_id, event_type, payload) VALUES ($1, $2, $3, $4, $5, $6, $7)", [currentCompanyId(), issueId, actorType, actorId, actorPrincipalId, eventType, JSON.stringify(redactValue(payload))]);
+}
+
+async function transitionPromptProfile(pool: DatabasePool, agentId: string, profileId: string, action: "approve" | "activate"): Promise<Record<string, unknown>> {
+  return withTransaction(pool, async (client) => {
+    await assertAgent(client, agentId);
+    const selected = await client.query<{ id: string; version: number; status: PromptProfileStatus; contentSha256: string }>(
+      "SELECT id, version, status, content_sha256 AS \"contentSha256\" FROM agent_prompt_profiles WHERE id = $1 AND agent_id = $2 AND company_id = $3 FOR UPDATE",
+      [profileId, agentId, currentCompanyId()]
+    );
+    const profile = selected.rows[0];
+    if (!profile) throw new ResourceNotFoundError("프롬프트 프로필을 찾을 수 없습니다.");
+    if (action === "approve") {
+      if (profile.status !== "draft") throw new BadRequestError("draft 상태의 프로필만 승인할 수 있습니다.");
+      const updated = await client.query("UPDATE agent_prompt_profiles SET status = 'approved', approved_at = now() WHERE id = $1 RETURNING id, version, status, content_sha256 AS \"contentSha256\", approved_at AS \"approvedAt\"", [profile.id]);
+      await audit(client, "human", null, "agent.prompt_profile.approved", { agentId, profileId: profile.id, version: profile.version, contentSha256: profile.contentSha256 });
+      return updated.rows[0] ?? {};
+    }
+    if (profile.status !== "approved") throw new BadRequestError("approved 상태의 프로필만 활성화할 수 있습니다.");
+    await client.query("UPDATE agent_prompt_profiles SET status = 'retired' WHERE agent_id = $1 AND company_id = $2 AND status = 'active'", [agentId, currentCompanyId()]);
+    const updated = await client.query("UPDATE agent_prompt_profiles SET status = 'active', activated_at = now() WHERE id = $1 RETURNING id, version, status, content_sha256 AS \"contentSha256\", activated_at AS \"activatedAt\"", [profile.id]);
+    await client.query("UPDATE agents SET active_prompt_profile_id = $1 WHERE id = $2 AND company_id = $3", [profile.id, agentId, currentCompanyId()]);
+    await audit(client, "human", null, "agent.prompt_profile.activated", { agentId, profileId: profile.id, version: profile.version, contentSha256: profile.contentSha256 });
+    return updated.rows[0] ?? {};
+  });
 }
 
 /** 이전 Worker가 기록한 event라도 candidate pin 일부를 public activity 응답으로 재노출하지 않는다. */

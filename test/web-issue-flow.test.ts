@@ -55,3 +55,14 @@ test("웹은 검토 진입 증거 정책을 계약으로 표시하고 새 Issue�
   assert.match(app, /contract \? deliveryModeLabel\(contract\.deliveryMode\) : "실행 계약 미기록"/);
   assert.match(app, /verificationTargetLabel\(run\.verificationTargetKind\)/);
 });
+
+test("웹은 직원 프롬프트를 불변 revision으로 승인·활성화한다", async () => {
+  const app = await readFile(appPath, "utf8");
+
+  assert.match(app, /function PromptProfileModal/);
+  assert.match(app, /새 불변 revision/);
+  assert.match(app, /prompt-profiles/);
+  assert.match(app, /draft 생성/);
+  assert.match(app, /\"approve\" \| \"activate\"/);
+  assert.match(app, /실행 시작 시 활성 버전이 고정됩니다/);
+});
