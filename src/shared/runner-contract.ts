@@ -1,13 +1,11 @@
 import { z } from "zod";
 import { artifactManifestEntrySchema, relativeArtifactPathSchema } from "./verifier-artifact.js";
+import { runnerGenerationPinSchema, runnerGenerationSchema, runnerWorkspaceReferenceSchema, type RunnerWorkspaceReference } from "./runner-generation.js";
 
 export const isolatedRunnerOperations = ["codex", "command_verifier", "workspace_file_verifier", "verification_batch"] as const;
 export type IsolatedRunnerOperation = (typeof isolatedRunnerOperations)[number];
 
-export interface RunnerWorkspaceReference {
-  rootKey: string;
-  relativePath: string;
-}
+export type { RunnerWorkspaceReference } from "./runner-generation.js";
 
 export interface RunnerCodexRequest {
   agent: {
@@ -42,10 +40,7 @@ export interface RunnerWorkspaceFileVerifierRequest {
 const commandVerifierKeys = ["npm.typecheck.v1", "npm.test.v1", "npm.build.v1"] as const;
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 const criterionIdSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
-const workspaceReferenceSchema = z.object({
-  rootKey: z.string().min(1).max(64),
-  relativePath: z.string().min(1).max(500)
-}).strict();
+const workspaceReferenceSchema = runnerWorkspaceReferenceSchema;
 const verificationBatchRequestIdSchema = z.string().uuid();
 const commandVerificationBatchCriterionSchema = z.object({
   criterionId: criterionIdSchema,
@@ -71,6 +66,7 @@ export const runnerVerificationBatchRequestSchema = z.object({
   requestId: verificationBatchRequestIdSchema,
   criteriaContractDigest: sha256Schema,
   workspace: workspaceReferenceSchema,
+  pinnedGeneration: runnerGenerationPinSchema.optional(),
   criteria: z.array(runnerVerificationBatchCriterionSchema).min(1).max(30)
 }).strict().superRefine((value, context) => {
   const ids = value.criteria.map((criterion) => criterion.criterionId);
@@ -156,6 +152,7 @@ export const runnerVerificationBatchResultSchema = z.object({
   registryDigest: sha256Schema,
   criteriaContractDigest: sha256Schema,
   workspaceFingerprint: sha256Schema,
+  generation: runnerGenerationSchema,
   environmentFingerprint: z.object({
     runner: z.string().min(1).max(120),
     node: z.string().min(1).max(120),

@@ -54,8 +54,9 @@ curl --fail http://127.0.0.1:5174
 | `R2STUDIO_RUNNER_TOKEN` | Worker/runner | 비어 있음 | 최소 32 byte bearer token. `R2STUDIO_RUNNER_TOKEN_FILE`과 함께 설정할 수 없다. |
 | `R2STUDIO_RUNNER_TOKEN_FILE` | Worker/runner | 비어 있음 | 외부 secret injection이 제공한 token 파일. inline token과 상호 배타적이다. Compose는 값을 전달하지만 file volume/secret mount는 deployment override로 Worker와 runner 모두에 별도 제공해야 한다. |
 | `R2STUDIO_RUNNER_STARTUP_WAIT_MS` | Worker | `30000` | URL과 token이 모두 설정된 경우 scheduler 시작 전 authenticated `ready` health를 기다리는 1~120000ms 상한. timeout이면 Worker가 non-zero 종료해 restart 정책에 맡긴다. |
-| `R2STUDIO_RUNNER_WORKSPACE_ROOTS_JSON` | runner | Compose 고정값 | runner 전용 logical root→read-only sanitized staging volume mapping. raw source를 직접 가리키지 않는다. |
-| `R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET` | runner/`runner-stage` Compose | `/runner-control/stage-freshness.sock` | raw source를 가진 persistent stager의 Unix socket. runner는 read-only control volume으로 현재 raw source와 published stage fingerprint 일치를 batch 전후 확인한다. |
+| `R2STUDIO_RUNNER_WORKSPACE_ROOTS_JSON` | runner | Compose `{}` | legacy direct executor용 logical root map. production `verification_batch`는 이 map을 사용하지 않고 `R2STUDIO_RUNNER_STAGE_ROOT`의 generation pointer만 해석한다. raw source를 직접 가리키면 안 된다. |
+| `R2STUDIO_RUNNER_STAGE_ROOT` | runner/`runner-stage` Compose | runner `/runner-workspaces`, stager `/runner-stage` | named volume의 stage root. stager는 `generations/<uuid>`와 `current.v1.json`을 쓰고, runner는 같은 volume을 read-only로 읽는다. |
+| `R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET` | runner/`runner-stage` Compose | `/runner-control/stage-freshness.sock` | raw source를 가진 persistent stager의 Unix socket. runner는 read-only control volume으로 Builder batch의 current pointer·raw source·generation workspace fingerprint 일치를 전후 확인한다. Reviewer pinned batch는 raw source freshness를 요청하지 않는다. |
 | `R2STUDIO_RUNNER_JOB_ROOT` | runner | `/app/.runner-jobs` | verifier source snapshot·npm cache·tmp를 담는 writable job root. Compose에서는 tmpfs다. verifier workspace 밖의 절대 경로여야 한다. |
 | `R2STUDIO_RUNNER_PORT` | runner | `3002` | runner 내부 listener port. Compose는 host port를 publish하지 않는다. |
 | `R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS` | runner | `1` | 동시에 실행할 verification batch job 수. 1~16 정수다. |
@@ -84,21 +85,21 @@ curl --fail http://127.0.0.1:5174
 1. 직원의 logical workspace `{ rootKey, relativePath }`가 허용 root를 가리키는지 확인한다. Project workspace가 있으면 우선하며, 없으면 담당 Agent workspace(없으면 `agents/<slug>/workspace`)를 사용한다. legacy raw workspace는 실행 전 차단된다.
 2. 32 byte 이상 무작위 token과 `R2STUDIO_RUNNER_URL=http://runner:3002`을 Worker와 runner에 동일하게 설정한 뒤 `docker compose --profile runner up --build`를 명시적으로 실행한다. profile은 raw Agent/Project source를 network 없는 `runner-stage`에만 read-only mount하고, runner에는 named volume의 sanitized stage만 mount한다. host port는 publish하지 않는다.
 3. Worker는 checkout 전에 bearer 인증 `GET /v1/health`로 `ready=true`, operation capability, registry digest를 확인한다. successful health도 Issue preflight 사이에 cache하지 않는다. bundled runner의 ready probe는 persistent stager control socket의 lightweight protocol 응답도 확인하므로 stager/UDS 장애 시 health가 capability를 비운다. URL/token 부재, health 오류, `ready=false`, `verification_batch` capability/digest 불일치는 모두 run·lock·비용 예약 전에 `isolated_runner_unavailable` checkpoint로 차단되며 local fallback은 없다. URL과 token이 모두 설정된 Worker는 scheduler 시작 전에 `R2STUDIO_RUNNER_STARTUP_WAIT_MS` 동안 ready health를 backoff로 기다리고, timeout이면 restart한다.
-4. bundled runner는 Worker 경로용 `verification_batch`만 광고하며 `codex`와 legacy direct verifier capability는 제공하지 않는다. `POST /v1/jobs` batch payload는 strict `{ requestId, criteriaContractDigest, workspace, criteria }`다. criterion은 source-controlled key·definition digest와 file의 안전한 `artifactPath`만 보낼 수 있고, duplicate ID·command·argv·env·timeout·raw path·source fingerprint는 거부한다. runner가 stage fingerprint와 registry timeout을 결정한다. response에는 request ID, registry/contract digest, runner 환경·workspace fingerprint, artifact manifest와 SHA-256, timestamps, criterion 결과가 모두 포함된다. Worker는 이 결속을 재검증한다. command `pass`는 exit code `0`, `fail`은 0이 아닌 exit code, `timeout`/`error`는 null exit code여야 하며 file `pass`는 요청 artifact path와 일치하는 일반 파일 manifest를 반드시 포함한다.
+4. bundled runner는 Worker 경로용 `verification_batch`만 광고하며 `codex`와 legacy direct verifier capability는 제공하지 않는다. `POST /v1/jobs` batch payload는 strict `{ requestId, criteriaContractDigest, workspace, criteria, pinnedGeneration? }`다. criterion은 source-controlled key·definition digest와 file의 안전한 `artifactPath`만 보낼 수 있고, duplicate ID·command·argv·env·timeout·raw path·source fingerprint는 거부한다. Builder에는 `pinnedGeneration`이 없고 runner가 current pointer의 generation을 고정한다. Reviewer에만 Worker가 Builder run의 original logical workspace·generation ID/content SHA-256/stage format·workspace fingerprint pin을 넣으며 request workspace가 그 값과 다르면 거부된다. response에는 request ID, registry/contract digest, runner 환경·workspace fingerprint·generation, artifact manifest와 SHA-256, timestamps, criterion 결과가 모두 포함된다. Worker는 이 결속을 재검증한다. command `pass`는 exit code `0`, `fail`은 0이 아닌 exit code, `timeout`/`error`는 null exit code여야 하며 file `pass`는 요청 artifact path와 일치하는 일반 파일 manifest를 반드시 포함한다.
 5. stage는 `.env`, `.env.*`, `.envrc`, `.direnv`, `.npmrc`, `.netrc`, `.r2studio-codex-home`을 포함한 known cloud/Codex credential directory, key/certificate·`*.log` 파일, `.DS_Store`, `.git`, `node_modules`, `coverage`, `.runner-jobs`, top-level `dist`, `web/dist`, symbolic link를 제외한다. 이 고정 목록은 arbitrary secret scanner가 아니다.
-6. 포함된 sanitized tree를 변경한 뒤에는 API로 stage를 갱신할 수 없다. Worker와 runner를 멈추고 다음 순서로 stage·runner를 재생성한 뒤 Worker를 다시 기동한다.
+6. 포함된 sanitized tree를 변경한 뒤에는 API로 stage를 갱신할 수 없다. 안전하게 재publish하려면 새 batch 유입을 먼저 멈추고, stager만 명시적으로 재생성한다. 기존 generation은 삭제되지 않으므로 이미 `in_review`인 Reviewer는 Builder가 pin한 generation을 계속 재현할 수 있다.
 
    ```bash
-   docker compose --profile runner stop worker runner
-   docker compose --profile runner up -d --force-recreate runner-stage runner
+   docker compose --profile runner stop worker
+   docker compose --profile runner up -d --force-recreate runner-stage
    docker compose --profile runner up -d worker
    ```
 
-   persistent `runner-stage`는 batch 시작·종료에 raw source와 published stage fingerprint를 비교한다. 시작 시 stale control socket inode를 제거하며 Compose healthcheck는 socket 파일 존재가 아니라 lightweight protocol probe 응답을 확인한다. 포함된 source가 stage와 다르거나 확인 중 바뀌면 stale stage는 runner HTTP `422`이며 verifier `error`, Issue `blocked`로 귀결된다. control socket은 최대 8개 연결과 1개 실행·2개 대기 freshness 검사, 500ms request read·4초 check deadline을 적용하므로 과부하도 PASS가 아니라 `422`로 끝난다. `runner-stage` 자동 재시작은 live runner 옆 in-place re-stage를 막기 위해 꺼져 있다. 실행 중 stage 재생성은 지원하지 않는다.
-7. runner는 batch 안의 command용 sanitized stage를 tmpfs snapshot으로 복사해 실행하고, `workspace.file.v1` artifact는 read-only stage에서 직접 `lstat`/`realpath`/일반 파일·10 MiB·streaming SHA-256 검증으로 manifest를 만든다. Worker는 source mount가 없고 response evidence만 저장한다. snapshot은 원본 변경을 막지만 container/job 수준 sandbox나 immutable evidence store가 아니다. command job은 staged `package-lock.json` SHA-256이 runner image에 bake된 dependency lock digest와 다르면 child를 시작하지 않는다.
+   stager는 `.publishing/<uuid>`에서 source/stage fingerprints를 before/after 비교한 뒤 `generations/<uuid>`를 publish하고 `current.v1.json`을 atomic rename으로 교체한다. 실패한 publish는 기존 current pointer를 바꾸지 않는다. 시작 시 stale control socket inode를 제거하며 Compose healthcheck는 socket 파일 존재가 아니라 lightweight protocol probe 응답을 확인한다. Builder는 batch 시작·종료에 raw source/current pointer/generation workspace가 같아야 한다. 포함된 source 또는 pointer가 다르거나 확인 중 바뀌면 runner HTTP `422`이며 verifier `error`, Issue `blocked`로 귀결된다. control socket은 최대 8개 연결과 1개 실행·2개 대기 freshness 검사, 500ms request read·4초 check deadline을 적용하므로 과부하도 PASS가 아니라 `422`로 끝난다. `runner-stage` 자동 재시작은 예기치 않은 publish를 막기 위해 꺼져 있다. 작업이 실행 중일 때 stager를 재생성하면 Builder batch는 fail-closed할 수 있으므로 위 quiesce 절차를 따른다.
+7. runner는 batch 안의 command용 selected generation을 tmpfs snapshot으로 복사해 실행하고, `workspace.file.v1` artifact는 read-only generation에서 직접 `lstat`/`realpath`/일반 파일·10 MiB·streaming SHA-256 검증으로 manifest를 만든다. Worker는 source mount가 없고 response evidence만 저장한다. Reviewer는 raw source 변경과 무관하게 Builder pin generation을 읽는다. generation은 host tamper-proof/WORM evidence나 container/job 수준 sandbox가 아니다. command job은 staged `package-lock.json` SHA-256이 runner image에 bake된 dependency lock digest와 다르면 child를 시작하지 않는다. 자동 GC·retention·quota가 없으므로 DB verification row가 참조할 수 있는 `runner_workspace_stage` volume을 수동 정리하거나 새 volume으로 교체하지 않는다.
 8. `codex_cli`는 현재 capability가 없으므로 의도적으로 preflight 차단된다. host `~/.codex`, `OPENAI_API_KEY`, DB/API/bootstrap token, Docker socket을 runner에 mount하지 않고 child에는 scrubbed 환경만 직접 전달한다. 다만 child와 runner는 같은 container·UID·PID namespace를 공유하므로 credential isolation은 제공하지 않는다. Codex credential broker와 egress 정책은 별도 승인·설계 후에만 추가한다.
 
-현재 Compose의 Worker에는 `projects/default`와 `runtime/agents` mount가 없다. raw source는 `runner-stage`만 읽고 runner에는 sanitized read-only stage만 전달된다. 이 mount 제거는 Worker source 접근을 차단하지만 per-job container/network none, immutable evidence, Reviewer snapshot pinning이 구현되기 전에는 physical runner isolation을 주장하지 않는다.
+현재 Compose의 Worker에는 `projects/default`와 `runtime/agents` mount가 없다. raw source는 `runner-stage`만 읽고 runner에는 sanitized read-only generation volume만 전달된다. Builder→Reviewer original logical workspace/generation/fingerprint pin은 구현되었지만 이 mount 제거와 pin이 per-job Docker/VM, per-job network-none, immutable evidence store, RLS를 대신하지는 않는다.
 
 ### HTTP JSON
 
@@ -137,13 +138,13 @@ DB migration, scheduler, 상태 저장 흐름 확인 전용이다. 실제 산출
 - 새 Wiki 지식과 Skill: 사람 승인
 - 외부 메시지, 배포, 결제, 삭제: 사람 승인
 - Runtime의 완료 요청: 최대 `in_review`
-- Issue `done`: Worker PASS batch → 현재 review cycle의 Reviewer 재실행 PASS batch → 같은 회사의 인증된 `owner` 또는 `reviewer` review action 순서로 확정. 이 권한 검사는 application level이며 DB service role/RLS가 아니다.
+- Issue `done`: Builder PASS batch와 source run pin → Builder original logical workspace·generation·workspace fingerprint의 Reviewer 재실행 PASS batch → 같은 회사의 인증된 `owner` 또는 `reviewer` review action 순서로 확정. legacy/무효 pin이면 Reviewer는 `review_generation_pin_missing`으로 `blocked`, approve는 `409`이다. 이 권한 검사는 application level이며 DB service role/RLS가 아니다.
 - Goal `achieved`: 모든 Issue `done`과 work product 존재 필요
 - confidence 0.8 미만 또는 evidence 없는 기억: 자동 폐기
 
 ## 배포와 마이그레이션
 
-API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migration은 하나의 DB session에서 advisory lock을 유지하고 파일별 transaction으로 순차 적용된다. `009_issue_verifier_registry.sql`은 기존 Issue의 `acceptance_criteria`가 문자열 배열인지 preflight한다. 비문자 JSON 원소가 있으면 자동 변환하지 않고 migration을 중단하므로, 배포 전에 해당 legacy Issue를 명시적으로 정리해야 한다. `010_issue_execution_contract.sql`은 기존 Issue에 계약을 추측해 backfill하지 않는다. `011_auth_identity.sql`은 principal·membership·token hash와 human actor audit column을 추가한다. `012_workspace_references.sql`은 Agent/Project에 logical workspace 열을 추가한다. raw legacy `workspace_path`만 남은 row는 Runtime에서 fail-closed지만, owner는 `PATCH /api/agents/:id/policy` 또는 대시보드 Agent 정책에서 logical reference나 기본 workspace로 전환할 수 있다. P0-3b에서 migrator/API/Worker DB role을 분리하면 이 start-time migration topology도 one-shot migration service로 바꿔야 한다.
+API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migration은 하나의 DB session에서 advisory lock을 유지하고 파일별 transaction으로 순차 적용된다. `009_issue_verifier_registry.sql`은 기존 Issue의 `acceptance_criteria`가 문자열 배열인지 preflight한다. 비문자 JSON 원소가 있으면 자동 변환하지 않고 migration을 중단하므로, 배포 전에 해당 legacy Issue를 명시적으로 정리해야 한다. `010_issue_execution_contract.sql`은 기존 Issue에 계약을 추측해 backfill하지 않는다. `011_auth_identity.sql`은 principal·membership·token hash와 human actor audit column을 추가한다. `012_workspace_references.sql`은 Agent/Project에 logical workspace 열을 추가한다. `013_verification_generation_pin.sql`은 verification run generation·original logical workspace provenance와 Issue review-source pointer를 추가하지만 기존 run/`in_review`에 값을 추측해 채우지 않는다. 따라서 legacy `in_review`는 Reviewer checkout에서 fail-closed로 `blocked`되며 Builder를 새로 실행해야 한다. raw legacy `workspace_path`만 남은 row는 Runtime에서 fail-closed지만, owner는 `PATCH /api/agents/:id/policy` 또는 대시보드 Agent 정책에서 logical reference나 기본 workspace로 전환할 수 있다. P0-3b에서 migrator/API/Worker DB role을 분리하면 이 start-time migration topology도 one-shot migration service로 바꿔야 한다.
 
 운영 절차:
 
@@ -204,8 +205,9 @@ preflight blocker는 heartbeat run과 Runtime 비용을 만들지 않는다. 같
 
 - `/api/issues/:id/activity`의 최신 `verificationRuns`와 `verificationResults`를 먼저 확인한다. checkpoint `verification` 문자열은 관찰 메모이며 PASS 근거가 아니다.
 - current `criteriaRevision`과 `executionContractRevision`/digest의 모든 Worker result가 `pass`인지, legacy 또는 미등록 verifier가 없는지 확인한다.
-- `workspace.file.v1`이면 runner artifact manifest의 relative path, SHA-256, size, logical resolved-path hash와 stage freshness를 확인한다. command verifier면 fixed key의 exit code, timeout, redaction된 output excerpt를 확인한다.
-- Worker batch는 통과했지만 `done`이 거부되면 Reviewer Worker를 wake해 현재 `criteriaRevision`·`statusVersion`·`executionContractRevision`/digest의 별도 Reviewer batch가 PASS했는지 확인한다. Reviewer run 자체가 `error`면 Issue는 `in_review`에 남으므로 runtime/DB 오류를 복구한 뒤 wake한다.
+- `workspace.file.v1`이면 runner artifact manifest의 relative path, SHA-256, size, logical resolved-path hash와 Builder generation provenance를 확인한다. command verifier면 fixed key의 exit code, timeout, redaction된 output excerpt를 확인한다.
+- Worker batch는 통과했지만 `done`이 거부되면 `reviewSourceVerificationRunId`가 Builder PASS run을 가리키는지, Builder/Reviewer의 `generationId`, `generationContentSha256`, `generationStageFormatVersion`, `workspaceFingerprint`와 original logical workspace가 모두 같은지 확인한다. Reviewer는 현재 Agent/Project workspace 설정이 아니라 이 stored source를 재현해야 한다. Reviewer run 자체가 `error`면 Issue는 `in_review`에 남으므로 runtime/DB 오류를 복구한 뒤 wake한다.
+- `review_generation_pin_missing`이면 legacy 또는 무효 review source다. current `in_review`를 직접 고치지 말고 Issue를 `todo`로 재개해 Builder가 새 generation evidence를 만들도록 한다.
 - checkpoint blocker가 비어 있는지 확인한 뒤, verifier 설정 또는 실제 산출물을 보강하고 새 반복을 실행한다.
 
 ### DB 연결 실패

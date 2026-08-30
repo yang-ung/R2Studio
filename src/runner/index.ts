@@ -18,6 +18,7 @@ const RUNNER_MAX_CONCURRENT_JOBS_ENV = "R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS";
 const RUNNER_MAX_TIMEOUT_MS_ENV = "R2STUDIO_RUNNER_MAX_TIMEOUT_MS";
 const RUNNER_DEPENDENCY_LOCK_DIGEST_FILE = ".runner-package-lock.sha256";
 const RUNNER_STAGE_FRESHNESS_SOCKET_ENV = "R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET";
+const RUNNER_STAGE_ROOT_ENV = "R2STUDIO_RUNNER_STAGE_ROOT";
 
 async function main(): Promise<void> {
   const token = loadToken(process.env);
@@ -33,10 +34,12 @@ async function main(): Promise<void> {
   const dependencyLockDigest = loadDependencyLockDigest();
   const stageFreshnessSocket = process.env[RUNNER_STAGE_FRESHNESS_SOCKET_ENV]?.trim();
   if (!stageFreshnessSocket || !isAbsolute(stageFreshnessSocket)) throw new Error(`${RUNNER_STAGE_FRESHNESS_SOCKET_ENV}은 절대 경로여야 합니다.`);
+  const stageRoot = process.env[RUNNER_STAGE_ROOT_ENV]?.trim();
+  if (!stageRoot || !isAbsolute(stageRoot)) throw new Error(`${RUNNER_STAGE_ROOT_ENV}은 절대 경로여야 합니다.`);
   const executor = new FixedCommandVerifierExecutor({ workspaceRoots, jobRoot, maxConcurrentJobs, maxTimeoutMs, dependencyLockDigest });
   const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots });
   const stageFreshnessValidator = new UnixSocketStageFreshnessValidator({ socketPath: stageFreshnessSocket });
-  const verificationBatchExecutor = new FixedVerificationBatchExecutor({ workspaceRoots, commandVerifierExecutor: executor, workspaceFileVerifierExecutor, stageFreshnessValidator });
+  const verificationBatchExecutor = new FixedVerificationBatchExecutor({ stageRoot, commandVerifierExecutor: executor, workspaceFileVerifierExecutor, stageFreshnessValidator });
   const app = createRunnerApp({
     token,
     executor,

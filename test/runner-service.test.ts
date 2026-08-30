@@ -11,7 +11,8 @@ import { FixedCommandVerifierExecutor, type CommandVerifierExecutor } from "../s
 import { FixedVerificationBatchExecutor } from "../src/runner/verification-batch-executor.js";
 import { FixedWorkspaceFileVerifierExecutor } from "../src/runner/workspace-file-executor.js";
 import { RunnerRequestError } from "../src/runner/contracts.js";
-import type { StageFreshnessValidator } from "../src/runner/stage-freshness.js";
+import { stageRunnerWorkspaces } from "../src/runner/workspace-stage.js";
+import type { StageFreshnessExpectation, StageFreshnessValidator } from "../src/runner/stage-freshness.js";
 import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 import { VERIFIER_REGISTRY_DIGEST, verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
 import type { RunnerCommandVerifierRequest, RunnerCommandVerifierResult, RunnerVerificationBatchRequest, RunnerVerificationBatchResult, RunnerWorkspaceFileVerifierRequest, RunnerWorkspaceFileVerifierResult } from "../src/shared/runner-contract.js";
@@ -29,11 +30,11 @@ class RecordingExecutor implements CommandVerifierExecutor {
 }
 
 class RecordingStageFreshnessValidator implements StageFreshnessValidator {
-  public readonly requests: Array<{ rootKey: string; relativePath: string; fingerprint: string }> = [];
+  public readonly requests: Array<{ rootKey: string; relativePath: string; expected: StageFreshnessExpectation }> = [];
   public rejectOnCall: number | undefined;
 
-  public async assertFresh(workspace: { rootKey: string; relativePath: string }, expectedStageFingerprint: string): Promise<void> {
-    this.requests.push({ ...workspace, fingerprint: expectedStageFingerprint });
+  public async assertFresh(workspace: { rootKey: string; relativePath: string }, expected: StageFreshnessExpectation): Promise<void> {
+    this.requests.push({ ...workspace, expected });
     if (this.rejectOnCall === this.requests.length) {
       throw new RunnerRequestError(422, "published runner stage가 현재 trusted source와 일치하지 않습니다.");
     }
@@ -187,15 +188,18 @@ test("runner는 staged workspace에서 workspace.file artifact를 만들고 raw 
 
 test("runner verification batch는 하나의 stage fingerprint로 command·artifact evidence를 묶고 strict 계약을 강제한다", async () => {
   const root = await mkdtemp(join(tmpdir(), "r2studio-runner-batch-service-"));
-  const workspaceRoot = join(root, "workspaces");
-  const workspace = join(workspaceRoot, "project");
-  await mkdir(workspace, { recursive: true });
-  await writeFile(join(workspace, "report.md"), "verified batch artifact", "utf8");
+  const agentSource = join(root, "agents");
+  const projectSource = join(root, "project");
+  const stageRoot = join(root, "stage");
+  await Promise.all([mkdir(agentSource, { recursive: true }), mkdir(projectSource, { recursive: true })]);
+  await writeFile(join(projectSource, "report.md"), "verified batch artifact", "utf8");
+  const staged = await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot: stageRoot });
+  const workspace = join(stageRoot, "generations", staged.generation.generationId, "projects", "default");
   const commandExecutor = new RecordingExecutor();
-  const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: { projects: workspaceRoot } });
+  const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: {} });
   const stageFreshnessValidator = new RecordingStageFreshnessValidator();
   const verificationBatchExecutor = new FixedVerificationBatchExecutor({
-    workspaceRoots: { projects: workspaceRoot },
+    stageRoot,
     commandVerifierExecutor: commandExecutor,
     workspaceFileVerifierExecutor,
     stageFreshnessValidator
@@ -224,6 +228,7 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
     assert.equal(response.status, 200);
     assert.match(body.result.workspaceFingerprint, /^[a-f0-9]{64}$/);
     assert.equal(body.result.registryDigest, VERIFIER_REGISTRY_DIGEST);
+    assert.deepEqual(body.result.generation, staged.generation);
     assert.equal(body.result.results.length, 2);
     assert.equal(body.result.results[0]?.outcome, "pass");
     assert.equal(body.result.results[1]?.artifact?.relativePath, "report.md");
@@ -231,8 +236,10 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
     assert.equal(commandExecutor.requests.length, 1);
     assert.equal(commandExecutor.requests[0]?.workspaceFingerprint, body.result.workspaceFingerprint);
     assert.equal(stageFreshnessValidator.requests.length, 2);
-    assert.equal(stageFreshnessValidator.requests[0]?.fingerprint, body.result.workspaceFingerprint);
-    assert.equal(stageFreshnessValidator.requests[1]?.fingerprint, body.result.workspaceFingerprint);
+    assert.equal(stageFreshnessValidator.requests[0]?.expected.workspaceFingerprint, body.result.workspaceFingerprint);
+    assert.equal(stageFreshnessValidator.requests[1]?.expected.workspaceFingerprint, body.result.workspaceFingerprint);
+    assert.deepEqual(stageFreshnessValidator.requests[0]?.expected.generation, staged.generation);
+    assert.deepEqual(stageFreshnessValidator.requests[1]?.expected.generation, staged.generation);
     assert.equal(JSON.stringify(body).includes(workspace), false);
 
     const rawPath = await fetch(`${runner.baseUrl}/v1/jobs`, {
@@ -264,17 +271,107 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
   }
 });
 
-test("runner verification batch는 trusted stager freshness가 없거나 batch 중 source가 바뀌면 PASS를 반환하지 않는다", async () => {
-  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-batch-stale-"));
-  const workspaceRoot = join(root, "workspaces");
-  const workspace = join(workspaceRoot, "project");
-  await mkdir(workspace, { recursive: true });
-  await writeFile(join(workspace, "report.md"), "verified batch artifact", "utf8");
+test("Reviewer batch는 G2 current pointer와 무관하게 pin된 G1만 실행하고 잘못된 pin을 fail-closed 한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-review-generation-"));
+  const agentSource = join(root, "agents");
+  const projectSource = join(root, "project");
+  const stageRoot = join(root, "stage");
+  await Promise.all([mkdir(agentSource, { recursive: true }), mkdir(projectSource, { recursive: true })]);
+  await writeFile(join(projectSource, "report.md"), "generation one artifact", "utf8");
+  const generationOne = await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot: stageRoot });
+  const generationOneWorkspace = join(stageRoot, "generations", generationOne.generation.generationId, "projects", "default");
+  const generationOneWorkspaceFingerprint = await fingerprintVerifierWorkspace(generationOneWorkspace);
+  const reviewerPin = {
+    ...generationOne.generation,
+    workspace: { rootKey: "projects", relativePath: "default" },
+    workspaceFingerprint: generationOneWorkspaceFingerprint
+  };
+  await writeFile(join(projectSource, "report.md"), "generation two artifact", "utf8");
+  const generationTwo = await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot: stageRoot });
+
   const commandExecutor = new RecordingExecutor();
-  const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: { projects: workspaceRoot } });
+  const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: {} });
   const stageFreshnessValidator = new RecordingStageFreshnessValidator();
   const verificationBatchExecutor = new FixedVerificationBatchExecutor({
-    workspaceRoots: { projects: workspaceRoot },
+    stageRoot,
+    commandVerifierExecutor: commandExecutor,
+    workspaceFileVerifierExecutor,
+    stageFreshnessValidator
+  });
+  const runner = await startRunner(createRunnerApp({ token, executor: commandExecutor, workspaceFileVerifierExecutor, verificationBatchExecutor, enableLegacyVerifierOperations: false, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }));
+  try {
+    assert.notEqual(generationOne.generation.generationId, generationTwo.generation.generationId);
+    const reviewerResponse = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest({ pinnedGeneration: reviewerPin }))
+    });
+    const reviewerBody = await reviewerResponse.json() as { result: RunnerVerificationBatchResult };
+    assert.equal(reviewerResponse.status, 200);
+    assert.deepEqual(reviewerBody.result.generation, generationOne.generation);
+    assert.equal(reviewerBody.result.workspaceFingerprint, generationOneWorkspaceFingerprint);
+    assert.equal(reviewerBody.result.artifactManifest[0]?.sha256, createHash("sha256").update("generation one artifact").digest("hex"));
+    assert.equal(stageFreshnessValidator.requests.length, 0);
+    assert.equal(commandExecutor.requests.length, 1);
+
+    const executedJobs = commandExecutor.requests.length;
+    const unknownGeneration = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest({
+        pinnedGeneration: { ...reviewerPin, generationId: "00000000-0000-4000-8000-000000000997" }
+      }))
+    });
+    assert.equal(unknownGeneration.status, 422);
+
+    const mismatchedGenerationMetadata = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest({
+        pinnedGeneration: { ...reviewerPin, contentSha256: "0".repeat(64) }
+      }))
+    });
+    assert.equal(mismatchedGenerationMetadata.status, 422);
+
+    const mismatchedWorkspaceFingerprint = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest({
+        pinnedGeneration: { ...reviewerPin, workspaceFingerprint: "0".repeat(64) }
+      }))
+    });
+    assert.equal(mismatchedWorkspaceFingerprint.status, 422);
+
+    const mismatchedLogicalWorkspace = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest({
+        workspace: { rootKey: "agents", relativePath: "default" },
+        pinnedGeneration: reviewerPin
+      }))
+    });
+    assert.equal(mismatchedLogicalWorkspace.status, 422);
+    assert.equal(commandExecutor.requests.length, executedJobs);
+    assert.equal(stageFreshnessValidator.requests.length, 0);
+  } finally {
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runner verification batch는 trusted stager freshness가 없거나 batch 중 source가 바뀌면 PASS를 반환하지 않는다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-batch-stale-"));
+  const agentSource = join(root, "agents");
+  const projectSource = join(root, "project");
+  const stageRoot = join(root, "stage");
+  await Promise.all([mkdir(agentSource, { recursive: true }), mkdir(projectSource, { recursive: true })]);
+  await writeFile(join(projectSource, "report.md"), "verified batch artifact", "utf8");
+  await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot: stageRoot });
+  const commandExecutor = new RecordingExecutor();
+  const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: {} });
+  const stageFreshnessValidator = new RecordingStageFreshnessValidator();
+  const verificationBatchExecutor = new FixedVerificationBatchExecutor({
+    stageRoot,
     commandVerifierExecutor: commandExecutor,
     workspaceFileVerifierExecutor,
     stageFreshnessValidator
@@ -478,7 +575,7 @@ function verificationBatchRequest(overrides: Partial<RunnerVerificationBatchRequ
     payload: {
       requestId: "00000000-0000-4000-8000-000000000001",
       criteriaContractDigest: "a".repeat(64),
-      workspace: { rootKey: "projects", relativePath: "project" },
+      workspace: { rootKey: "projects", relativePath: "default" },
       criteria: [
         { criterionId: "typecheck", verifierKey: "npm.typecheck.v1", verifierDefinitionDigest: verifierDefinitionDigest("npm.typecheck.v1")! },
         { criterionId: "report", verifierKey: "workspace.file.v1", verifierDefinitionDigest: verifierDefinitionDigest("workspace.file.v1")!, artifactPath: "report.md" }

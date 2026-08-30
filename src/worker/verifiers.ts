@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createRunnerClientFromEnvironment, parseRunnerVerificationBatchResult, type RunnerClient } from "./runner-client.js";
 import { redactText } from "../shared/redaction.js";
 import { relativeArtifactPathSchema, type ArtifactManifestEntry as SharedArtifactManifestEntry } from "../shared/verifier-artifact.js";
+import { sameRunnerGeneration, type RunnerGeneration, type RunnerGenerationPin } from "../shared/runner-generation.js";
 import type { RunnerVerificationBatchCriterion, RunnerVerificationBatchCriterionResult, RunnerWorkspaceReference } from "../shared/runner-contract.js";
 import {
   VERIFIER_REGISTRY_DIGEST,
@@ -86,7 +87,9 @@ export interface VerificationBatch {
   outcome: VerificationBatchOutcome;
   registryDigest: string;
   contractDigest: string;
+  workspace: RunnerWorkspaceReference | null;
   workspaceFingerprint: string;
+  generation: RunnerGeneration | null;
   environmentFingerprint: Record<string, string>;
   artifactManifest: ArtifactManifestEntry[];
   artifactManifestSha256: string;
@@ -110,7 +113,7 @@ export function criteriaContractDigest(criteria: readonly IssueCriterionContract
  * verification batch의 source 접근·fingerprint·artifact capture는 Runner만 한다.
  * Worker는 source-controlled criterion 계약과 Runner 응답의 상호 결속만 검증한다.
  */
-export async function evaluateVerificationBatch(input: { criteria: readonly IssueCriterionContract[]; workspace: RunnerWorkspaceReference | null; runnerClient?: RunnerClient }): Promise<VerificationBatch> {
+export async function evaluateVerificationBatch(input: { criteria: readonly IssueCriterionContract[]; workspace: RunnerWorkspaceReference | null; pinnedGeneration?: RunnerGenerationPin; runnerClient?: RunnerClient }): Promise<VerificationBatch> {
   const localStartedAt = new Date();
   const startedAtMs = localStartedAt.getTime();
   const contractDigest = criteriaContractDigest(input.criteria);
@@ -134,6 +137,7 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
   }
 
   let workspaceFingerprint = sha256(workspace ? "unavailable:runner-verification-batch" : "unavailable:workspace");
+  let generation: RunnerGeneration | null = null;
   let environmentFingerprint: Record<string, string> = { runner: "unavailable", registryDigest: VERIFIER_REGISTRY_DIGEST };
   let artifactManifest: ArtifactManifestEntry[] = [];
   let artifactManifestSha256 = sha256(stableJson(artifactManifest));
@@ -147,10 +151,12 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
         requestId,
         criteriaContractDigest: contractDigest,
         workspace,
+        ...(input.pinnedGeneration ? { pinnedGeneration: input.pinnedGeneration } : {}),
         criteria: prepared.map((item) => item.request)
       }));
-      validateRunnerBatchResponse(response, requestId, contractDigest, prepared);
+      validateRunnerBatchResponse(response, requestId, contractDigest, prepared, input.pinnedGeneration);
       workspaceFingerprint = response.workspaceFingerprint;
+      generation = response.generation;
       environmentFingerprint = response.environmentFingerprint;
       artifactManifest = response.artifactManifest;
       artifactManifestSha256 = response.artifactManifestSha256;
@@ -178,7 +184,9 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
     outcome: aggregateBatchOutcome(results),
     registryDigest: VERIFIER_REGISTRY_DIGEST,
     contractDigest,
+    workspace,
     workspaceFingerprint,
+    generation,
     environmentFingerprint,
     artifactManifest,
     artifactManifestSha256,
@@ -186,6 +194,10 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
     finishedAt,
     results
   };
+}
+
+export function hasVerificationGeneration(batch: Pick<VerificationBatch, "generation">): batch is Pick<VerificationBatch, "generation"> & { generation: RunnerGeneration } {
+  return batch.generation !== null;
 }
 
 export function isCompletePassingBatch(criteria: readonly IssueCriterionContract[], batch: Pick<VerificationBatch, "outcome" | "registryDigest" | "contractDigest" | "artifactManifest" | "artifactManifestSha256">, results: readonly VerificationResult[]): boolean {
@@ -264,13 +276,17 @@ function validateRunnerBatchResponse(
   response: ReturnType<typeof parseRunnerVerificationBatchResult>,
   requestId: string,
   contractDigest: string,
-  prepared: readonly Extract<PreparedRunnerCriterion, { kind: "runner" }>[]
+  prepared: readonly Extract<PreparedRunnerCriterion, { kind: "runner" }>[],
+  pinnedGeneration: RunnerGenerationPin | undefined
 ): void {
   if (response.requestId !== requestId) throw new Error("runner verification batch requestId가 요청과 일치하지 않습니다.");
   if (response.registryDigest !== VERIFIER_REGISTRY_DIGEST || response.environmentFingerprint.registryDigest !== VERIFIER_REGISTRY_DIGEST) {
     throw new Error("runner verification batch registry digest가 Worker registry와 일치하지 않습니다.");
   }
   if (response.criteriaContractDigest !== contractDigest) throw new Error("runner verification batch criteria contract digest가 요청과 일치하지 않습니다.");
+  if (pinnedGeneration && (!sameRunnerGeneration(response.generation, pinnedGeneration) || response.workspaceFingerprint !== pinnedGeneration.workspaceFingerprint)) {
+    throw new Error("runner verification batch generation이 Reviewer가 pin한 Builder evidence와 일치하지 않습니다.");
+  }
   const startedAt = Date.parse(response.startedAt);
   const finishedAt = Date.parse(response.finishedAt);
   if (!Number.isFinite(startedAt) || !Number.isFinite(finishedAt) || finishedAt < startedAt) throw new Error("runner verification batch timestamp가 올바르지 않습니다.");

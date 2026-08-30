@@ -15,7 +15,11 @@ import { resolveWorkspaceReference, type WorkspaceRoots } from "../worker/worksp
 import { RunnerRequestError } from "./contracts.js";
 
 export interface WorkspaceFileVerifierExecutor {
-  execute(input: RunnerWorkspaceFileVerifierRequest): Promise<RunnerWorkspaceFileVerifierResult>;
+  execute(input: RunnerWorkspaceFileVerifierRequest, executionOptions?: WorkspaceFileVerifierExecutionOptions): Promise<RunnerWorkspaceFileVerifierResult>;
+}
+
+export interface WorkspaceFileVerifierExecutionOptions {
+  workspaceRoots?: WorkspaceRoots;
 }
 
 export interface FixedWorkspaceFileVerifierExecutorOptions {
@@ -30,7 +34,7 @@ export interface FixedWorkspaceFileVerifierExecutorOptions {
 export class FixedWorkspaceFileVerifierExecutor implements WorkspaceFileVerifierExecutor {
   public constructor(private readonly options: FixedWorkspaceFileVerifierExecutorOptions) {}
 
-  public async execute(input: RunnerWorkspaceFileVerifierRequest): Promise<RunnerWorkspaceFileVerifierResult> {
+  public async execute(input: RunnerWorkspaceFileVerifierRequest, executionOptions: WorkspaceFileVerifierExecutionOptions = {}): Promise<RunnerWorkspaceFileVerifierResult> {
     const startedAt = Date.now();
     if (input.verifierDefinitionDigest !== verifierDefinitionDigest(input.verifierKey)) {
       throw new RunnerRequestError(422, "runner workspace file verifier definition digest가 registry와 일치하지 않습니다.");
@@ -38,7 +42,7 @@ export class FixedWorkspaceFileVerifierExecutor implements WorkspaceFileVerifier
     if (!relativeArtifactPathSchema.safeParse(input.artifactPath).success) {
       throw new RunnerRequestError(422, "runner artifactPath가 안전한 상대 경로가 아닙니다.");
     }
-    const workspace = await resolveWorkspaceReference(input.workspace, this.options.workspaceRoots).catch(() => {
+    const workspace = await resolveWorkspaceReference(input.workspace, executionOptions.workspaceRoots ?? this.options.workspaceRoots).catch(() => {
       throw new RunnerRequestError(422, "runner workspace reference가 허용 root의 실제 디렉터리를 가리키지 않습니다.");
     });
     const stagedWorkspaceFingerprint = await fingerprintVerifierWorkspace(workspace.path).catch(() => {

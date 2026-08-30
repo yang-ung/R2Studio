@@ -2,7 +2,7 @@
 
 R2Studio는 목표를 Issue로 분해하고 AI 직원이 제한된 실행 루프 안에서 작업한 뒤, 산출물과 검증 근거를 사람에게 인계하는 회사 운영 시스템이다. 대화 전문을 장기기억으로 취급하지 않고, 승인된 지식만 Wiki로 재사용한다.
 
-> 현재 단계: `0.1.0` 내부 운영 프로토타입. Bearer 인증, 회사 membership 역할 검사, logical workspace/HTTP runtime egress 정책, 기본 redaction은 구현되어 있다. 그러나 Worker service identity, PostgreSQL service role/RLS, OIDC, 적대적 Runtime의 물리적 격리, 프로덕션 관측성은 아직 구현되지 않았다.
+> 현재 단계: `0.1.0` 내부 운영 프로토타입. Bearer 인증, 회사 membership 역할 검사, logical workspace/HTTP runtime egress 정책, 기본 redaction, runner generation 기반 Builder→Reviewer evidence 결속은 구현되어 있다. 그러나 Worker service identity, PostgreSQL service role/RLS, job별 Docker/VM 격리, WORM evidence store, 자동 generation 보존·정리, 프로덕션 관측성은 아직 구현되지 않았다.
 
 ## 핵심 실행 모델
 
@@ -19,8 +19,8 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 - Worker는 기한이 된 직원을 선택하고, 해당 직원에게 할당된 실행 가능한 Issue를 원자적으로 checkout한다.
 - 새 Issue는 scope, 허용 도구, 위험도, 반복·시간·비용 한도, 중단 조건, rollback, escalation owner를 담은 revision 실행 계약을 함께 생성한다. API 경로는 새 snapshot만 추가하고, Worker는 Runtime을 호출하거나 비용을 예약하기 전에 이 계약과 직원 정책을 검사한다.
 - Runtime은 역할·업무·승인된 Wiki·승인된 Skill을 받아 구조화된 결과를 반환한다.
-- Worker는 source-controlled criterion 계약을 trusted runner의 단일 verification batch로 요청하고, Runtime의 자기보고와 분리된 결과만 저장한다.
-- Worker batch가 PASS한 완료 요청은 자동 `done`이 아니라 `in_review`로 전환되고, Reviewer Worker가 현재 review cycle용 별도 batch를 재실행한 뒤 인증된 `owner` 또는 `reviewer`의 review action으로만 `done`이 된다.
+- Worker는 source-controlled criterion 계약을 trusted runner의 단일 verification batch로 요청하고, Runtime의 자기보고와 분리된 generation provenance 결과만 저장한다.
+- Builder batch가 PASS한 완료 요청은 자동 `done`이 아니라 `in_review`로 전환되며, 그 Builder run의 original logical workspace, generation, workspace fingerprint를 Issue에 pin한다. Reviewer는 자신의 현재 workspace 설정이나 raw source의 현재 상태가 아니라 이 exact pin에서 별도 batch를 재실행하고, 인증된 `owner` 또는 `reviewer`의 review action으로만 `done`이 된다.
 - 근거가 없거나 blocker가 있으면 `blocked`로 전환되고 다음 행동을 checkpoint에 남긴다.
 - 기억 후보는 근거와 신뢰도 검사를 통과해도 사람이 승인하기 전에는 Wiki 컨텍스트에 포함되지 않는다.
 
@@ -32,7 +32,7 @@ Goal → Project → Issue → Heartbeat Run → Checkpoint → Work Product
 - revision·SHA-256으로 식별하는 Issue 실행 계약 snapshot, checkout lease, 위험·도구·예산 사전 차단
 - OpenAI Responses, Codex CLI, HTTP JSON, 결정론적 런타임
 - Wiki 범위·태그·권위·만료·출처 기반 컨텍스트 선택
-- criterion ID·revision·registry batch·artifact hash 기반 완료 검증
+- criterion ID·revision·registry batch·artifact hash·runner generation 기반 완료 검증
 - Issue 의존성 차단, checkpoint, work product, activity 기록
 - 기억 후보 승인·반려 및 회사 Wiki 승격
 - React 운영 대시보드와 Express REST API
@@ -64,7 +64,7 @@ curl --fail \
 
 대시보드는 Bearer token과 선택적인 회사 ID를 브라우저 `sessionStorage`에만 보관하고 API 요청에 전송한다. owner는 Agent 정책에서 기본 또는 명시적 logical workspace를 설정할 수 있고, operator/owner는 Project 생성 때 `{ rootKey, relativePath }`를 지정할 수 있다. Compose 기본값은 현재 저장소를 **network 없는 `runner-stage`만** `projects/default` source로 읽으므로, Project에는 `rootKey: "projects"`, `relativePath: "default"`를 사용할 수 있다. 다른 trusted source를 연결하려면 `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH`를 그 디렉터리로 설정한다.
 
-`codex_cli`, `npm.*.v1`, `workspace.file.v1` verifier는 Worker 내부에서 실행되지 않는다. `runner` Compose profile은 기본 비활성이며, 현재 authenticated health/capability probe와 고정 `verification_batch`를 제공한다. Worker는 raw workspace를 mount·resolve·fingerprint·artifact capture하지 않고 logical workspace, criterion ID/key/definition digest와 `workspace.file.v1`의 안전한 `artifactPath`만 보낸다. raw Agent/Project source는 network 없는 trusted `runner-stage`만 읽고, runner는 exclusion 규칙에 정의된 credential·생성물 경로를 제외한 named-volume stage만 read-only로 받는다. runner가 stage fingerprint·환경 fingerprint·manifest hash를 계산하고, 고정 npm key/digest/timeout과 image lock digest를 대조한 뒤 command/file evidence를 한 batch로 반환한다. 시작하려면 32 byte 이상 token과 Worker URL을 함께 명시한다.
+`codex_cli`, `npm.*.v1`, `workspace.file.v1` verifier는 Worker 내부에서 실행되지 않는다. `runner` Compose profile은 기본 비활성이며 authenticated health/capability probe와 고정 `verification_batch`를 제공한다. Worker는 raw workspace를 mount·resolve·fingerprint·artifact capture하지 않고 logical workspace, criterion ID/key/definition digest와 `workspace.file.v1`의 안전한 `artifactPath`만 보낸다. raw Agent/Project source는 network 없는 trusted `runner-stage`만 읽고, stager는 sanitized tree를 `generations/<uuid>`에 publish한 뒤 `current.v1.json` pointer를 원자적으로 바꾼다. runner는 이 named volume을 read-only로 받고 batch 하나가 시작할 때 generation 하나를 고정한다. runner가 workspace fingerprint·generation metadata·환경 fingerprint·manifest hash를 계산하고, 고정 npm key/digest/timeout과 image lock digest를 대조한 뒤 command/file evidence를 반환한다. 시작하려면 32 byte 이상 token과 Worker URL을 함께 명시한다.
 
 ```bash
 export R2STUDIO_RUNNER_TOKEN="$(openssl rand -hex 32)"
@@ -74,7 +74,7 @@ docker compose --profile runner up --build
 
 runner가 `ready=false`, 도달 불가, 인증 실패, registry digest 불일치이거나 필요한 capability를 광고하지 않으면 Worker는 heartbeat run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단한다. bundled runner의 `ready=true`는 persistent stager의 lightweight control-socket probe까지 성공한 경우에만 나온다. stager 또는 UDS가 사라지면 health가 capability를 비우므로 Worker preflight가 batch 실행 전에 차단한다. URL과 token을 모두 설정한 Worker는 기동 race를 피하려고 최대 `R2STUDIO_RUNNER_STARTUP_WAIT_MS` 동안 ready health만 기다리며, timeout이면 Issue를 임의로 blocked로 만들지 않고 non-zero 종료한다. 이 checkpoint에는 Codex capability가 없으므로 `codex_cli` Agent는 의도적으로 차단된다.
 
-stage는 자동 동기화되지 않는다. 지속 실행 중인 network 없는 `runner-stage`가 batch 시작·종료에 현재 raw source와 published sanitized stage의 fingerprint를 Unix socket으로 비교하므로, 포함된 tree가 바뀐 상태에서는 stale stage가 PASS가 아니라 runner batch 오류가 된다. 시작 시 stale socket inode를 먼저 제거하고 Compose healthcheck는 실제 lightweight probe 응답을 확인한다. socket은 최대 8개 연결, source hash 검사는 1개 실행·2개 대기로 제한되며 read/check deadline을 넘거나 과부하가 나면 runner batch는 `422`로 fail-closed 한다. `runner-stage`는 live runner 옆 in-place 재stage를 막기 위해 자동 재시작하지 않는다. 변경을 반영하려면 Worker와 runner를 멈춘 상태에서 `runner-stage`를 강제 재생성해야 한다. raw source는 stage publish 중 path 교체가 없는 operator-owned trusted tree여야 하며, concurrent symlink replacement를 완전히 막는 immutable generation/no-follow descriptor traversal은 아직 없다. excluded file 변경은 fingerprint 대상이 아니며, `workspace.file.v1` artifact도 sanitized stage 안에 있어야 하므로 제외된 경로는 완료 근거가 될 수 없다. 현재 exclusion 목록은 secret scanner가 아니므로, 알려지지 않은 이름의 비밀을 workspace에 두면 안 된다. Codex credential/egress broker, job 단위 격리, immutable evidence와 snapshot pinning이 완료되기 전에는 physical runner isolation이나 무인 Builder→verifier 파이프라인을 주장하지 않는다. `sessionStorage` 보관은 운영 secret manager나 SSO를 대체하지 않는다.
+stage는 자동 동기화되지 않는다. `runner-stage`는 시작 때 새 sanitized generation을 `.publishing/<uuid>`에 완성한 뒤 `generations/<uuid>`로 publish하고 `current.v1.json`을 원자적으로 교체한다. 이전 generation은 삭제하지 않으므로 이미 pin된 Reviewer가 같은 bytes를 다시 읽을 수 있다. Builder batch는 현재 pointer와 raw source/current generation workspace fingerprint가 시작·종료 모두 일치할 때만 성공하고, pointer 또는 source 변경은 `422`로 fail-closed 한다. Reviewer batch는 Builder가 저장한 original logical workspace, generation ID·content SHA-256·stage format·workspace fingerprint를 request pin으로 보내며, Reviewer의 현재 workspace 설정과 raw source freshness를 재검사하지 않는다. pin이 없거나 무효인 기존 `in_review` Issue는 Reviewer checkout에서 `review_generation_pin_missing`으로 `blocked`되고, approve도 `409`으로 거부된다. 시작 시 stale socket inode를 제거하고 Compose healthcheck는 실제 lightweight probe 응답을 확인한다. socket은 최대 8개 연결, source hash 검사는 1개 실행·2개 대기로 제한되며 read/check deadline을 넘거나 과부하가 나면 runner batch는 `422`로 fail-closed 한다. 변경 반영과 안전한 재publish 절차는 [운영 가이드](docs/OPERATIONS.md#command-verifier-runner)를 따른다. raw source는 publish 중 path 교체가 없는 operator-owned trusted tree여야 하며 concurrent symlink replacement TOCTOU는 남아 있다. generation directory는 runner 관점의 append-only provenance이지 host tamper-proof/WORM evidence가 아니며, 자동 GC·retention·quota도 없다. excluded file 변경은 fingerprint 대상이 아니며 `workspace.file.v1` artifact도 sanitized stage 안에 있어야 하므로 제외된 경로는 완료 근거가 될 수 없다. 현재 exclusion 목록은 secret scanner가 아니므로 알려지지 않은 이름의 비밀을 workspace에 두면 안 된다. job별 Docker/VM 격리, credential/egress broker, immutable evidence store, RLS가 완료되기 전에는 physical runner isolation을 주장하지 않는다. `sessionStorage` 보관은 운영 secret manager나 SSO를 대체하지 않는다.
 
 로컬 개발:
 
@@ -140,13 +140,14 @@ web/                 React/Vite 운영 대시보드
 현재 구현은 내부 프로토타입용이다. 다음 기능은 제공하지 않는다.
 
 - OIDC/외부 identity provider, Worker service identity, PostgreSQL service role/RLS
-- 적대적 Runtime을 위한 per-agent volume·non-root·읽기 전용 verifier·네트워크 격리
+- 적대적 Runtime을 위한 job별 Docker/VM, per-agent volume, per-job network-none, credential 없는 verifier 격리
+- WORM evidence store, generation 자동 GC·retention·quota, source descriptor traversal 기반 TOCTOU 방어
 - 외부 발송·배포·결제·삭제 도구
 - 공급자 실제 청구액 정산
 - 분산 scheduler, queue, 고가용성
 - 자동 rollback, backup scheduler, telemetry backend
 - OpenAPI 자동 생성과 SDK
 
-Project/Agent workspace는 raw 절대 경로 대신 `{ rootKey, relativePath }`로 저장한다. Worker는 이 reference의 형식만 fail-closed로 검사하고, physical directory·`realpath` containment·symlink escape는 source를 가진 trusted runner가 `R2STUDIO_RUNNER_WORKSPACE_ROOTS_JSON` allowlist에서 판정한다. HTTP Runtime도 `R2STUDIO_HTTP_RUNTIME_ORIGINS`의 exact HTTPS origin만 호출하고 redirect를 따르지 않는다. 이 정책들은 모든 Runtime의 물리적 sandbox, DNS 수준 egress 검증, DB 쓰기 권한 분리, immutable evidence를 대체하지 않는다. 실행 계약 `scope` 역시 Runtime prompt/checkpoint 정책으로 남아 있다.
+Project/Agent workspace는 raw 절대 경로 대신 `{ rootKey, relativePath }`로 저장한다. Worker는 이 reference의 형식만 fail-closed로 검사하고, physical directory·`realpath` containment·symlink escape는 source를 가진 trusted runner가 선택한 generation root에서 판정한다. HTTP Runtime도 `R2STUDIO_HTTP_RUNTIME_ORIGINS`의 exact HTTPS origin만 호출하고 redirect를 따르지 않는다. generation pin은 Builder와 Reviewer가 같은 staged contents를 보게 하지만, 모든 Runtime의 물리적 sandbox, DNS 수준 egress 검증, DB 쓰기 권한 분리, immutable evidence store를 대체하지 않는다. 실행 계약 `scope` 역시 Runtime prompt/checkpoint 정책으로 남아 있다.
 
 구현 순서는 [로드맵](docs/ROADMAP.md)을 기준으로 하며, 자율 반복 작업은 [루프 엔지니어링 규약](docs/LOOP_ENGINEERING.md)을 반드시 적용한다.

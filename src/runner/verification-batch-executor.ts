@@ -9,9 +9,11 @@ import {
 } from "../shared/runner-contract.js";
 import { VERIFIER_REGISTRY_DIGEST, getVerifierDefinition, verifierDefinitionDigest } from "../shared/verifier-registry.js";
 import { fingerprintVerifierWorkspace } from "../shared/verifier-workspace.js";
-import { resolveWorkspaceReference, type WorkspaceRoots } from "../worker/workspace-policy.js";
+import { resolveWorkspaceReference } from "../worker/workspace-policy.js";
 import { RunnerRequestError } from "./contracts.js";
 import type { StageFreshnessValidator } from "./stage-freshness.js";
+import { sameRunnerWorkspaceReference } from "../shared/runner-generation.js";
+import { resolveCurrentStageGeneration, resolvePinnedStageGeneration } from "./stage-generation.js";
 import type { CommandVerifierExecutor } from "./verifier-executor.js";
 import type { WorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
 
@@ -20,14 +22,14 @@ export interface VerificationBatchExecutor {
 }
 
 export interface FixedVerificationBatchExecutorOptions {
-  workspaceRoots: WorkspaceRoots;
+  stageRoot: string;
   commandVerifierExecutor: CommandVerifierExecutor;
   workspaceFileVerifierExecutor: WorkspaceFileVerifierExecutor;
   stageFreshnessValidator: StageFreshnessValidator;
 }
 
 /**
- * 하나의 trusted runner stage를 기준으로 criterion 전체를 실행한다. Worker는 raw
+ * 하나의 trusted runner generation을 기준으로 criterion 전체를 실행한다. Worker는 raw
  * workspace path·fingerprint·artifact metadata를 보지 않고, 이 결과 계약만 저장한다.
  */
 export class FixedVerificationBatchExecutor implements VerificationBatchExecutor {
@@ -36,13 +38,28 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
   public async execute(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
     const startedAt = new Date();
     this.assertCriteria(input.criteria);
-    const workspace = await resolveWorkspaceReference(input.workspace, this.options.workspaceRoots).catch(() => {
+    if (input.pinnedGeneration && !sameRunnerWorkspaceReference(input.workspace, input.pinnedGeneration.workspace)) {
+      throw new RunnerRequestError(422, "pinned runner generation은 Builder가 검증한 logical workspace와 다른 경로에서 실행할 수 없습니다.");
+    }
+    const stage = await (input.pinnedGeneration
+      ? resolvePinnedStageGeneration(this.options.stageRoot, input.pinnedGeneration)
+      : resolveCurrentStageGeneration(this.options.stageRoot)
+    ).catch(() => {
+      throw new RunnerRequestError(422, "runner stage generation을 확인할 수 없습니다.");
+    });
+    const workspace = await resolveWorkspaceReference(input.workspace, stage.workspaceRoots).catch(() => {
       throw new RunnerRequestError(422, "runner workspace reference가 허용 root의 실제 디렉터리를 가리키지 않습니다.");
     });
     const workspaceFingerprint = await fingerprintVerifierWorkspace(workspace.path).catch(() => {
       throw new RunnerRequestError(422, "runner staging workspace fingerprint를 계산할 수 없습니다.");
     });
-    await this.options.stageFreshnessValidator.assertFresh(input.workspace, workspaceFingerprint);
+    if (input.pinnedGeneration) {
+      if (workspaceFingerprint !== input.pinnedGeneration.workspaceFingerprint) {
+        throw new RunnerRequestError(422, "pinned runner generation의 workspace fingerprint가 저장된 evidence와 일치하지 않습니다.");
+      }
+    } else {
+      await this.options.stageFreshnessValidator.assertFresh(input.workspace, { generation: stage.generation, workspaceFingerprint });
+    }
     const results: RunnerVerificationBatchCriterionResult[] = [];
     for (const criterion of input.criteria) {
       if (criterion.verifierKey === "workspace.file.v1") {
@@ -52,7 +69,7 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
           artifactPath: criterion.artifactPath,
           workspaceFingerprint,
           workspace: input.workspace
-        });
+        }, { workspaceRoots: stage.workspaceRoots });
         results.push({ criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, ...result });
         continue;
       }
@@ -66,12 +83,14 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
         timeoutMs: definition.timeoutMs,
         workspaceFingerprint,
         workspace: input.workspace
-      });
+      }, { workspaceRoots: stage.workspaceRoots });
       results.push({ criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, artifact: null, ...result });
     }
-    // batch 중 원본 source가 바뀌면 static stage의 결과를 현재 source evidence로
-    // 승격하지 않는다. Worker는 source를 mount하지 않으므로 trusted stager만 확인한다.
-    await this.options.stageFreshnessValidator.assertFresh(input.workspace, workspaceFingerprint);
+    // Builder batch 중 current pointer 또는 raw source가 바뀌면 결과를 current evidence로
+    // 승격하지 않는다. Reviewer는 이미 pinned generation만 재현하므로 raw source를 읽지 않는다.
+    if (!input.pinnedGeneration) {
+      await this.options.stageFreshnessValidator.assertFresh(input.workspace, { generation: stage.generation, workspaceFingerprint });
+    }
     const artifactManifest = results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
     const finishedAt = new Date();
     return parseRunnerVerificationBatchResult({
@@ -79,6 +98,7 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
       registryDigest: VERIFIER_REGISTRY_DIGEST,
       criteriaContractDigest: input.criteriaContractDigest,
       workspaceFingerprint,
+      generation: stage.generation,
       environmentFingerprint: {
         runner: "r2studio-runner.v1",
         node: process.version,

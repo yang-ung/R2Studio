@@ -18,7 +18,11 @@ const TERMINATION_GRACE_MS = 250;
 const CLOSE_GRACE_MS = 1_000;
 
 export interface CommandVerifierExecutor {
-  execute(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult>;
+  execute(input: RunnerCommandVerifierRequest, executionOptions?: CommandVerifierExecutionOptions): Promise<RunnerCommandVerifierResult>;
+}
+
+export interface CommandVerifierExecutionOptions {
+  workspaceRoots?: WorkspaceRoots;
 }
 
 export interface FixedCommandVerifierExecutorOptions {
@@ -48,13 +52,13 @@ export class FixedCommandVerifierExecutor implements CommandVerifierExecutor {
     this.npmExecutable = options.npmExecutable ?? join(dirname(process.execPath), process.platform === "win32" ? "npm.cmd" : "npm");
   }
 
-  public async execute(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult> {
+  public async execute(input: RunnerCommandVerifierRequest, executionOptions: CommandVerifierExecutionOptions = {}): Promise<RunnerCommandVerifierResult> {
     const definition = fixedDefinitionFor(input);
     if (this.activeJobs >= this.options.maxConcurrentJobs) throw new RunnerRequestError(429, "runner가 허용된 동시 job 수에 도달했습니다.");
     this.activeJobs += 1;
     let jobDirectory: string | undefined;
     try {
-      const workspace = await resolveWorkspaceReference(input.workspace, this.options.workspaceRoots).catch(() => {
+      const workspace = await resolveWorkspaceReference(input.workspace, executionOptions.workspaceRoots ?? this.options.workspaceRoots).catch(() => {
         throw new RunnerRequestError(422, "runner workspace reference가 허용 root의 실제 디렉터리를 가리키지 않습니다.");
       });
       const stagedWorkspaceFingerprint = await fingerprintVerifierWorkspace(workspace.path).catch(() => {

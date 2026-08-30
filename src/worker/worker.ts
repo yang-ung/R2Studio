@@ -1,12 +1,12 @@
 import type pg from "pg";
 import { COMPANY_ID, withTransaction } from "../server/db.js";
 import { loadIssueExecutionContract, type ExecutionContract, type StoredExecutionContract } from "../server/issue-execution-contract.js";
-import { loadIssueCriteria, persistVerificationBatch } from "../server/issue-verification.js";
+import { clearIssueReviewSource, loadIssueCriteria, loadPinnedReviewSource, persistVerificationBatch, pinIssueReviewSource, type PinnedReviewSource } from "../server/issue-verification.js";
 import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
 import { compilePrompt, selectWiki, type CheckpointContext, type WikiContext } from "./prompt.js";
 import { createRunnerClientFromEnvironment, type IsolatedRunnerOperation, type RunnerClient } from "./runner-client.js";
 import { runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
-import { VERIFIER_REGISTRY_DIGEST, evaluateVerificationBatch, getVerifierDefinition, isCompletePassingBatch, type IssueCriterionContract } from "./verifiers.js";
+import { VERIFIER_REGISTRY_DIGEST, evaluateVerificationBatch, getVerifierDefinition, hasVerificationGeneration, isCompletePassingBatch, type IssueCriterionContract } from "./verifiers.js";
 import { validateWorkspaceReference, WorkspacePolicyError } from "./workspace-policy.js";
 import { redactText, redactValue } from "../shared/redaction.js";
 
@@ -16,6 +16,7 @@ const LEASE_GRACE_SECONDS = 90;
 const issueSelectColumns = `i.id, i.title, i.description, i.status::text AS status, i.status_version AS "statusVersion",
   i.criteria_revision AS "criteriaRevision", i.execution_contract_revision AS "executionContractRevision", i.priority,
   i.execution_lock_id AS "executionLockId", i.execution_lock_expires_at AS "executionLockExpiresAt",
+  i.review_source_verification_run_id AS "reviewSourceVerificationRunId",
   COALESCE(p.slug, 'core') AS project_slug,
   p.workspace_path AS "projectWorkspacePath", p.workspace_root_key AS "projectWorkspaceRootKey", p.workspace_relative_path AS "projectWorkspaceRelativePath",
   owner.slug AS "assigneeSlug", owner.workspace_path AS "assigneeWorkspacePath", owner.workspace_root_key AS "assigneeWorkspaceRootKey", owner.workspace_relative_path AS "assigneeWorkspaceRelativePath"`;
@@ -58,6 +59,7 @@ interface IssueRow {
   priority: number;
   executionLockId: string | null;
   executionLockExpiresAt: Date | null;
+  reviewSourceVerificationRunId: string | null;
   project_slug: string;
   projectWorkspacePath: string | null;
   projectWorkspaceRootKey: string | null;
@@ -94,7 +96,7 @@ interface ReviewExecutionClaim {
   criteria: IssueCriterionContract[];
   contract: StoredExecutionContract;
   runId: string;
-  executionAgent: AgentRow;
+  reviewSource: PinnedReviewSource;
 }
 
 class IssueLeaseLostError extends Error {
@@ -227,7 +229,7 @@ export class CompanyWorker {
       const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
       const workspace = canEvaluate ? this.logicalWorkspaceReference(executionAgent) : null;
       const verificationBatch = canEvaluate ? await evaluateVerificationBatch({ criteria, workspace, runnerClient: this.runnerClient }) : undefined;
-      const evidenceComplete = Boolean(verificationBatch && isCompletePassingBatch(criteria, verificationBatch, verificationBatch.results));
+      const evidenceComplete = Boolean(verificationBatch && hasVerificationGeneration(verificationBatch) && isCompletePassingBatch(criteria, verificationBatch, verificationBatch.results));
 
       await withTransaction(this.pool, async (client) => {
         await this.assertIssueLease(client, claim);
@@ -260,9 +262,20 @@ export class CompanyWorker {
             const transition = await transitionIssue(client, { issueId: issue.id, companyId: COMPANY_ID, actor: "worker", expectedStatusVersion: issue.statusVersion, targetStatus, executionLockId: runId });
             persistedStatus = transition.status;
             persistedStatusVersion = transition.statusVersion;
+            if (transition.status === "in_review") {
+              if (!verificationRunId || !verificationBatch || !hasVerificationGeneration(verificationBatch)) {
+                throw new Error("in_review 전환에는 generation이 저장된 Builder verification run이 필요합니다.");
+              }
+              await pinIssueReviewSource(client, {
+                companyId: COMPANY_ID,
+                issueId: issue.id,
+                openingStatusVersion: transition.statusVersion,
+                verificationRunId
+              });
+            }
           }
         }
-        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: persistedStatus, statusVersion: persistedStatusVersion, evidenceComplete, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationRunId, verificationOutcome: verificationBatch?.outcome ?? null, nextAction })]);
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: persistedStatus, statusVersion: persistedStatusVersion, evidenceComplete, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationRunId, verificationOutcome: verificationBatch?.outcome ?? null, generationId: verificationBatch?.generation?.generationId ?? null, generationContentSha256: verificationBatch?.generation?.contentSha256 ?? null, nextAction })]);
         if (result.checkpoint) {
           await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [issue.id, agent.id, runId, result.summary, JSON.stringify(result.checkpoint.artifacts), JSON.stringify(result.checkpoint.verification), JSON.stringify(result.checkpoint.blockers), nextAction]);
           for (const reference of result.checkpoint.artifacts) {
@@ -291,10 +304,19 @@ export class CompanyWorker {
   }
 
   private async verifyIssueForReview(agent: AgentRow, claim: ReviewExecutionClaim): Promise<void> {
-    const { issue, criteria, contract, runId, executionAgent } = claim;
+    const { issue, criteria, contract, runId } = claim;
     try {
-      const batch = await evaluateVerificationBatch({ criteria, workspace: this.logicalWorkspaceReference(executionAgent), runnerClient: this.runnerClient });
-      const evidenceComplete = isCompletePassingBatch(criteria, batch, batch.results);
+      const batch = await evaluateVerificationBatch({
+        criteria,
+        workspace: claim.reviewSource.generation.workspace,
+        pinnedGeneration: claim.reviewSource.generation,
+        runnerClient: this.runnerClient
+      });
+      const evidenceComplete = hasVerificationGeneration(batch)
+        && batch.generation.generationId === claim.reviewSource.generation.generationId
+        && batch.generation.contentSha256 === claim.reviewSource.generation.contentSha256
+        && batch.workspaceFingerprint === claim.reviewSource.generation.workspaceFingerprint
+        && isCompletePassingBatch(criteria, batch, batch.results);
       await withTransaction(this.pool, async (client) => {
         await this.assertIssueLease(client, claim);
         const verificationRunId = await persistVerificationBatch(client, {
@@ -315,8 +337,9 @@ export class CompanyWorker {
           const transition = await transitionIssue(client, { issueId: issue.id, companyId: COMPANY_ID, actor: "reviewer", expectedStatusVersion: issue.statusVersion, targetStatus: "blocked", executionLockId: runId });
           persistedStatus = transition.status;
           persistedStatusVersion = transition.statusVersion;
+          await clearIssueReviewSource(client, { companyId: COMPANY_ID, issueId: issue.id });
         }
-        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.review.verification.completed', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, verificationRunId, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationOutcome: batch.outcome, evidenceComplete, status: persistedStatus, statusVersion: persistedStatusVersion })]);
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.review.verification.completed', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, verificationRunId, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationOutcome: batch.outcome, evidenceComplete, generationId: batch.generation?.generationId ?? null, generationContentSha256: batch.generation?.contentSha256 ?? null, reviewSourceVerificationRunId: claim.reviewSource.verificationRunId, status: persistedStatus, statusVersion: persistedStatusVersion })]);
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
         await client.query("UPDATE heartbeat_runs SET status = 'succeeded', summary = $1, finished_at = now() WHERE id = $2", [evidenceComplete ? "Reviewer verifier batch가 모든 criterion을 통과했습니다. 신뢰된 내부 운영자의 최종 결정을 기다립니다." : "Reviewer verifier batch가 실패하여 Issue를 blocked로 전환했습니다.", runId]);
         await this.releaseIssueLease(client, issue.id, runId);
@@ -443,16 +466,26 @@ export class CompanyWorker {
           return { kind: "blocked", issueId: issue.id };
         }
         const criteria = await loadIssueCriteria(client, issue.id, issue.criteriaRevision);
+        const reviewSource = issue.reviewSourceVerificationRunId
+          ? await loadPinnedReviewSource(client, {
+            issueId: issue.id,
+            verificationRunId: issue.reviewSourceVerificationRunId,
+            criteriaRevision: issue.criteriaRevision,
+            executionContractRevision: contract.revision,
+            executionContractDigest: contract.digest
+          })
+          : undefined;
+        if (!reviewSource) {
+          await this.recordPreflightBlock(client, agent, issue, contract, {
+            code: "review_generation_pin_missing",
+            message: "in_review Issue가 현재 criteria·실행 계약을 통과한 Builder generation evidence를 가리키지 않습니다.",
+            nextAction: "Issue를 todo로 재개한 뒤 Builder가 immutable generation evidence를 새로 만들도록 실행하십시오."
+          });
+          return { kind: "blocked", issueId: issue.id };
+        }
         const runnerBlocker = await this.runnerPreflightBlocker(agent, criteria, false);
         if (runnerBlocker) {
           await this.recordPreflightBlock(client, agent, issue, contract, runnerBlocker);
-          return { kind: "blocked", issueId: issue.id };
-        }
-        let executionAgent: AgentRow;
-        try {
-          executionAgent = this.logicalExecutionAgent(this.issueWorkspaceAgent(issue, agent));
-        } catch (error: unknown) {
-          await this.recordPreflightBlock(client, agent, issue, contract, this.workspacePolicyBlocker(error));
           return { kind: "blocked", issueId: issue.id };
         }
         const leaseSeconds = this.issueLeaseSeconds(0, criteria.length);
@@ -473,7 +506,7 @@ export class CompanyWorker {
         );
         if (!claimed.rowCount) throw new IssueLeaseLostError("Reviewer Issue checkout claim이 다른 실행과 충돌했습니다.");
         await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'heartbeat.review.claimed', $3)", [COMPANY_ID, agent.id, JSON.stringify({ runId, issueId: issue.id, executionContractRevision: contract.revision, executionContractDigest: contract.digest, leaseSeconds })]);
-        return { kind: "claimed", issue: { ...issue, executionLockId: runId }, criteria, contract, runId, executionAgent };
+        return { kind: "claimed", issue: { ...issue, executionLockId: runId }, criteria, contract, runId, reviewSource };
       });
     } catch (error: unknown) {
       if (error instanceof IssueLeaseLostError) return undefined;
@@ -568,7 +601,8 @@ export class CompanyWorker {
     const updated = await client.query<{ statusVersion: number }>(
       `UPDATE issues
        SET status = 'blocked', status_version = status_version + 1, closed_at = NULL,
-           execution_lock_id = NULL, execution_lock_expires_at = NULL
+           execution_lock_id = NULL, execution_lock_expires_at = NULL,
+           review_source_verification_run_id = NULL
        WHERE id = $1 AND company_id = $2 AND status_version = $3
        RETURNING status_version AS "statusVersion"`,
       [issue.id, COMPANY_ID, issue.statusVersion]
@@ -602,7 +636,8 @@ export class CompanyWorker {
       const updated = await client.query<{ statusVersion: number }>(
         `UPDATE issues
          SET status = 'blocked', status_version = status_version + 1, closed_at = NULL,
-             execution_lock_id = NULL, execution_lock_expires_at = NULL
+             execution_lock_id = NULL, execution_lock_expires_at = NULL,
+             review_source_verification_run_id = NULL
          WHERE id = $1 AND company_id = $2 AND status = $3::task_status AND status_version = $4
            AND execution_lock_id = $5 AND execution_lock_expires_at > now() AND execution_contract_revision = $6
          RETURNING status_version AS "statusVersion"`,

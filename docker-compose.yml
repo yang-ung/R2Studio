@@ -65,7 +65,8 @@ services:
       R2STUDIO_RUNNER_PORT: 3002
       R2STUDIO_RUNNER_TOKEN: ${R2STUDIO_RUNNER_TOKEN:-}
       R2STUDIO_RUNNER_TOKEN_FILE: ${R2STUDIO_RUNNER_TOKEN_FILE:-}
-      R2STUDIO_RUNNER_WORKSPACE_ROOTS_JSON: '{"agents":"/runner-workspaces/agents","projects":"/runner-workspaces/projects"}'
+      R2STUDIO_RUNNER_WORKSPACE_ROOTS_JSON: '{}'
+      R2STUDIO_RUNNER_STAGE_ROOT: /runner-workspaces
       R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET: /runner-control/stage-freshness.sock
       R2STUDIO_RUNNER_JOB_ROOT: /app/.runner-jobs
       R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS: ${R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS:-1}

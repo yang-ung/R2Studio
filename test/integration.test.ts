@@ -134,6 +134,12 @@ function withExecutionContract(body: unknown): unknown {
  * 검증한다. artifact 읽기는 Worker 구현이 아닌 runner contract double에 한정한다.
  */
 function integrationRunner(): RunnerClient {
+  const snapshots = new Map<string, {
+    workspacePath: string;
+    workspace: { rootKey: string; relativePath: string };
+    workspaceFingerprint: string;
+    contentSha256: string;
+  }>();
   return {
     assertAvailable(): void {
       // 이 fixture는 checkout capability preflight를 통과한 runner를 표현한다.
@@ -168,15 +174,52 @@ function integrationRunner(): RunnerClient {
     },
     async runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
       const startedAt = new Date();
-      const workspace = await resolveWorkspaceReference(input.workspace);
-      const workspaceFingerprint = await fingerprintVerifierWorkspace(workspace.path);
+      let workspacePath: string;
+      let workspaceFingerprint: string;
+      let generation: { generationId: string; contentSha256: string; stageFormatVersion: 1 };
+      if (input.pinnedGeneration) {
+        const snapshot = snapshots.get(input.pinnedGeneration.generationId);
+        if (
+          !snapshot
+          || snapshot.contentSha256 !== input.pinnedGeneration.contentSha256
+          || snapshot.workspaceFingerprint !== input.pinnedGeneration.workspaceFingerprint
+          || snapshot.workspace.rootKey !== input.pinnedGeneration.workspace.rootKey
+          || snapshot.workspace.relativePath !== input.pinnedGeneration.workspace.relativePath
+          || input.workspace.rootKey !== input.pinnedGeneration.workspace.rootKey
+          || input.workspace.relativePath !== input.pinnedGeneration.workspace.relativePath
+        ) {
+          throw new Error("integration runner가 요청된 Builder generation snapshot을 찾을 수 없습니다.");
+        }
+        workspacePath = snapshot.workspacePath;
+        workspaceFingerprint = snapshot.workspaceFingerprint;
+        generation = {
+          generationId: input.pinnedGeneration.generationId,
+          contentSha256: input.pinnedGeneration.contentSha256,
+          stageFormatVersion: input.pinnedGeneration.stageFormatVersion
+        };
+      } else {
+        const workspace = await resolveWorkspaceReference(input.workspace);
+        workspacePath = workspace.path;
+        workspaceFingerprint = await fingerprintVerifierWorkspace(workspace.path);
+        generation = {
+          generationId: randomUUID(),
+          contentSha256: sha256(`integration-generation:${workspaceFingerprint}`),
+          stageFormatVersion: 1
+        };
+        snapshots.set(generation.generationId, {
+          workspacePath,
+          workspace: input.workspace,
+          workspaceFingerprint,
+          contentSha256: generation.contentSha256
+        });
+      }
       const results = await Promise.all(input.criteria.map(async (criterion) => {
         if (criterion.verifierKey !== "workspace.file.v1") {
           return { criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, outcome: "pass", exitCode: 0, durationMs: 1, stdoutSha256: sha256(""), stderrSha256: sha256(""), outputExcerpt: "integration command verifier pass", artifact: null };
         }
         const resultStartedAt = Date.now();
         try {
-          const artifact = await captureVerifierArtifact(workspace.path, criterion.artifactPath);
+          const artifact = await captureVerifierArtifact(workspacePath, criterion.artifactPath);
           return { criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, outcome: "pass", exitCode: 0, durationMs: Math.max(0, Date.now() - resultStartedAt), stdoutSha256: sha256(""), stderrSha256: sha256(""), outputExcerpt: "integration workspace artifact pass", artifact };
         } catch (error: unknown) {
           const message = error instanceof VerifierArtifactError ? error.message : "integration runner artifact error";
@@ -189,6 +232,7 @@ function integrationRunner(): RunnerClient {
         registryDigest: VERIFIER_REGISTRY_DIGEST,
         criteriaContractDigest: input.criteriaContractDigest,
         workspaceFingerprint,
+        generation,
         environmentFingerprint: { runner: "integration-runner", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
         artifactManifest,
         artifactManifestSha256: sha256(stableJson(artifactManifest)),
@@ -200,8 +244,8 @@ function integrationRunner(): RunnerClient {
   };
 }
 
-function workerWithTestRunner(pool: pg.Pool, runtime?: LlmRuntime): CompanyWorker {
-  return new CompanyWorker(pool, runtime, integrationRunner());
+function workerWithTestRunner(pool: pg.Pool, runtime?: LlmRuntime, runner: RunnerClient = integrationRunner()): CompanyWorker {
+  return new CompanyWorker(pool, runtime, runner);
 }
 
 function workspaceFileError(message: string, startedAt: number): RunnerWorkspaceFileVerifierResult {
@@ -221,6 +265,34 @@ function stableJson(value: unknown): string {
   }
   throw new Error("test evidence에는 JSON 호환 값만 허용됩니다.");
 }
+
+test("verification generation pin migration은 nullable legacy 호환 열과 source pointer 제약을 설치한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  try {
+    const [migration, columns, constraints] = await Promise.all([
+      pool.query<{ name: string }>("SELECT name FROM schema_migrations WHERE name = '013_verification_generation_pin.sql'"),
+      pool.query<{ columnName: string; isNullable: string }>("SELECT column_name AS \"columnName\", is_nullable AS \"isNullable\" FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'issue_verification_runs' AND column_name = ANY($1::text[]) ORDER BY column_name", [["workspace_generation_id", "workspace_generation_content_sha256", "workspace_generation_stage_format_version", "workspace_generation_root_key", "workspace_generation_relative_path"]]),
+      pool.query<{ conname: string }>("SELECT conname FROM pg_constraint WHERE conname = ANY($1::text[]) ORDER BY conname", [["issue_verification_runs_generation_presence_check", "issue_verification_runs_generation_content_sha256_check", "issue_verification_runs_generation_stage_format_check", "issue_verification_runs_generation_workspace_reference_check", "issues_review_source_verification_run_fk"]])
+    ]);
+    assert.equal(migration.rowCount, 1);
+    assert.deepEqual(columns.rows, [
+      { columnName: "workspace_generation_content_sha256", isNullable: "YES" },
+      { columnName: "workspace_generation_id", isNullable: "YES" },
+      { columnName: "workspace_generation_relative_path", isNullable: "YES" },
+      { columnName: "workspace_generation_root_key", isNullable: "YES" },
+      { columnName: "workspace_generation_stage_format_version", isNullable: "YES" }
+    ]);
+    assert.deepEqual(constraints.rows.map((row) => row.conname), [
+      "issue_verification_runs_generation_content_sha256_check",
+      "issue_verification_runs_generation_presence_check",
+      "issue_verification_runs_generation_stage_format_check",
+      "issue_verification_runs_generation_workspace_reference_check",
+      "issues_review_source_verification_run_fk"
+    ]);
+  } finally {
+    await pool.end();
+  }
+});
 
 test("보호 API는 Bearer token이 없으면 401, viewer mutation이면 403을 반환하고 세션 역할을 노출한다", { skip: integrationSkip }, async () => {
   const unauthenticated = await fetch(`${apiBase}/api/goals`, {
@@ -831,8 +903,8 @@ test("격리 runner가 없으면 Builder·Reviewer·Legacy Task가 run과 비용
     assert.deepEqual(builderCheckpoint.rows[0]?.blockers, ["isolated_runner_unavailable"]);
     assert.equal(afterBuilderSpend.rows[0]?.monthlySpendCents, beforeBuilderSpend.rows[0]?.monthlySpendCents);
 
-    await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [builderAgentId]);
-    await activateAgentForWorker(pool, reviewerAgentId, ["filesystem", "git", "test"]);
+    await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [reviewerAgentId]);
+    await activateAgentForWorker(pool, builderAgentId, ["filesystem", "git", "test"]);
     const reviewerIssue = await request<{ id: string }>("/api/issues", "POST", {
       projectId: null,
       goalId: null,
@@ -845,14 +917,25 @@ test("격리 runner가 없으면 Builder·Reviewer·Legacy Task가 run과 비용
       priority: 1
     });
     issueIds.push(reviewerIssue.id);
-    await pool.query("UPDATE issues SET status = 'in_review', status_version = status_version + 1 WHERE id = $1", [reviewerIssue.id]);
+    const reviewSourceRuntime: LlmRuntime = {
+      async run(): Promise<RuntimeResult> {
+        return {
+          summary: "Reviewer preflight용 Builder generation evidence를 기록합니다.",
+          taskPatch: { status: "done", nextAction: "Reviewer verifier를 실행합니다." },
+          checkpoint: { artifacts: [], verification: [], blockers: [], nextAction: "Reviewer verifier를 실행합니다." }
+        };
+      }
+    };
+    assert.equal(await new CompanyWorker(pool, reviewSourceRuntime, integrationRunner()).tick(), 1);
+    await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [builderAgentId]);
+    await activateAgentForWorker(pool, reviewerAgentId, ["filesystem", "git", "test"]);
     assert.equal(await new CompanyWorker(pool, undefined, unavailableRunner).tick(), 1);
     const [reviewerState, reviewerRuns, reviewerCheckpoint] = await Promise.all([
       pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [reviewerIssue.id]),
-      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE issue_id = $1", [reviewerIssue.id]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE issue_id = $1 AND agent_id = $2", [reviewerIssue.id, reviewerAgentId]),
       pool.query<{ blockers: string[] }>("SELECT blockers FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1", [reviewerIssue.id])
     ]);
-    assert.deepEqual(reviewerState.rows[0], { status: "blocked", statusVersion: 3 });
+    assert.deepEqual(reviewerState.rows[0], { status: "blocked", statusVersion: 4 });
     assert.equal(reviewerRuns.rows[0]?.count, 0);
     assert.deepEqual(reviewerCheckpoint.rows[0]?.blockers, ["isolated_runner_unavailable"]);
 
@@ -990,6 +1073,7 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
   const sentinel = join(workspace, "runtime-should-not-run");
   const issueIds: string[] = [];
   const priorAgents = await snapshotAgents(pool);
+  const runner = integrationRunner();
 
   class FixedRuntime implements LlmRuntime {
     public readonly prompts: string[] = [];
@@ -1012,7 +1096,7 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
     issueIds.push(candidate.id);
     const runtimeCheckpoint = { artifacts: ["https://example.com/untrusted"], verification: [`sh -c touch ${sentinel}`], blockers: [], nextAction: "검토 요청" };
     const firstRuntime = new FixedRuntime(runtimeCheckpoint);
-    assert.equal(await workerWithTestRunner(pool, firstRuntime).tick(), 1);
+    assert.equal(await workerWithTestRunner(pool, firstRuntime, runner).tick(), 1);
     assert.match(firstRuntime.prompts[0] ?? "", /verifierKey: workspace\.file\.v1/);
     assert.match(firstRuntime.prompts[0] ?? "", /"artifactPath":"report\.md"/);
     assert.match(firstRuntime.prompts[0] ?? "", /실행 계약\(변경 불가\)/);
@@ -1022,12 +1106,19 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
     const builderState = await pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [candidate.id]);
     assert.equal(builderState.rows[0]?.status, "in_review");
     assert.equal(builderState.rows[0]?.statusVersion, 3);
-    const workerEvidence = await pool.query<{ outcome: string; artifactSha: string; duration: number; executionContractRevision: number; executionContractDigest: string }>("SELECT r.outcome, r.execution_contract_revision AS \"executionContractRevision\", r.execution_contract_sha256 AS \"executionContractDigest\", v.artifact_sha256 AS \"artifactSha\", v.duration_ms AS duration FROM issue_verification_runs r JOIN issue_verification_results v ON v.verification_run_id = r.id WHERE r.issue_id = $1 AND r.source = 'worker'", [candidate.id]);
+    const workerEvidence = await pool.query<{ id: string; outcome: string; artifactSha: string; duration: number; executionContractRevision: number; executionContractDigest: string; generationId: string | null; generationContentSha256: string | null; generationStageFormatVersion: number | null; generationWorkspaceRootKey: string | null; generationWorkspaceRelativePath: string | null }>("SELECT r.id, r.outcome, r.execution_contract_revision AS \"executionContractRevision\", r.execution_contract_sha256 AS \"executionContractDigest\", r.workspace_generation_id AS \"generationId\", r.workspace_generation_content_sha256 AS \"generationContentSha256\", r.workspace_generation_stage_format_version AS \"generationStageFormatVersion\", r.workspace_generation_root_key AS \"generationWorkspaceRootKey\", r.workspace_generation_relative_path AS \"generationWorkspaceRelativePath\", v.artifact_sha256 AS \"artifactSha\", v.duration_ms AS duration FROM issue_verification_runs r JOIN issue_verification_results v ON v.verification_run_id = r.id WHERE r.issue_id = $1 AND r.source = 'worker'", [candidate.id]);
     assert.equal(workerEvidence.rows[0]?.outcome, "passed");
     assert.match(workerEvidence.rows[0]?.artifactSha ?? "", /^[0-9a-f]{64}$/);
     assert.equal(workerEvidence.rows[0]?.executionContractRevision, 1);
     assert.match(workerEvidence.rows[0]?.executionContractDigest ?? "", /^[0-9a-f]{64}$/);
     assert.ok((workerEvidence.rows[0]?.duration ?? -1) >= 0);
+    assert.match(workerEvidence.rows[0]?.generationId ?? "", /^[0-9a-f-]{36}$/);
+    assert.match(workerEvidence.rows[0]?.generationContentSha256 ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(workerEvidence.rows[0]?.generationStageFormatVersion, 1);
+    assert.equal(workerEvidence.rows[0]?.generationWorkspaceRootKey, "agents");
+    assert.equal(workerEvidence.rows[0]?.generationWorkspaceRelativePath, basename(workspace));
+    const reviewSource = await pool.query<{ reviewSourceVerificationRunId: string | null }>("SELECT review_source_verification_run_id AS \"reviewSourceVerificationRunId\" FROM issues WHERE id = $1", [candidate.id]);
+    assert.equal(reviewSource.rows[0]?.reviewSourceVerificationRunId, workerEvidence.rows[0]?.id);
     await assert.rejects(access(sentinel));
 
     await pool.query("UPDATE agents SET status = 'active' WHERE id = $1", [reviewerAgentId]);
@@ -1035,9 +1126,24 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
     assert.equal(directApprove.status, 409);
     await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [builderAgentId]);
     await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [reviewerAgentId, basename(reviewerWorkspace), JSON.stringify(["filesystem", "git", "test"])]);
-    assert.equal(await workerWithTestRunner(pool, new FixedRuntime(runtimeCheckpoint)).tick(), 1);
-    const reviewerEvidence = await pool.query<{ outcome: string; count: number }>("SELECT r.outcome, count(v.*)::int AS count FROM issue_verification_runs r JOIN issue_verification_results v ON v.verification_run_id = r.id WHERE r.issue_id = $1 AND r.source = 'reviewer' GROUP BY r.outcome", [candidate.id]);
-    assert.deepEqual(reviewerEvidence.rows[0], { outcome: "passed", count: 1 });
+    assert.equal(await workerWithTestRunner(pool, new FixedRuntime(runtimeCheckpoint), runner).tick(), 1);
+    const reviewerEvidence = await pool.query<{ id: string; outcome: string; count: number; generationId: string | null; generationContentSha256: string | null; generationStageFormatVersion: number | null; generationWorkspaceRootKey: string | null; generationWorkspaceRelativePath: string | null }>("SELECT r.id, r.outcome, r.workspace_generation_id AS \"generationId\", r.workspace_generation_content_sha256 AS \"generationContentSha256\", r.workspace_generation_stage_format_version AS \"generationStageFormatVersion\", r.workspace_generation_root_key AS \"generationWorkspaceRootKey\", r.workspace_generation_relative_path AS \"generationWorkspaceRelativePath\", (SELECT count(*)::int FROM issue_verification_results v WHERE v.verification_run_id = r.id) AS count FROM issue_verification_runs r WHERE r.issue_id = $1 AND r.source = 'reviewer'", [candidate.id]);
+    assert.equal(reviewerEvidence.rows[0]?.outcome, "passed");
+    assert.equal(reviewerEvidence.rows[0]?.count, 1);
+    assert.equal(reviewerEvidence.rows[0]?.generationId, workerEvidence.rows[0]?.generationId);
+    assert.equal(reviewerEvidence.rows[0]?.generationContentSha256, workerEvidence.rows[0]?.generationContentSha256);
+    assert.equal(reviewerEvidence.rows[0]?.generationStageFormatVersion, workerEvidence.rows[0]?.generationStageFormatVersion);
+    assert.equal(reviewerEvidence.rows[0]?.generationWorkspaceRootKey, workerEvidence.rows[0]?.generationWorkspaceRootKey);
+    assert.equal(reviewerEvidence.rows[0]?.generationWorkspaceRelativePath, workerEvidence.rows[0]?.generationWorkspaceRelativePath);
+
+    const reviewerEvidenceId = reviewerEvidence.rows[0]?.id;
+    const reviewerGenerationContentSha256 = reviewerEvidence.rows[0]?.generationContentSha256;
+    assert.ok(reviewerEvidenceId);
+    assert.ok(reviewerGenerationContentSha256);
+    await pool.query("UPDATE issue_verification_runs SET workspace_generation_content_sha256 = $1 WHERE id = $2", [sha256("tampered-review-generation"), reviewerEvidenceId]);
+    const mismatchedGenerationApprove = await fetch(`${apiBase}/api/issues/${candidate.id}/review`, { method: "POST", headers: authenticatedHeaders(), body: JSON.stringify({ decision: "approve", expectedStatusVersion: builderState.rows[0]?.statusVersion, comment: "Builder와 다른 Reviewer generation은 완료를 승인할 수 없다." }) });
+    assert.equal(mismatchedGenerationApprove.status, 409);
+    await pool.query("UPDATE issue_verification_runs SET workspace_generation_content_sha256 = $1 WHERE id = $2", [reviewerGenerationContentSha256, reviewerEvidenceId]);
 
     const rejectedAfterPass = await request<{ status: string; statusVersion: number }>(`/api/issues/${candidate.id}/review`, "POST", { decision: "reject", expectedStatusVersion: builderState.rows[0]?.statusVersion, comment: "동일 계약의 재실행과 Reviewer freshness를 검증하기 위해 반려한다." });
     assert.equal(rejectedAfterPass.status, "blocked");
@@ -1050,14 +1156,14 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
     assert.equal(resumed.statusVersion, 6);
     await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [reviewerAgentId]);
     await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, basename(workspace), JSON.stringify(["filesystem", "git", "test"])]);
-    assert.equal(await workerWithTestRunner(pool, new FixedRuntime(runtimeCheckpoint)).tick(), 1);
+    assert.equal(await workerWithTestRunner(pool, new FixedRuntime(runtimeCheckpoint), runner).tick(), 1);
     const rerunState = await pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [candidate.id]);
     assert.deepEqual(rerunState.rows[0], { status: "in_review", statusVersion: 8 });
     const staleApprove = await fetch(`${apiBase}/api/issues/${candidate.id}/review`, { method: "POST", headers: authenticatedHeaders(), body: JSON.stringify({ decision: "approve", expectedStatusVersion: rerunState.rows[0]?.statusVersion, comment: "이전 contract revision의 Reviewer PASS는 새 계약을 승인할 수 없다." }) });
     assert.equal(staleApprove.status, 409);
     await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [builderAgentId]);
     await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [reviewerAgentId, basename(reviewerWorkspace), JSON.stringify(["filesystem", "git", "test"])]);
-    assert.equal(await workerWithTestRunner(pool, new FixedRuntime(runtimeCheckpoint)).tick(), 1);
+    assert.equal(await workerWithTestRunner(pool, new FixedRuntime(runtimeCheckpoint), runner).tick(), 1);
     const freshReviewerEvidence = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM issue_verification_runs WHERE issue_id = $1 AND source = 'reviewer' AND issue_status_version = $2 AND execution_contract_revision = 2", [candidate.id, rerunState.rows[0]?.statusVersion]);
     assert.equal(freshReviewerEvidence.rows[0]?.count, 1);
     const originalContract = await pool.query<{ scope: unknown }>("SELECT scope FROM issue_execution_contracts WHERE issue_id = $1 AND execution_contract_revision = 2", [candidate.id]);
@@ -1069,15 +1175,17 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
     const approved = await request<{ status: string; statusVersion: number }>(`/api/issues/${candidate.id}/review`, "POST", { decision: "approve", expectedStatusVersion: rerunState.rows[0]?.statusVersion, comment: "현재 cycle의 독립 Reviewer verifier batch를 확인하고 승인한다." });
     assert.equal(approved.status, "done");
     assert.equal(approved.statusVersion, 9);
-    const activity = await request<{ verificationRuns: Array<{ source: string; outcome: string }>; verificationResults: Array<{ criterionId: string }> }>(`/api/issues/${candidate.id}/activity`, "GET");
+    const activity = await request<{ verificationRuns: Array<{ source: string; outcome: string; generationId: string | null; generationWorkspaceRelativePath: string | null }>; verificationResults: Array<{ criterionId: string }>; reviewSourceVerificationRunId: string | null }>(`/api/issues/${candidate.id}/activity`, "GET");
     assert.deepEqual(activity.verificationRuns.map((run) => run.source).sort(), ["reviewer", "reviewer", "worker", "worker"]);
     assert.equal(activity.verificationResults.filter((result) => result.criterionId === "report").length, 4);
+    assert.ok(activity.verificationRuns.every((run) => run.generationId !== null && run.generationWorkspaceRelativePath === basename(workspace)));
+    assert.equal(activity.reviewSourceVerificationRunId, null);
 
     await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [reviewerAgentId]);
     await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, basename(workspace), JSON.stringify(["filesystem", "git", "test"])]);
     const missing = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Registry FAIL Issue", description: "Runtime 자기보고만으로 review 진입할 수 없음을 검증합니다.", acceptanceCriteria: [workspaceCriterion("missing", "missing.md")], executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 8, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 1, maxExternalActions: 0 } }), priority: 1 });
     issueIds.push(missing.id);
-    assert.equal(await workerWithTestRunner(pool, new FixedRuntime(runtimeCheckpoint)).tick(), 1);
+    assert.equal(await workerWithTestRunner(pool, new FixedRuntime(runtimeCheckpoint), runner).tick(), 1);
     const missingState = await pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [missing.id]);
     const missingEvidence = await pool.query<{ outcome: string }>("SELECT outcome FROM issue_verification_results WHERE issue_id = $1", [missing.id]);
     const missingHeartbeat = await pool.query<{ status: string }>("SELECT status FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 1", [missing.id]);
@@ -1090,7 +1198,7 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
     assert.equal(resumedAfterVerifierFailure.statusVersion, 4);
     await pool.query("UPDATE agents SET last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
     const exhaustedRuntime = new FixedRuntime(runtimeCheckpoint);
-    assert.equal(await workerWithTestRunner(pool, exhaustedRuntime).tick(), 1);
+    assert.equal(await workerWithTestRunner(pool, exhaustedRuntime, runner).tick(), 1);
     const failureBudgetState = await pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [missing.id]);
     const failureBudgetEvent = await pool.query<{ reasonCode: string }>("SELECT payload->>'reasonCode' AS \"reasonCode\" FROM activity_events WHERE issue_id = $1 AND event_type = 'issue.checkout.blocked' ORDER BY created_at DESC LIMIT 1", [missing.id]);
     assert.equal(exhaustedRuntime.invocations.length, 0);

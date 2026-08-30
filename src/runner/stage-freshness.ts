@@ -1,11 +1,13 @@
 import { createServer, connect, type Server, type Socket } from "node:net";
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute } from "node:path";
 import { z } from "zod";
 import type { RunnerWorkspaceReference } from "../shared/runner-contract.js";
+import { runnerGenerationSchema, sameRunnerGeneration, type RunnerGeneration } from "../shared/runner-generation.js";
 import { fingerprintVerifierWorkspace } from "../shared/verifier-workspace.js";
-import { resolveWorkspaceReference, validateWorkspaceReference, type ResolvedWorkspaceReference, type WorkspaceRoots } from "../worker/workspace-policy.js";
+import { resolveWorkspaceReference, validateWorkspaceReference, type ResolvedWorkspaceReference } from "../worker/workspace-policy.js";
 import { RunnerRequestError } from "./contracts.js";
+import { resolveCurrentStageGeneration } from "./stage-generation.js";
 
 const PROTOCOL_VERSION = 1;
 const MAX_MESSAGE_BYTES = 4 * 1024;
@@ -20,12 +22,16 @@ const workspaceReferenceSchema = z.object({
   rootKey: z.string().min(1).max(64),
   relativePath: z.string().min(1).max(500)
 }).strict();
+const freshnessExpectationSchema = z.object({
+  generation: runnerGenerationSchema,
+  workspaceFingerprint: sha256Schema
+}).strict();
 const requestSchema = z.discriminatedUnion("operation", [
   z.object({ version: z.literal(PROTOCOL_VERSION), operation: z.literal("probe") }).strict(),
-  z.object({ version: z.literal(PROTOCOL_VERSION), operation: z.literal("freshness"), workspace: workspaceReferenceSchema }).strict()
+  z.object({ version: z.literal(PROTOCOL_VERSION), operation: z.literal("freshness"), workspace: workspaceReferenceSchema, expected: freshnessExpectationSchema }).strict()
 ]);
 const freshnessResponseSchema = z.discriminatedUnion("ok", [
-  z.object({ ok: z.literal(true), sourceFingerprint: sha256Schema, stageFingerprint: sha256Schema }).strict(),
+  z.object({ ok: z.literal(true), generation: runnerGenerationSchema, sourceFingerprint: sha256Schema, stageFingerprint: sha256Schema }).strict(),
   z.object({ ok: z.literal(false), error: z.string().min(1).max(160) }).strict()
 ]);
 const probeResponseSchema = z.discriminatedUnion("ok", [
@@ -34,12 +40,18 @@ const probeResponseSchema = z.discriminatedUnion("ok", [
 ]);
 
 export interface StageFreshness {
+  generation: RunnerGeneration;
   sourceFingerprint: string;
   stageFingerprint: string;
 }
 
+export interface StageFreshnessExpectation {
+  generation: RunnerGeneration;
+  workspaceFingerprint: string;
+}
+
 export interface StageFreshnessValidator {
-  assertFresh(workspace: RunnerWorkspaceReference, expectedStageFingerprint: string): Promise<void>;
+  assertFresh(workspace: RunnerWorkspaceReference, expected: StageFreshnessExpectation): Promise<void>;
 }
 
 export interface UnixSocketStageFreshnessValidatorOptions {
@@ -48,8 +60,8 @@ export interface UnixSocketStageFreshnessValidatorOptions {
 }
 
 /**
- * runner는 raw source를 mount하지 않는다. source mount를 가진 stager에게 Unix socket으로
- * 현재 source와 published stage의 fingerprint 일치를 물어 stale static stage를 차단한다.
+ * Runner는 raw source를 mount하지 않는다. source mount를 가진 stager에게 Unix socket으로
+ * current pointer·raw source·선택 generation의 동일성을 물어 stale Builder batch를 차단한다.
  */
 export class UnixSocketStageFreshnessValidator implements StageFreshnessValidator {
   private readonly timeoutMs: number;
@@ -59,15 +71,19 @@ export class UnixSocketStageFreshnessValidator implements StageFreshnessValidato
     this.timeoutMs = assertTimeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   }
 
-  public async assertFresh(workspace: RunnerWorkspaceReference, expectedStageFingerprint: string): Promise<void> {
-    if (!sha256Schema.safeParse(expectedStageFingerprint).success) {
-      throw new RunnerRequestError(422, "runner stage fingerprint 형식이 올바르지 않습니다.");
+  public async assertFresh(workspace: RunnerWorkspaceReference, expected: StageFreshnessExpectation): Promise<void> {
+    if (!sha256Schema.safeParse(expected.workspaceFingerprint).success || !runnerGenerationSchema.safeParse(expected.generation).success) {
+      throw new RunnerRequestError(422, "runner stage generation expectation 형식이 올바르지 않습니다.");
     }
-    const freshness = await requestStageFreshness(this.options.socketPath, workspace, this.timeoutMs).catch(() => {
+    const freshness = await requestStageFreshness(this.options.socketPath, workspace, expected, this.timeoutMs).catch(() => {
       throw new RunnerRequestError(422, "trusted stager freshness 확인을 수행할 수 없습니다.");
     });
-    if (freshness.sourceFingerprint !== freshness.stageFingerprint || freshness.stageFingerprint !== expectedStageFingerprint) {
-      throw new RunnerRequestError(422, "published runner stage가 현재 trusted source와 일치하지 않습니다.");
+    if (
+      !sameRunnerGeneration(freshness.generation, expected.generation)
+      || freshness.sourceFingerprint !== freshness.stageFingerprint
+      || freshness.stageFingerprint !== expected.workspaceFingerprint
+    ) {
+      throw new RunnerRequestError(422, "published runner generation이 현재 trusted source와 일치하지 않습니다.");
     }
   }
 }
@@ -131,8 +147,8 @@ export class StageFreshnessRequestGate {
 }
 
 /**
- * raw source mount를 가진 stager만 source/stage 동등성을 계산한다. 응답에는 hash 외의
- * filesystem 정보가 없고, Runner가 workspace path를 직접 얻는 경로도 만들지 않는다.
+ * raw source mount를 가진 stager만 source/current generation 동등성을 계산한다. 응답에는
+ * hash와 opaque generation metadata만 있고 Runner가 raw workspace path를 얻는 경로는 없다.
  */
 export async function startStageFreshnessServer(options: StageFreshnessServerOptions): Promise<RunningStageFreshnessServer> {
   assertAbsolutePath(options.agentSource, "runner agent source");
@@ -183,8 +199,8 @@ export async function startStageFreshnessServer(options: StageFreshnessServerOpt
 }
 
 /**
- * runner-stage 시작의 첫 단계에서 이전 비정상 종료가 남긴 inode를 없앤다. healthcheck는
- * 별도 probe round-trip을 사용하므로 stage copy 중 stale inode가 ready로 보이지 않는다.
+ * runner-stage 시작의 첫 단계에서 이전 비정상 종료가 남긴 socket inode를 없앤다. healthcheck는
+ * 별도 probe round-trip을 사용하므로 publish 중 stale inode가 ready로 보이지 않는다.
  */
 export async function clearStageFreshnessSocket(socketPath: string): Promise<void> {
   assertSocketPath(socketPath);
@@ -201,24 +217,37 @@ export async function assertStageFreshnessServerReady(socketPath: string, timeou
 export async function inspectStageFreshness(
   options: Pick<StageFreshnessServerOptions, "agentSource" | "projectSource" | "stageRoot">,
   workspace: RunnerWorkspaceReference,
+  expected?: StageFreshnessExpectation,
   inspectionOptions: StageFreshnessInspectionOptions = {}
 ): Promise<StageFreshness> {
   assertInspectionActive(inspectionOptions.signal);
   const reference = validateWorkspaceReference(workspace);
+  const generationBefore = await resolveCurrentStageGeneration(options.stageRoot);
+  if (expected && !sameRunnerGeneration(generationBefore.generation, expected.generation)) {
+    throw new Error("stage_generation_not_current");
+  }
   const [sourceWorkspace, stageWorkspace] = await Promise.all([
     resolveSourceWorkspace(options, reference),
-    resolveWorkspaceReference(reference, stageRoots(options.stageRoot))
+    resolveWorkspaceReference(reference, generationBefore.workspaceRoots)
   ]);
   assertInspectionActive(inspectionOptions.signal);
   const stageFingerprintBefore = await fingerprintVerifierWorkspace(stageWorkspace.path, inspectionOptions);
   const sourceFingerprintBefore = await fingerprintVerifierWorkspace(sourceWorkspace.path, inspectionOptions);
   const sourceFingerprintAfter = await fingerprintVerifierWorkspace(sourceWorkspace.path, inspectionOptions);
   const stageFingerprintAfter = await fingerprintVerifierWorkspace(stageWorkspace.path, inspectionOptions);
+  const generationAfter = await resolveCurrentStageGeneration(options.stageRoot);
   assertInspectionActive(inspectionOptions.signal);
-  if (sourceFingerprintBefore !== sourceFingerprintAfter || stageFingerprintBefore !== stageFingerprintAfter) {
-    throw new Error("source_or_stage_changed_during_freshness_check");
+  if (
+    sourceFingerprintBefore !== sourceFingerprintAfter
+    || stageFingerprintBefore !== stageFingerprintAfter
+    || !sameRunnerGeneration(generationBefore.generation, generationAfter.generation)
+  ) {
+    throw new Error("source_or_generation_changed_during_freshness_check");
   }
-  return { sourceFingerprint: sourceFingerprintBefore, stageFingerprint: stageFingerprintBefore };
+  if (expected && stageFingerprintBefore !== expected.workspaceFingerprint) {
+    throw new Error("stage_workspace_fingerprint_mismatch");
+  }
+  return { generation: generationBefore.generation, sourceFingerprint: sourceFingerprintBefore, stageFingerprint: stageFingerprintBefore };
 }
 
 async function handleSocket(
@@ -257,7 +286,7 @@ async function handleSocket(
         const freshness = await awaitAbort(
           freshnessGate.run(async () => {
             assertInspectionActive(controller.signal);
-            return inspectStageFreshness(options, request.workspace, { signal: controller.signal });
+            return inspectStageFreshness(options, request.workspace, request.expected, { signal: controller.signal });
           }),
           controller.signal
         );
@@ -282,16 +311,21 @@ async function handleSocket(
   socket.on("error", () => undefined);
 }
 
-async function requestStageFreshness(socketPath: string, workspace: RunnerWorkspaceReference, timeoutMs: number): Promise<StageFreshness> {
+async function requestStageFreshness(
+  socketPath: string,
+  workspace: RunnerWorkspaceReference,
+  expected: StageFreshnessExpectation,
+  timeoutMs: number
+): Promise<StageFreshness> {
   validateWorkspaceReference(workspace);
   const response = await requestStageSocket(
     socketPath,
-    { version: PROTOCOL_VERSION, operation: "freshness", workspace },
+    { version: PROTOCOL_VERSION, operation: "freshness", workspace, expected },
     timeoutMs
   );
   const parsed = freshnessResponseSchema.parse(response);
   if (!parsed.ok) throw new Error(parsed.error);
-  return { sourceFingerprint: parsed.sourceFingerprint, stageFingerprint: parsed.stageFingerprint };
+  return { generation: parsed.generation, sourceFingerprint: parsed.sourceFingerprint, stageFingerprint: parsed.stageFingerprint };
 }
 
 async function requestStageProbe(socketPath: string, timeoutMs: number): Promise<void> {
@@ -372,10 +406,6 @@ async function resolveSourceWorkspace(
     return resolveWorkspaceReference({ rootKey: "source", relativePath: basename(options.projectSource) }, { source: dirname(options.projectSource) });
   }
   return resolveWorkspaceReference({ rootKey: "source", relativePath: sourceRelativePath }, { source: options.projectSource });
-}
-
-function stageRoots(stageRoot: string): WorkspaceRoots {
-  return { agents: join(stageRoot, "agents"), projects: join(stageRoot, "projects") };
 }
 
 async function removeExistingSocket(socketPath: string): Promise<void> {

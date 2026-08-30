@@ -198,6 +198,11 @@ function workspaceFileRunner(workspacePath: string): RunnerClient {
         registryDigest: VERIFIER_REGISTRY_DIGEST,
         criteriaContractDigest: input.criteriaContractDigest,
         workspaceFingerprint,
+        generation: {
+          generationId: "00000000-0000-4000-8000-000000000101",
+          contentSha256: sha256("evidence-gate-generation"),
+          stageFormatVersion: 1
+        },
         environmentFingerprint: { runner: "evidence-gate-test", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
         artifactManifest,
         artifactManifestSha256: sha256(stableJson(artifactManifest)),

@@ -16,7 +16,7 @@ async function main(): Promise<void> {
   await clearStageFreshnessSocket(freshnessSocket);
   const result = await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot });
   const server = await startStageFreshnessServer({ agentSource, projectSource, stageRoot: targetRoot, socketPath: freshnessSocket });
-  console.info(`runner workspace staging 완료: agent files=${result.stagedAgents}, project files=${result.stagedProjectFiles}, excluded entries=${result.excludedEntries}, freshness socket ready`);
+  console.info(`runner workspace generation publish 완료: generation=${result.generation.generationId}, agent files=${result.stagedAgents}, project files=${result.stagedProjectFiles}, excluded entries=${result.excludedEntries}, freshness socket ready`);
   await waitForShutdown();
   await server.close();
 }

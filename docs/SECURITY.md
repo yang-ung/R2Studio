@@ -2,9 +2,9 @@
 
 ## 현재 보안 수준
 
-R2Studio 0.1.0은 접근이 통제된 내부 운영 환경용이다. API Bearer 인증, principal membership 역할 검사, application-level company resource filter, logical workspace containment, HTTP Runtime egress allowlist와 best-effort redaction은 구현되어 있다. 이 사실만으로 공용 인터넷 또는 적대적 Runtime 실행에 안전하다는 뜻은 아니다.
+R2Studio 0.1.0은 접근이 통제된 내부 운영 환경용이다. API Bearer 인증, principal membership 역할 검사, application-level company resource filter, logical workspace containment, HTTP Runtime egress allowlist, best-effort redaction, Builder→Reviewer runner generation provenance pin은 구현되어 있다. 이 사실만으로 공용 인터넷 또는 적대적 Runtime 실행에 안전하다는 뜻은 아니다.
 
-특히 OIDC/외부 identity provider, Worker service identity, PostgreSQL service role/RLS, TLS 종료, rate limit, secret manager, physical runner isolation은 아직 구현되지 않았다. 개발 Compose의 PostgreSQL, API, Web published port는 host loopback에만 바인딩하지만, 이는 원격 ingress 감소일 뿐 신뢰 경계나 tenant 격리를 만들지 않는다.
+특히 OIDC/외부 identity provider, Worker service identity, PostgreSQL service role/RLS, TLS 종료, rate limit, secret manager, job별 Docker/VM 격리, WORM evidence store, generation retention/GC은 아직 구현되지 않았다. 개발 Compose의 PostgreSQL, API, Web published port는 host loopback에만 바인딩하지만, 이는 원격 ingress 감소일 뿐 신뢰 경계나 tenant 격리를 만들지 않는다.
 
 ## 신뢰 경계
 
@@ -14,9 +14,10 @@ R2Studio 0.1.0은 접근이 통제된 내부 운영 환경용이다. API Bearer 
 Express API ─ PostgreSQL
   ↓ application-level 정책·업무
 Worker (직접 DB 연결, 별도 service identity 없음)
+  ↓ logical workspace / source-controlled criterion
+trusted runner ← read-only generation volume ← network-none runner-stage ← raw source
   ↓ Runtime(OpenAI / Codex / allowlisted HTTP / deterministic)
-  ↓ logical workspace reference → canonical directory
-유효 실행 workspace
+generation workspace
 ```
 
 - DB와 API가 업무·정책·실행 상태의 권위 저장소다.
@@ -53,10 +54,10 @@ HTTP allowlist는 fetch 직전 URL 검증일 뿐 DNS pinning, hostname 재해석
 - 실행 시간과 월 예산 예약 상한, Agent/Issue lease, `FOR UPDATE SKIP LOCKED`, lease 상실 결과의 `superseded` 보존
 - append-only 실행 계약 revision/SHA-256 snapshot과 계약·도구·예산·고위험 preflight fail-closed
 - runner-side `workspace.file.v1`의 일반 파일, symlink 거부, 10 MiB 상한, streaming SHA-256 artifact manifest
-- source-controlled verifier registry와 runner로 전달하는 immutable verifier key/digest/exact timeout, staged sanitized tree content fingerprint와 image lockfile digest
-- 기본 비활성 Compose `runner` profile: raw source는 network 없는 `runner-stage`만 read-only로 읽고 runner는 exclusion 규칙에 정의된 credential·생성물 경로를 제외한 sanitized named volume만 받는다. runner는 non-root UID 10001, read-only root, tmpfs job snapshot, `cap_drop: ALL`, `no-new-privileges`, init, PID/CPU/memory 한도, published port 없음, Worker와만 internal control network를 공유한다.
-- stager control socket: stale inode는 stage copy 전에 제거하고 healthcheck는 protocol probe round-trip으로 현재 process를 확인한다. same-container child가 socket을 열 수 있어도 8개 연결, 1개 full-tree freshness 실행·2개 대기, 500ms read·4초 absolute check deadline과 AbortSignal 기반 fingerprint 중단으로 source hash flood를 bounded fail-closed `422`로 축소한다. `runner-stage` 자동 restart는 in-place stage 교체를 막기 위해 비활성이다.
-- Builder/Reviewer의 분리된 verifier batch, 현재 revision/digest 검사, 인증된 `owner`/`reviewer` review action
+- source-controlled verifier registry와 runner로 전달하는 immutable verifier key/digest/exact timeout, sanitized generation content fingerprint와 image lockfile digest
+- 기본 비활성 Compose `runner` profile: raw source는 network 없는 `runner-stage`만 read-only로 읽고, stager는 `.publishing/<uuid>`에서 확인한 tree를 `generations/<uuid>`로 publish한 뒤 `current.v1.json`을 원자적으로 교체한다. runner는 sanitized named volume을 read-only로 받는다. runner는 non-root UID 10001, read-only root, tmpfs job snapshot, `cap_drop: ALL`, `no-new-privileges`, init, PID/CPU/memory 한도, published port 없음, Worker와만 internal control network를 공유한다.
+- stager control socket: stale inode는 stage publish 전에 제거하고 healthcheck는 protocol probe round-trip으로 현재 process를 확인한다. Builder batch는 current pointer·raw source·generation workspace fingerprint가 전후 모두 같아야 하며, same-container child가 socket을 열 수 있어도 8개 연결, 1개 full-tree freshness 실행·2개 대기, 500ms read·4초 absolute check deadline과 AbortSignal 기반 fingerprint 중단으로 source hash flood를 bounded fail-closed `422`로 축소한다. `runner-stage` 자동 restart는 예기치 않은 publish를 막기 위해 비활성이다.
+- Builder/Reviewer의 분리된 verifier batch, Builder original logical workspace·generation·workspace fingerprint pin, 현재 revision/digest 검사, 인증된 `owner`/`reviewer` review action
 - API mutation의 업무 row와 audit/activity event를 하나의 transaction으로 기록해 event insert 실패 시 업무 변경도 rollback
 - 유휴 PostgreSQL 연결 오류 listener, 단일 in-flight Worker scheduler, SIGTERM drain, Compose restart 정책
 - request/response payload, Worker 오류·checkpoint·audit/activity payload, verifier excerpt에 대한 best-effort redaction
@@ -66,12 +67,12 @@ redaction은 환경 변수 이름/알려진 token·URI 패턴/민감 object key 
 
 ## 아직 남은 위험
 
-- bundled local runner는 authenticated health/capability/registry preflight와 fixed `verification_batch`를 제공하지만 `codex` capability는 제공하지 않는다. trusted stager는 exclusion 규칙에 정의된 credential·생성물 경로와 symbolic link를 제외한 raw source를 volume에 복사하고, network 없는 persistent stager가 read-only control socket으로 batch 전후 raw source와 published stage fingerprint의 일치를 확인한다. command에는 image lockfile digest가 적용되고, file verifier는 raw path 없이 read-only stage의 일반 파일만 capture해 logical relative path hash를 evidence에 남긴다. Worker는 response의 request ID, registry/contract digest, criterion ID/key/digest set, artifact binding, manifest SHA-256을 다시 검증한다. 제외 목록은 secret scanner가 아니며, static stage는 포함된 sanitized tree 변경마다 operator 재publish가 필요하다. snapshot은 job별 container, network-none, egress broker, credential isolation, immutable evidence copy가 아니다. request child는 runner process와 같은 container boundary에 있으므로 hostile workspace를 안전하게 격리했다고 주장할 수 없다.
+- bundled local runner는 authenticated health/capability/registry preflight와 fixed `verification_batch`를 제공하지만 `codex` capability는 제공하지 않는다. trusted stager는 exclusion 규칙에 정의된 credential·생성물 경로와 symbolic link를 제외한 raw source를 volume에 복사하고 atomic current generation pointer를 publish한다. Builder는 batch 전후 raw source/current generation 일치를, Reviewer는 Builder run의 original logical workspace·generation·workspace fingerprint pin을 검증한다. command에는 image lockfile digest가 적용되고, file verifier는 raw path 없이 read-only generation의 일반 파일만 capture해 logical relative path hash를 evidence에 남긴다. Worker는 response의 request ID, registry/contract digest, criterion ID/key/digest set, artifact binding, manifest SHA-256과 Reviewer pin을 다시 검증한다. 제외 목록은 secret scanner가 아니며 재publish는 operator action이다. generation directory는 runner 관점 append-only provenance일 뿐 host tamper-proof/WORM evidence가 아니고 automatic GC·retention·quota도 없다. command child는 runner process와 같은 container·UID·PID·network boundary를 공유하므로 hostile workspace를 안전하게 job 단위 격리했다고 주장할 수 없다.
 - Compose runner는 host `~/.codex`, `OPENAI_API_KEY`, DB/API/bootstrap token, Docker socket을 mount하지 않고 child에는 scrubbed 환경만 직접 전달한다. 그러나 child와 runner는 같은 container·UID·PID namespace를 공유하므로 이 조치가 credential isolation을 제공하지는 않는다. `.dockerignore`와 stage filter는 `.env`, `.env.*`, `.envrc`, `.direnv`, `.r2studio-codex-home`을 포함한 npm/cloud/Codex credential 경로, key/certificate·log 파일, `coverage`/정의된 build output을 제외하지만 알려지지 않은 이름의 비밀은 보호하지 못한다. inline runner token 자체는 현재 개발 Compose environment이며 secret manager·rotation·job-scoped credential을 대체하지 않는다.
 - Worker image와 Compose service에는 Agent/Project source mount가 없다. Worker는 `workspace.file.v1` artifact metadata·realpath·manifest hash뿐 아니라 source tree fingerprint와 physical workspace resolution도 수행하지 않는다. 이는 tenant 또는 hostile Runtime의 완전한 경계는 아니다.
 - raw path 미전송 보장은 Codex/verification batch와 allowlisted HTTP Runtime DTO에 적용된다. HTTP Runtime에는 canonical workspace path와 Codex home을 보내지 않고 logical workspace와 축소된 Agent 정책만 보낸다. task/Wiki/Skill 본문 자체는 업무 실행에 필요하므로 별도 content minimization·egress 정책이 남아 있다.
-- runner stage는 read-only지만 static named volume이며 per-job immutable snapshot/pinning이 아니다. persistent stager가 batch 전후 raw/stage fingerprint를 비교하지만 stage publish atomicity, check 뒤 source 변경, runner container 내부의 process/network 경계, Reviewer가 Builder와 같은 revision을 재검증하는 snapshot ID는 P0-3b.1의 후속 항목이다.
-- source filter의 symlink 거부는 stage copy·fingerprint 사이에 hostile host process가 path를 교체하는 TOCTOU까지 막지 못한다. 현재 raw source는 operator가 소유하고 stage publish 동안 mutation하지 않는 trusted local tree여야 하며, descriptor 기반 `O_NOFOLLOW` traversal 또는 immutable generation publish 전에는 source path를 적대적으로 쓰는 Builder를 수용하지 않는다.
+- runner stage는 read-only generation volume이며 Builder→Reviewer generation/logical workspace pin은 구현되었다. 그러나 generation dir의 host-level immutable/WORM 보호, automatic GC, content retention, per-job snapshot/volume ownership, runner container 내부의 process/network/credential 경계는 후속 항목이다.
+- source filter의 symlink 거부와 before/after fingerprint는 stage copy·fingerprint 사이에 hostile host process가 path를 교체하는 TOCTOU까지 막지 못한다. 현재 raw source는 operator가 소유하고 stage publish 동안 mutation하지 않는 trusted local tree여야 하며, descriptor 기반 `O_NOFOLLOW` traversal 전에는 source path를 적대적으로 쓰는 Builder를 수용하지 않는다.
 - 기존 `CodexCliRuntime`은 직접 실행 동작 회귀 테스트용으로만 남아 있고 production Worker 선택 경로에는 없다. 그 테스트 helper의 환경 정리는 production credential 경계를 보장하지 않는다.
 - API auth는 API process 안에서만 수행한다. Worker는 PostgreSQL에 직접 연결하며, DB service role/RLS와 Worker service identity가 없다.
 - DB 재시작 뒤 pool 오류를 기록하고 다음 scheduler tick을 계속 시도하지만, 실행 중 Runtime abort, stale lease 회수, durable ready/health 상태와 crash recovery는 아직 없다.
@@ -84,12 +85,12 @@ redaction은 환경 변수 이름/알려진 token·URI 패턴/민감 object key 
 2. PostgreSQL service role/RLS와 migration/Worker/API 권한 분리
 3. TLS, CORS allowlist, rate limit, request-size/abuse 정책, immutable audit export
 4. secret manager, key rotation, redaction coverage 검증, retention·backup 정책
-5. per-agent volume, non-root runner, read-only verifier image, immutable evidence store를 포함한 physical runner isolation
+5. job별 Docker/VM, per-agent volume, per-job network-none, credential 없는 read-only verifier image, WORM evidence store를 포함한 physical runner isolation
 6. DNS-aware egress proxy/firewall과 Runtime별 최소 network/credential 권한
 7. tool/action 위험 등급, dry-run, idempotency key, human approval, action/rollback accounting
 8. prompt injection·악성 Wiki/Skill·symlink/DNS rebinding 회귀 테스트와 공급망 검사
 
-P0-3b의 현재 단계는 Worker direct execution과 Worker source mount를 제거하고, local `verification_batch` runner의 health/capability/registry preflight, sanitized static staging, persistent stager의 batch 전후 raw/stage freshness 확인, runner-owned stage fingerprint·command lockfile digest/source snapshot·artifact capture와 response binding 검증을 추가한 상태다. staged workspace의 entry count·byte size, snapshot 전체 deadline, stage publish atomicity/GC, per-verification immutable revision은 아직 없다. 다음 supervisor는 job마다 별도 non-root container, read-only verifier snapshot, network none, Docker socket/DB credential 없음, timeout 뒤 강제 제거와 immutable evidence를 실제로 보장해야 한다. 이 전에는 physical isolation이나 autonomous mutable-workspace workflow를 주장하지 않는다. Codex는 provider credential을 job 밖 broker에만 보관하는 egress 설계가 승인될 때까지 capability를 열지 않는다.
+P0-3b의 현재 단계는 Worker direct execution과 Worker source mount를 제거하고, local `verification_batch` runner의 health/capability/registry preflight, sanitized append-only generation publish/atomic current pointer, Builder batch의 batch 전후 raw source freshness, Builder→Reviewer logical workspace·generation·fingerprint pin, runner-owned fingerprint·command lockfile digest/source snapshot·artifact capture와 response binding 검증을 추가한 상태다. staged workspace의 entry count·byte size, snapshot 전체 deadline, automatic GC/retention/quota, host tamper-proof evidence, source descriptor traversal은 아직 없다. 다음 supervisor는 job마다 별도 non-root container/VM, read-only verifier snapshot, network none, Docker socket/DB credential 없음, timeout 뒤 강제 제거와 WORM evidence를 실제로 보장해야 한다. 이 전에는 physical isolation이나 autonomous mutable-workspace workflow를 주장하지 않는다. Codex는 provider credential을 job 밖 broker에만 보관하는 egress 설계가 승인될 때까지 capability를 열지 않는다.
 
 ## 비밀 관리
 

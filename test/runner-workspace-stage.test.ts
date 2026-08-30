@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fingerprintVerifierWorkspace, VerifierWorkspaceError } from "../src/shared/verifier-workspace.js";
+import { resolveCurrentStageGeneration } from "../src/runner/stage-generation.js";
 import { stageRunnerWorkspaces } from "../src/runner/workspace-stage.js";
 import { RunnerRequestError } from "../src/runner/contracts.js";
 import { assertStageFreshnessServerReady, inspectStageFreshness, StageFreshnessRequestGate, startStageFreshnessServer, UnixSocketStageFreshnessValidator } from "../src/runner/stage-freshness.js";
@@ -41,23 +42,24 @@ test("runner staging은 verifier source에서 알려진 credential·생성물 �
     ]);
 
     const result = await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot });
-    assert.equal(await readFile(join(targetRoot, "agents", "lin", "workspace", "notes.md"), "utf8"), "safe-agent-source");
-    assert.equal(await readFile(join(targetRoot, "projects", "default", "src", "index.ts"), "utf8"), "export const value = 1;");
+    const generationRoot = join(targetRoot, "generations", result.generation.generationId);
+    assert.equal(await readFile(join(generationRoot, "agents", "lin", "workspace", "notes.md"), "utf8"), "safe-agent-source");
+    assert.equal(await readFile(join(generationRoot, "projects", "default", "src", "index.ts"), "utf8"), "export const value = 1;");
     assert.equal(result.stagedAgents, 1);
     assert.equal(result.stagedProjectFiles, 2);
     assert.ok(result.excludedEntries >= 8);
     assert.equal(
       await fingerprintVerifierWorkspace(projectSource),
-      await fingerprintVerifierWorkspace(join(targetRoot, "projects", "default"))
+      await fingerprintVerifierWorkspace(join(generationRoot, "projects", "default"))
     );
-    await assert.rejects(access(join(targetRoot, "agents", "lin", "codex-home", "auth.json")));
-    await assert.rejects(access(join(targetRoot, "agents", "lin", ".r2studio-codex-home", "auth.json")));
-    await assert.rejects(access(join(targetRoot, "projects", "default", ".env")));
-    await assert.rejects(access(join(targetRoot, "projects", "default", ".envrc")));
-    await assert.rejects(access(join(targetRoot, "projects", "default", ".npmrc")));
-    await assert.rejects(access(join(targetRoot, "projects", "default", "node_modules", "ignored", "index.js")));
-    await assert.rejects(access(join(targetRoot, "projects", "default", "coverage", "report.json")));
-    await assert.rejects(access(join(targetRoot, "projects", "default", "runtime.log")));
+    await assert.rejects(access(join(generationRoot, "agents", "lin", "codex-home", "auth.json")));
+    await assert.rejects(access(join(generationRoot, "agents", "lin", ".r2studio-codex-home", "auth.json")));
+    await assert.rejects(access(join(generationRoot, "projects", "default", ".env")));
+    await assert.rejects(access(join(generationRoot, "projects", "default", ".envrc")));
+    await assert.rejects(access(join(generationRoot, "projects", "default", ".npmrc")));
+    await assert.rejects(access(join(generationRoot, "projects", "default", "node_modules", "ignored", "index.js")));
+    await assert.rejects(access(join(generationRoot, "projects", "default", "coverage", "report.json")));
+    await assert.rejects(access(join(generationRoot, "projects", "default", "runtime.log")));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -78,6 +80,58 @@ test("runner staging은 source symbolic link와 source 내부 target을 fail-clo
       stageRunnerWorkspaces({ agentSource, projectSource, targetRoot: join(projectSource, "stage") }),
       (error: unknown) => error instanceof Error && error.message.includes("source 밖")
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runner staging은 G1을 보존하고 G2만 current generation으로 publish한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-stage-generations-"));
+  const agentSource = join(root, "agents");
+  const projectSource = join(root, "project");
+  const targetRoot = join(root, "stage");
+  try {
+    await Promise.all([mkdir(agentSource, { recursive: true }), mkdir(projectSource, { recursive: true })]);
+    await writeFile(join(projectSource, "report.md"), "generation one", "utf8");
+    const generationOne = await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot });
+    const generationOneWorkspace = join(targetRoot, "generations", generationOne.generation.generationId, "projects", "default");
+    const generationOneFingerprint = await fingerprintVerifierWorkspace(generationOneWorkspace);
+
+    await writeFile(join(projectSource, "report.md"), "generation two", "utf8");
+    const generationTwo = await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot });
+    const generationTwoWorkspace = join(targetRoot, "generations", generationTwo.generation.generationId, "projects", "default");
+
+    assert.notEqual(generationOne.generation.generationId, generationTwo.generation.generationId);
+    assert.notEqual(generationOne.generation.contentSha256, generationTwo.generation.contentSha256);
+    assert.deepEqual((await resolveCurrentStageGeneration(targetRoot)).generation, generationTwo.generation);
+    assert.equal(await readFile(join(generationOneWorkspace, "report.md"), "utf8"), "generation one");
+    assert.equal(await readFile(join(generationTwoWorkspace, "report.md"), "utf8"), "generation two");
+    assert.equal(await fingerprintVerifierWorkspace(generationOneWorkspace), generationOneFingerprint);
+    assert.notEqual(generationOneFingerprint, await fingerprintVerifierWorkspace(generationTwoWorkspace));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runner staging publish 실패는 마지막 complete generation pointer를 유지한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-stage-publish-failure-"));
+  const agentSource = join(root, "agents");
+  const projectSource = join(root, "project");
+  const targetRoot = join(root, "stage");
+  try {
+    await Promise.all([mkdir(agentSource, { recursive: true }), mkdir(projectSource, { recursive: true })]);
+    await writeFile(join(projectSource, "report.md"), "last complete generation", "utf8");
+    const generationOne = await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot });
+    const generationOneWorkspace = join(targetRoot, "generations", generationOne.generation.generationId, "projects", "default");
+
+    await symlink("/etc/passwd", join(projectSource, "late-source-link"));
+    await assert.rejects(
+      stageRunnerWorkspaces({ agentSource, projectSource, targetRoot }),
+      (error: unknown) => error instanceof Error && error.message.includes("symbolic link")
+    );
+
+    assert.deepEqual((await resolveCurrentStageGeneration(targetRoot)).generation, generationOne.generation);
+    assert.equal(await readFile(join(generationOneWorkspace, "report.md"), "utf8"), "last complete generation");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -120,12 +174,12 @@ test("persistent trusted stager는 raw source 변경 뒤 static stage verifier�
     try {
       await assertStageFreshnessServerReady(socketPath, 1_000);
       const validator = new UnixSocketStageFreshnessValidator({ socketPath, timeoutMs: 1_000 });
-      await validator.assertFresh(workspace, initial.stageFingerprint);
+      await validator.assertFresh(workspace, { generation: initial.generation, workspaceFingerprint: initial.stageFingerprint });
       await writeFile(join(projectSource, "src", "index.ts"), "export const revision = 2;", "utf8");
       const stale = await inspectStageFreshness({ agentSource, projectSource, stageRoot: targetRoot }, workspace);
       assert.notEqual(stale.sourceFingerprint, stale.stageFingerprint);
       await assert.rejects(
-        validator.assertFresh(workspace, initial.stageFingerprint),
+        validator.assertFresh(workspace, { generation: initial.generation, workspaceFingerprint: initial.stageFingerprint }),
         (error: unknown) => error instanceof RunnerRequestError && error.status === 422
       );
     } finally {
@@ -181,7 +235,14 @@ test("stage freshness validator는 응답을 계속 보내는 peer에도 전체 
     const validator = new UnixSocketStageFreshnessValidator({ socketPath, timeoutMs: 200 });
     const startedAt = Date.now();
     await assert.rejects(
-      validator.assertFresh({ rootKey: "projects", relativePath: "default" }, "0".repeat(64)),
+      validator.assertFresh({ rootKey: "projects", relativePath: "default" }, {
+        generation: {
+          generationId: "00000000-0000-4000-8000-000000000001",
+          contentSha256: "0".repeat(64),
+          stageFormatVersion: 1
+        },
+        workspaceFingerprint: "0".repeat(64)
+      }),
       (error: unknown) => error instanceof RunnerRequestError && error.status === 422
     );
     assert.ok(Date.now() - startedAt < 1_000);

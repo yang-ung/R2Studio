@@ -24,6 +24,7 @@ import { criteriaFromInput, evaluateVerificationBatch } from "../src/worker/veri
 import { ensureWorkspaceReference } from "../src/worker/workspace-policy.js";
 import { VERIFIER_REGISTRY_DIGEST, verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
 import { runnerVerificationBatchResultSchema } from "../src/shared/runner-contract.js";
+import type { RunnerGenerationPin } from "../src/shared/runner-generation.js";
 
 const emptyHash = createHash("sha256").update("").digest("hex");
 
@@ -79,11 +80,24 @@ class RecordingRunnerClient implements RunnerClient {
       : { criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, outcome: "pass", exitCode: 0, durationMs: 12, stdoutSha256: emptyHash, stderrSha256: emptyHash, outputExcerpt: "remote verifier pass", artifact: null }
     );
     const artifactManifest = results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+    const workspaceFingerprint = input.pinnedGeneration?.workspaceFingerprint ?? sha256(`recording-stage:${input.workspace.rootKey}:${input.workspace.relativePath}`);
+    const generation = input.pinnedGeneration
+      ? {
+        generationId: input.pinnedGeneration.generationId,
+        contentSha256: input.pinnedGeneration.contentSha256,
+        stageFormatVersion: input.pinnedGeneration.stageFormatVersion
+      }
+      : {
+        generationId: "00000000-0000-4000-8000-000000000201",
+        contentSha256: sha256(`recording-generation:${input.workspace.rootKey}:${input.workspace.relativePath}`),
+        stageFormatVersion: 1
+      };
     return runnerVerificationBatchResultSchema.parse({
       requestId: input.requestId,
       registryDigest: VERIFIER_REGISTRY_DIGEST,
       criteriaContractDigest: input.criteriaContractDigest,
-      workspaceFingerprint: sha256(`recording-stage:${input.workspace.rootKey}:${input.workspace.relativePath}`),
+      workspaceFingerprint,
+      generation,
       environmentFingerprint: { runner: "recording-runner", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
       artifactManifest,
       artifactManifestSha256: sha256(stableJson(artifactManifest)),
@@ -280,6 +294,76 @@ test("Worker는 source fingerprint를 계산하지 않고 Runner snapshot hash�
   }
 });
 
+test("Reviewer는 Builder generation과 logical workspace를 runner 요청에 pin하고 generation 불일치 응답을 fail-closed 한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-reviewer-pin-"));
+  const workspace = await ensureWorkspaceReference({ rootKey: "test", relativePath: "workspace" }, { test: root });
+  const pin: RunnerGenerationPin = {
+    generationId: "00000000-0000-4000-8000-000000000301",
+    contentSha256: sha256("builder-generation-content"),
+    stageFormatVersion: 1,
+    workspace: { rootKey: "test", relativePath: "workspace" },
+    workspaceFingerprint: sha256("builder-workspace-fingerprint")
+  };
+  let pinnedRequest: RunnerVerificationBatchRequest | undefined;
+  const matchingRunner = runnerWithBatch(async (input) => {
+    pinnedRequest = input;
+    const criterion = input.criteria[0]!;
+    return batchResult(input, [{
+      criterionId: criterion.criterionId,
+      verifierKey: criterion.verifierKey,
+      verifierDefinitionDigest: criterion.verifierDefinitionDigest,
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 1,
+      stdoutSha256: emptyHash,
+      stderrSha256: emptyHash,
+      outputExcerpt: "pinned generation pass",
+      artifact: null
+    }]);
+  });
+  const mismatchedGenerationRunner = runnerWithBatch(async (input) => {
+    const criterion = input.criteria[0]!;
+    return batchResult(input, [{
+      criterionId: criterion.criterionId,
+      verifierKey: criterion.verifierKey,
+      verifierDefinitionDigest: criterion.verifierDefinitionDigest,
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 1,
+      stdoutSha256: emptyHash,
+      stderrSha256: emptyHash,
+      outputExcerpt: "wrong generation pass",
+      artifact: null
+    }], {
+      generation: {
+        generationId: "00000000-0000-4000-8000-000000000302",
+        contentSha256: sha256("different-generation-content"),
+        stageFormatVersion: 1
+      }
+    });
+  });
+  try {
+    const criteria = criteriaFromInput([{ id: "npm-test", description: "Reviewer는 Builder가 검증한 generation만 재검증한다.", verifierKey: "npm.test.v1", verifierConfig: {} }]);
+    const matchingBatch = await evaluateVerificationBatch({ criteria, workspace, pinnedGeneration: pin, runnerClient: matchingRunner });
+    assert.equal(matchingBatch.outcome, "passed");
+    assert.deepEqual(pinnedRequest?.workspace, pin.workspace);
+    assert.deepEqual(pinnedRequest?.pinnedGeneration, pin);
+    assert.equal(matchingBatch.workspaceFingerprint, pin.workspaceFingerprint);
+    assert.deepEqual(matchingBatch.generation, {
+      generationId: pin.generationId,
+      contentSha256: pin.contentSha256,
+      stageFormatVersion: pin.stageFormatVersion
+    });
+
+    const mismatchedBatch = await evaluateVerificationBatch({ criteria, workspace, pinnedGeneration: pin, runnerClient: mismatchedGenerationRunner });
+    assert.equal(mismatchedBatch.outcome, "error");
+    assert.equal(mismatchedBatch.generation, null);
+    assert.equal(mismatchedBatch.results[0]?.outcome, "error");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("in-process runner가 모순된 verifier 결과를 반환해도 PASS evidence로 저장하지 않는다", async () => {
   const root = await mkdtemp(join(tmpdir(), "r2studio-runner-invalid-result-"));
   const workspace = await ensureWorkspaceReference({ rootKey: "test", relativePath: "workspace" }, { test: root });
@@ -436,11 +520,24 @@ function batchResult(input: RunnerVerificationBatchRequest, results: readonly Re
     return artifact !== null && typeof artifact === "object" ? [artifact] : [];
   }).sort((left, right) => String((left as { relativePath?: unknown }).relativePath ?? "").localeCompare(String((right as { relativePath?: unknown }).relativePath ?? "")));
   const startedAt = new Date().toISOString();
+  const workspaceFingerprint = input.pinnedGeneration?.workspaceFingerprint ?? sha256(`test-runner-stage:${input.workspace.rootKey}:${input.workspace.relativePath}`);
+  const generation = input.pinnedGeneration
+    ? {
+      generationId: input.pinnedGeneration.generationId,
+      contentSha256: input.pinnedGeneration.contentSha256,
+      stageFormatVersion: input.pinnedGeneration.stageFormatVersion
+    }
+    : {
+      generationId: "00000000-0000-4000-8000-000000000202",
+      contentSha256: sha256(`test-runner-generation:${input.workspace.rootKey}:${input.workspace.relativePath}`),
+      stageFormatVersion: 1
+    };
   return runnerVerificationBatchResultSchema.parse({
     requestId: input.requestId,
     registryDigest: VERIFIER_REGISTRY_DIGEST,
     criteriaContractDigest: input.criteriaContractDigest,
-    workspaceFingerprint: sha256(`test-runner-stage:${input.workspace.rootKey}:${input.workspace.relativePath}`),
+    workspaceFingerprint,
+    generation,
     environmentFingerprint: { runner: "runner-client-test", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
     artifactManifest,
     artifactManifestSha256: sha256(stableJson(artifactManifest)),

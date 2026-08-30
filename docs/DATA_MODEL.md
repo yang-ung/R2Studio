@@ -8,6 +8,7 @@ Company
 ├─ Department ─ Agent ─ AgentSkillAssignment ─ Skill
 ├─ Goal ─ Project ─ Issue ─┬─ IssueDependency
 │                          ├─ IssueAcceptanceCriterion ─ VerificationRun ─ VerificationResult
+│                          ├─ review_source_verification_run_id ───────────┘
 │                          ├─ IssueExecutionContract
 │                          ├─ IssueComment
 │                          ├─ IssueCheckpoint
@@ -35,10 +36,10 @@ Company
 | `agents` | 역할·Runtime·예산·실행 정책 | 회사 내 slug 고유, wake ≥ 60초, runtime ≤ 7200초, logical workspace pair 또는 legacy raw path |
 | `goals` | 수락 조건을 가진 성과 목표 | 상태는 draft부터 achieved/cancelled까지 |
 | `projects` | logical workspace와 Goal 연결 | 회사 내 slug 고유, `{workspace_root_key, workspace_relative_path}`는 함께 설정 |
-| `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, 비어 있지 않은 호환용 문자열 배열, `criteria_revision`, nullable `execution_contract_revision`, priority 1–5, `status_version` CAS |
+| `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, 비어 있지 않은 호환용 문자열 배열, `criteria_revision`, nullable `execution_contract_revision`, priority 1–5, `status_version` CAS, nullable `review_source_verification_run_id` |
 | `issue_acceptance_criteria` | Issue 수락 조건의 revision별 권위 계약 | `(issue, revision, criterion_id)`와 position 고유; legacy row는 verifier가 없어 PASS 불가 |
 | `issue_execution_contracts` | Issue 실행 범위·도구·위험·예산·중단·복구·이관의 revision snapshot | `(issue, execution_contract_revision)` PK, 정규화한 계약의 SHA-256 digest 보존; API는 기존 row를 수정하지 않고 새 revision만 insert |
-| `issue_verification_runs` | 한 revision 전체를 평가한 Worker/Reviewer batch | criterion/실행 계약 revision과 digest, registry/workspace fingerprint, 환경 fingerprint, artifact manifest, outcome을 함께 저장 |
+| `issue_verification_runs` | 한 revision 전체를 평가한 Builder/Reviewer batch | criterion/실행 계약 revision과 digest, registry/workspace fingerprint, original logical workspace, generation ID/content SHA-256/stage format, 환경 fingerprint, artifact manifest, outcome을 함께 저장 |
 | `issue_verification_results` | batch 안의 criterion별 고정 verifier 결과 | batch당 criterion 하나, 현재 revision criterion FK, outcome/exit code/duration/output·artifact hash 저장 |
 | `issue_dependencies` | Issue blocker 그래프 | 자기 참조 금지, pair 고유; cycle은 아직 DB에서 차단하지 않음 |
 | `heartbeat_runs` | Runtime 호출 단위 | started/succeeded/failed/superseded, 예약 비용·대상·실행 계약 revision/digest 기록 |
@@ -61,12 +62,12 @@ Company
 | `todo` | 실행 대기 | blocker가 없고 담당자가 활성 상태이며 유효 실행 계약 preflight를 통과하면 checkout 가능 |
 | `in_progress` | 반복 실행 중 | Worker 또는 운영자가 정해진 전이표 안에서 변경 |
 | `blocked` | 외부 입력 또는 근거 부족 | blocker 해소 또는 계획 변경 후 재개 |
-| `in_review` | Worker batch PASS, Reviewer 재검증 대기 | Worker가 도달할 수 있는 완료 후보의 최대 상태 |
+| `in_review` | generation이 결속된 Builder PASS, Reviewer 재검증 대기 | Worker가 도달할 수 있는 완료 후보의 최대 상태. review source pin이 없으면 Reviewer가 fail-closed로 `blocked` |
 | `needs_approval` | 향후 Issue별 승인 흐름 예약 상태 | 현재 Issue Worker 요청은 이 상태를 만들지 않고 `blocked`로 기록 |
 | `done` | Reviewer 결정으로 확정된 완료 | Goal 집계에 반영, 일반 PATCH와 Worker는 직접 전환 불가 |
 | `failed` | 실행 실패 | 오류 분류와 재시도 정책 필요 |
 
-Issue 상태 갱신은 `status_version`과 현재 `status`를 WHERE 조건으로 함께 확인하는 compare-and-swap(CAS)다. 성공한 전이만 version을 1 증가시키며, 동일 상태 heartbeat는 version을 바꾸지 않는다. 상태·comment·activity는 하나의 transaction으로 저장한다. checkout은 `execution_lock_id`, `execution_lock_expires_at`, 현재 `execution_contract_revision`도 함께 비교해 한 Issue의 실행 lease를 잡는다. 계약을 수정하려면 활성 lease가 없어야 하며 새 revision과 새 status version을 transaction으로 기록한다. `in_review → done | blocked`는 같은 회사의 인증된 `owner` 또는 `reviewer`가 수행하는 전용 review action만 가능하고, `done`에는 현재 criterion revision, Issue status version, 실행 계약 revision/digest와 모두 일치하는 Reviewer source PASS batch가 있어야 한다. review comment/activity는 human `actor_principal_id`를 기록한다. 이 RBAC는 application-level이며 DB RLS/service role을 대체하지 않는다.
+Issue 상태 갱신은 `status_version`과 현재 `status`를 WHERE 조건으로 함께 확인하는 compare-and-swap(CAS)다. 성공한 전이만 version을 1 증가시키며, 동일 상태 heartbeat는 version을 바꾸지 않는다. 상태·comment·activity는 하나의 transaction으로 저장한다. checkout은 `execution_lock_id`, `execution_lock_expires_at`, 현재 `execution_contract_revision`도 함께 비교해 한 Issue의 실행 lease를 잡는다. 계약을 수정하려면 활성 lease가 없어야 하며 새 revision과 새 status version을 transaction으로 기록한다. Builder가 `in_review`로 바뀔 때에는 같은 transaction에서 통과한 Builder `issue_verification_runs.id`를 `review_source_verification_run_id`에 pin한다. `in_review → done | blocked`는 같은 회사의 인증된 `owner` 또는 `reviewer`가 수행하는 전용 review action만 가능하고, `done`에는 현재 criterion revision, Issue status version, 실행 계약 revision/digest와 Builder source run의 original logical workspace·generation·workspace fingerprint가 모두 같은 Reviewer PASS batch가 있어야 한다. Reviewer 실패·reject·완료는 pointer를 비운다. review comment/activity는 human `actor_principal_id`를 기록한다. 이 RBAC와 pin 일관성 검사는 application-level이며 DB RLS/service role을 대체하지 않는다.
 
 ## 실행 계약과 checkout
 
@@ -93,7 +94,7 @@ Worker는 Runtime을 호출하기 전에 현재 계약의 SHA-256을 재계산�
 
 문자열 배열로 생성한 기존 Issue는 migration `009_issue_verifier_registry.sql`이 `ac-001` 형식 legacy row로 backfill한다. 원문은 보존하지만 `verifier_key = NULL`이므로 Worker와 Reviewer 모두 fail-closed 한다. 운영자는 `PUT /api/issues/:id/acceptance-criteria`로 `todo | blocked | failed` Issue에 새 revision을 추가한다. 과거 revision과 verifier 결과는 audit을 위해 남는다.
 
-각 `issue_verification_run`은 한 번의 전체 criterion batch다. 서로 다른 실행의 PASS를 섞지 않는다. Worker와 Reviewer는 별도 batch를 남기며, batch에는 criterion 계약/registry fingerprint, 현재 실행 계약 revision/digest, runner stage workspace fingerprint, runner 환경 fingerprint, artifact manifest SHA-256이 포함된다. 등록 verifier가 하나라도 있으면 `workspace_fingerprint_sha256`은 제외 규칙과 executable bit을 포함한 sanitized **runner stage** content hash다. Worker는 request ID, registry/contract digest, 결과 criterion set, artifact binding, manifest SHA-256이 모두 일치할 때만 run을 저장한다. excluded file 변경과 batch 뒤 변경은 이 확인 범위 밖이며, 어느 값도 immutable evidence snapshot은 아니다. result는 verifier definition digest, outcome, exit code, duration, stdout/stderr SHA-256, 제한된 output excerpt, 필요한 artifact hash를 보존한다. Worker의 `checkpoint.verification`은 이 테이블을 대체할 수 없다.
+각 `issue_verification_run`은 한 번의 전체 criterion batch다. 서로 다른 실행의 PASS를 섞지 않는다. Builder와 Reviewer는 별도 batch를 남기며, batch에는 criterion 계약/registry fingerprint, 현재 실행 계약 revision/digest, runner stage workspace fingerprint, original logical workspace(`workspace_generation_root_key`, `workspace_generation_relative_path`), generation ID/content SHA-256/stage format, runner 환경 fingerprint, artifact manifest SHA-256이 포함된다. 등록 verifier가 하나라도 있으면 `workspace_fingerprint_sha256`은 제외 규칙과 executable bit을 포함한 sanitized **runner generation** content hash다. Builder는 `current.v1.json`의 generation을 사용하고 raw source/current pointer freshness를 전후로 확인한다. Reviewer는 `review_source_verification_run_id`가 가리키는 Builder row에서 workspace·generation·fingerprint를 복원해 동일 값만 허용한다. Worker는 request ID, registry/contract digest, 결과 criterion set, artifact binding, manifest SHA-256과 Reviewer pin 일치를 모두 통과할 때만 run을 저장한다. generation directory는 append-only provenance이고 WORM evidence copy가 아니며, excluded file과 batch 뒤 변경은 이 확인 범위 밖이다. result는 verifier definition digest, outcome, exit code, duration, stdout/stderr SHA-256, 제한된 output excerpt, 필요한 artifact hash를 보존한다. Worker의 `checkpoint.verification`은 이 테이블을 대체할 수 없다.
 
 ## 기억과 지식
 
@@ -123,6 +124,8 @@ Worker는 Runtime을 호출하기 전에 현재 계약의 SHA-256을 재계산�
 
 `012_workspace_references.sql`은 `agents`와 `projects`에 `workspace_root_key`, `workspace_relative_path`를 추가한다. 두 값은 함께 있어야 하며 raw `workspace_path`와 공존할 수 없다. 기존 Agent 중 raw path가 없던 row는 `agents/<slug>/workspace` 논리 reference로 backfill한다. 기존 raw path row는 호환을 위해 유지하지만 Worker가 checkout에서 fail-closed한다.
 
+`013_verification_generation_pin.sql`은 `issue_verification_runs`에 nullable generation ID/content SHA-256/stage format과 original logical workspace root key/relative path를 추가한다. generation 값은 전부 함께 있거나 전부 `NULL`이어야 하고, content SHA-256·stage format·logical reference 형식을 CHECK로 제한한다. `issues.review_source_verification_run_id`는 verification run FK이며 `ON DELETE SET NULL`이다. 기존 run과 기존 `in_review` Issue를 추측해 backfill하지 않는다. 따라서 legacy `in_review`는 Reviewer checkout에서 `review_generation_pin_missing`으로 `blocked`되고, 운영자는 `todo`로 재개해 새 Builder evidence를 만들어야 한다.
+
 ## 알려진 데이터 위험
 
 - dependency cycle 검사가 없다.
@@ -131,8 +134,9 @@ Worker는 Runtime을 호출하기 전에 현재 계약의 SHA-256을 재계산�
 - scope는 prompt 값일 뿐 OS/filesystem sandbox가 아니다. Agent가 실행 workspace 밖을 읽거나 쓰지 못하게 하는 경계, 변경 path의 독립 검증, 읽기 전용 verifier workspace는 아직 없다.
 - 실행 계약의 `allowed_tools`는 Worker가 Runtime에 전달하는 정책 목록이다. API 인증/RBAC와 logical workspace selection은 적용됐지만, adapter 수준의 도구 권한, credential 분리, physical runner isolation이 없으므로 적대적 Runtime을 차단하는 완전한 보안 경계가 아니다.
 - `maxExternalActions`는 0보다 크면 fail-closed 하고, `web` 도구도 0 예산에서 네트워크를 열 수 있어 현재 checkout할 수 없다. action별 idempotency key·승인 범위·실제 action count·실제 공급자 비용 정산은 없다. iteration/failure/reserved-cost 집계는 같은 Issue·계약 revision의 Reviewer가 아닌 Agent run을 합산하지만 새 계약 revision은 누적 한도를 새로 시작한다.
-- verifier registry의 고정 command는 Worker가 아니라 bundled runner의 sanitized stage snapshot에서 실행된다. raw source는 trusted persistent stager만 읽고 runner는 read-only stage를 받으며 Worker에는 source mount가 없다. stage는 자동 갱신되지 않는다. stager가 batch 전후 raw source와 stage fingerprint를 비교하므로 포함된 sanitized tree 변경 후 runner batch는 fail-closed하며 operator가 재stage해야 한다. source path의 concurrent symlink replacement TOCTOU는 immutable generation/no-follow descriptor traversal 전까지 남으므로 raw source는 publish 중 mutation하지 않는 operator-owned tree여야 한다. Agent가 package script 자체를 바꾸는 위협, runner container 내부의 filesystem/network 접근, immutable evidence는 아직 격리하지 못한다. job별 읽기 전용 verifier image/asset과 별도 evidence store는 P0-3b.1 항목이다.
-- artifact manifest는 hash와 metadata만 보존하며 immutable evidence copy를 아직 만들지 않는다. command batch의 stage fingerprint는 Runner가 반환한 시점만 식별한다. batch 뒤 또는 승인 전 파일 변경을 완전히 차단하려면 evidence store와 Reviewer snapshot pinning을 추가해야 한다.
+- verifier registry의 고정 command는 Worker가 아니라 bundled runner의 sanitized generation snapshot에서 실행된다. raw source는 trusted persistent stager만 읽고 runner는 read-only stage를 받으며 Worker에는 source mount가 없다. stage는 자동 동기화되지 않지만 새 generation은 atomic pointer publish로 current가 된다. Builder가 source/current pointer freshness를 전후 확인하므로 포함된 sanitized tree 변경은 Builder PASS가 아니라 fail-closed batch 오류가 되며 운영자가 재publish해야 한다. Reviewer는 원래 Builder workspace와 generation을 pin했으므로 이후 raw source 변경이 Reviewer evidence를 바꾸지는 않는다. source path의 concurrent symlink replacement TOCTOU는 descriptor-based no-follow traversal 전까지 남으므로 raw source는 publish 중 mutation하지 않는 operator-owned tree여야 한다. Agent가 package script 자체를 바꾸는 위협, runner container 내부의 filesystem/network 접근, job별 Docker/VM isolation은 아직 격리하지 못한다.
+- generation directory와 verification row는 hash·metadata만 보존하며 host tamper-proof/WORM evidence copy를 만들지 않는다. automatic GC·retention·quota도 없으므로 generation volume을 정리하면 pin된 Reviewer evidence를 훼손할 수 있다. evidence lifecycle/retention이 구현되기 전에는 참조 중일 수 있는 generation을 수동 삭제하지 않는다.
+- DB FK는 pointer가 verification run을 가리키는지만 보장한다. source가 같은 Issue·회사·통과한 Builder run이고 Reviewer가 모든 pin 값을 재현하는지는 application query가 확인하며, 직접 DB 쓰기를 막는 RLS/trigger는 아직 없다.
 - verifier output excerpt는 4 KiB로 제한하고 best-effort secret redaction을 적용한다. artifact 내부 비밀, 임의 인코딩, 이미 외부로 전송한 입력을 완전하게 보호하지는 못한다.
 - 월 지출 reset과 실제 공급자 비용 정산이 없다.
 - Wiki 갱신 이력은 version 숫자만 증가하고 이전 본문을 별도 보존하지 않는다.

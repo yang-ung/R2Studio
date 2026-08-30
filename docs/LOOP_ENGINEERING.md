@@ -55,7 +55,7 @@ Issue는 실행 전에 다음 정보를 가져야 한다.
 
 Builder checkout은 Runtime 전에 계약 누락·무결성 실패, Agent 허용 도구와의 불일치, 고위험 등급, `web` 도구와 0 외부 action 예산의 조합, `maxExternalActions > 0`, 현재 계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산, Codex 또는 등록 verifier가 필요할 때 runner URL/token과 인증된 health의 `ready`/`codex`·`verification_batch` capability를 검사한다. 하나라도 실패하면 Runtime과 비용 예약 없이 `blocked` checkpoint/activity를 남긴다. 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 실제 승인 record와 외부 action accounting이 없으므로 그러한 계약은 자동 실행할 수 없다.
 
-command criterion은 현재 static `runner-stage`의 포함된 sanitized tree fingerprint와만 실행할 수 있다. persistent stager가 batch 전후 raw source/stage fingerprint를 비교하므로 해당 tree를 바꾼 뒤에는 runner `422`가 verifier `error`와 Issue `blocked`로 귀결된다. control socket health와 runner readiness는 stale inode가 아닌 protocol probe로 판단하고 source hash 요청은 유한 connection/queue와 absolute deadline을 넘기면 `422`로 fail-closed 한다. raw source는 stage publish 중 path 교체가 없는 operator-owned trusted tree여야 하며 concurrent symlink replacement를 완전히 막는 immutable generation/no-follow descriptor traversal은 아직 없다. 변경을 반영하려면 Worker·runner를 멈추고 stage/runner를 강제 재생성한 뒤 Worker를 다시 기동해야 한다. `runner-stage` 자동 재시작과 재stage API·실행 중 갱신은 없으며, 따라서 이 local checkpoint를 mutable Builder→verifier 자동 루프의 근거로 쓰지 않는다.
+command criterion은 sanitized runner generation에서만 실행할 수 있다. persistent stager는 새 tree를 `.publishing/<uuid>`에 완성한 뒤 `generations/<uuid>`로 publish하고 `current.v1.json` pointer를 원자적으로 교체한다. Builder는 pointer가 가리키는 generation을 batch 하나에 고정하고 raw source/current pointer freshness를 전후 확인하므로, 포함된 tree 또는 pointer 변경은 runner `422`와 Issue `blocked`로 귀결된다. Builder PASS가 `in_review`를 열면 Worker는 original logical workspace·generation ID/content SHA-256/stage format·workspace fingerprint를 source run에 pin한다. Reviewer는 현재 Agent/Project workspace를 다시 해석하거나 raw source freshness를 요구하지 않고 이 pin만 재현한다. control socket health와 runner readiness는 stale inode가 아닌 protocol probe로 판단하고 source hash 요청은 유한 connection/queue와 absolute deadline을 넘기면 `422`로 fail-closed 한다. raw source는 publish 중 path 교체가 없는 operator-owned trusted tree여야 하며 concurrent symlink replacement를 막는 descriptor-based no-follow traversal은 아직 없다. generation은 append-only provenance일 뿐 WORM evidence가 아니고 자동 GC·retention·quota도 없다. 안전한 재publish 절차는 [운영 가이드](OPERATIONS.md#command-verifier-runner)를 따른다.
 
 모호한 “개선한다”, “완벽하게 만든다”를 그대로 종료 조건으로 사용하지 않는다. 예: “API를 개선한다” 대신 “OpenAPI lint 0건, 계약 테스트 통과, 기존 endpoint 호환성 유지”로 쓴다.
 
@@ -97,17 +97,17 @@ summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact�
 
 | 관찰 결과 | 상태 | 다음 처리 |
 |---|---|---|
-| 현재 revision의 모든 등록 verifier PASS, blocker 없음 | `in_review` | Reviewer verifier 재실행 후 사람에게 인계 |
+| 현재 revision의 모든 등록 verifier PASS, blocker 없음, Builder generation·logical workspace·fingerprint를 pin 가능 | `in_review` | exact pinned generation에서 Reviewer verifier 재실행 후 사람에게 인계 |
 | 미충족 조건이 있고 다음 행동이 명확하며 예산 잔여 | `in_progress` | 다음 heartbeat |
 | 사람 입력, credential, 외부 시스템을 기다림 | `blocked` | blocker와 해제 조건 기록 |
 | Builder checkout의 고위험·`web` 계약 또는 `maxExternalActions > 0` | `blocked` | Issue Approval·action accounting 구현 전에는 자동 실행하지 않음 |
-| Runtime·Reviewer 오류 | Issue는 `blocked` | 원인과 rollback/escalation을 기록한 뒤 운영자가 재개; 자동 backoff는 P1 |
+| Runtime·Reviewer 오류 또는 legacy/무효 review-source pin | Issue는 `blocked` | 원인과 rollback/escalation을 기록한 뒤 운영자가 `todo`로 재개; 자동 backoff는 P1 |
 | 반복 불가능한 계약/데이터/환경 오류 | `failed` | 오류 분류와 재현 절차 기록 |
 | Reviewer batch PASS 뒤 인증된 `owner` 또는 `reviewer`가 모든 근거를 수락 | `done` | Goal 집계 및 지식 후보 검토 |
 
 ### 현재 Issue 상태 경계
 
-R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 현재 criterion revision과 실행 계약 revision/digest 전체의 등록 verifier PASS batch가 있는 완료 후보만 `in_review`로 올린다. Reviewer Worker는 같은 canonical logical Issue workspace에서 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 batch를 별도 heartbeat로 다시 실행하고, 최종 `done`은 그 Reviewer PASS batch와 review comment를 가진 전용 review action만 수행한다. API caller는 동일 company의 `owner` 또는 `reviewer`여야 하며 human actor principal이 기록된다. 이 application-level RBAC는 PostgreSQL RLS/service role이나 Worker identity를 대체하지 않는다.
+R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 현재 criterion revision과 실행 계약 revision/digest 전체의 등록 verifier PASS batch와 Builder generation provenance가 있는 완료 후보만 `in_review`로 올리고 source run ID를 pin한다. Reviewer Worker는 자신의 현재 logical workspace가 아니라 Builder가 저장한 original logical workspace·generation·workspace fingerprint에서 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 batch를 별도 heartbeat로 다시 실행한다. 최종 `done`은 그 exact Reviewer PASS batch와 review comment를 가진 전용 review action만 수행한다. pin 없는 legacy `in_review` 또는 source run의 criterion/contract/generation 값이 더 이상 유효하지 않은 Issue는 `review_generation_pin_missing`으로 `blocked`다. API caller는 동일 company의 `owner` 또는 `reviewer`여야 하며 human actor principal이 기록된다. 이 application-level RBAC는 PostgreSQL RLS/service role이나 Worker identity를 대체하지 않는다.
 
 Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Agent lease와 Issue lease를 heartbeat run ID에 묶어 claim한다. 결과 저장 직전에 status/version·계약 revision·lease를 재확인하며, lease가 만료되거나 다른 실행으로 바뀌면 결과를 저장하지 않고 run을 `superseded`로 남긴다. Issue별 Approval 모델은 아직 없어 Runtime의 `needs_approval` 요청도 `blocked`로 바뀐다. 실제 승인 대기 상태에는 approval record, 승인자 identity, action accounting, resume/rollback 계약과 통합 검증이 필요하다.
 
@@ -181,7 +181,8 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 - [ ] 수락 조건이 PASS/FAIL 가능하다.
 - [ ] workspace `{ rootKey, relativePath }`가 `R2STUDIO_WORKSPACE_ROOTS_JSON` allowlist 안에 있고 허용 도구가 최소 범위다.
 - [ ] verifier와 artifact 위치가 정해져 있다.
-- [ ] command criterion이면 현재 static stage가 포함된 sanitized tree와 일치하고, 재stage 필요 여부를 확인했다.
+- [ ] command criterion이면 Builder current generation이 포함된 sanitized tree와 일치하고, 재publish 필요 여부를 확인했다.
+- [ ] `in_review` 검토라면 Builder run의 original logical workspace·generation·workspace fingerprint pin이 있고, Reviewer 설정 변경이 이를 대체하지 않음을 확인했다.
 - [ ] 반복·시간·비용 상한과 이관 담당자가 있다.
 - [ ] 위험 action과 승인 지점이 표시되어 있다.
 
@@ -203,13 +204,13 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 
 ## 11. 구현에 필요한 제어 기능
 
-현재 R2Studio에는 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, 실행 계약 revision/digest, 계약별 반복·실패·시간·비용 preflight가 있다. Codex·등록 verifier는 `RunnerClient`를 통해서만 요청하며 endpoint/token 부재 또는 authenticated health의 `ready`/capability 부재는 checkout 전 차단한다. bundled runner는 Worker 경로용 `verification_batch`만 제공하므로 Codex와 legacy direct verifier는 정상적으로 blocked된다. Worker에는 source workspace mount가 없고 logical reference와 runner response binding만 처리한다. Workspace `realpath` containment와 stage fingerprint는 runner가 수행하고 persistent stager는 batch 전후 raw source/stage freshness를 확인하며 HTTP Runtime endpoint는 exact-origin allowlist로 검증한다. lease를 잃은 결과는 상태를 덮어쓰지 않고 `superseded` run으로 보존한다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
+현재 R2Studio에는 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, 실행 계약 revision/digest, 계약별 반복·실패·시간·비용 preflight가 있다. Codex·등록 verifier는 `RunnerClient`를 통해서만 요청하며 endpoint/token 부재 또는 authenticated health의 `ready`/capability 부재는 checkout 전 차단한다. bundled runner는 Worker 경로용 `verification_batch`만 제공하므로 Codex와 legacy direct verifier는 정상적으로 blocked된다. Worker에는 source workspace mount가 없고 logical reference와 runner response binding만 처리한다. stager는 atomic current generation pointer를 publish하며 Builder는 batch 전후 raw source/current pointer freshness를, Reviewer는 Builder source run의 logical workspace·generation·fingerprint pin을 검증한다. lease를 잃은 결과는 상태를 덮어쓰지 않고 `superseded` run으로 보존한다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
 
 - 반복 번호, 오류 fingerprint, progress score, stop reason 저장
 - transient 오류의 exponential backoff와 dead-letter 상태
 - 전체 deadline, 변경 파일 수·diff 크기, 실제 외부 action 수의 집행
-- scope include/exclude의 filesystem·네트워크 수준 containment과 physical runner isolation
-- read-only verifier image/asset과 immutable evidence store
+- scope include/exclude의 filesystem·네트워크 수준 containment과 job별 Docker/VM runner isolation
+- read-only verifier image/asset, WORM evidence store, generation retention/GC/quota
 - verifier command가 수정된 workspace script를 신뢰하지 않도록 하는 sandbox 분리
 - context/token/cost/latency telemetry
 - loop pause/resume/cancel과 operator override
