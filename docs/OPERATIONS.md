@@ -89,7 +89,7 @@ DB migration, scheduler, 상태 저장 흐름 확인 전용이다. 실제 산출
 
 ## 배포와 마이그레이션
 
-API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migration은 순차·transactional이며 advisory lock으로 보호된다.
+API와 Worker image는 시작 시 `npm run db:migrate`를 실행한다. migration은 하나의 DB session에서 advisory lock을 유지하고 파일별 transaction으로 순차 적용된다.
 
 운영 절차:
 

@@ -105,6 +105,41 @@ test("Goal→Project→Issue 계층과 blocker 상태 전환 정책이 API에서
   }
 });
 
+test("동시 Issue 생성은 PostgreSQL sequence로 고유 identifier를 만든다", { skip: !apiBase || !databaseUrl }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const suffix = Date.now();
+  let goalId: string | undefined;
+  let projectId: string | undefined;
+  const issueIds: string[] = [];
+  try {
+    const goal = await request<{ id: string }>("/api/goals", "POST", { title: `동시성 목표 ${suffix}`, description: "병렬 Issue 생성의 identifier 충돌을 검증합니다.", acceptanceCriteria: ["모든 Issue가 고유 identifier를 가진다"], ownerAgentId: null, parentGoalId: null, targetAt: null });
+    goalId = goal.id;
+    const project = await request<{ id: string }>("/api/projects", "POST", { goalId, slug: `concurrency-${suffix}`, name: "동시성 프로젝트", description: "Issue sequence를 검증합니다.", workspacePath: null });
+    projectId = project.id;
+
+    const created = await Promise.all(Array.from({ length: 20 }, (_, index) => request<{ id: string; identifier: string }>("/api/issues", "POST", {
+      goalId,
+      projectId,
+      parentIssueId: null,
+      assigneeAgentId: null,
+      title: `병렬 Issue ${index}`,
+      description: "PostgreSQL sequence가 동시 요청마다 고유한 identifier를 생성하는지 검증합니다.",
+      acceptanceCriteria: ["고유 identifier가 반환된다"],
+      priority: 3
+    })));
+    issueIds.push(...created.map((issue) => issue.id));
+
+    const identifiers = created.map((issue) => issue.identifier);
+    assert.equal(new Set(identifiers).size, created.length);
+    assert.equal(identifiers.every((identifier) => /^R2-\d+$/.test(identifier)), true);
+  } finally {
+    if (issueIds.length) await pool.query("DELETE FROM issues WHERE id = ANY($1::uuid[])", [issueIds]);
+    if (projectId) await pool.query("DELETE FROM projects WHERE id = $1", [projectId]);
+    if (goalId) await pool.query("DELETE FROM goals WHERE id = $1", [goalId]);
+    await pool.end();
+  }
+});
+
 test("Worker는 Paperclip식 Issue를 우선 checkout하고 checkpoint와 activity를 남긴다", { skip: !databaseUrl }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const builderId = "00000000-0000-4000-8000-000000000012";

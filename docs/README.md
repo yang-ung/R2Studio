@@ -15,6 +15,7 @@
 3. [API](API.md)
 4. [개발 가이드](DEVELOPMENT.md)
 5. [구현 로드맵](ROADMAP.md)
+6. [개선 실행 계획](IMPROVEMENT_PLAN.md)
 
 ### Runtime 또는 자율 루프를 만드는 개발자
 

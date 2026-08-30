@@ -86,6 +86,8 @@ Issue 생성 본문:
 
 `in_progress`, `in_review`, `done`, `needs_approval` 전환은 완료되지 않은 blocker가 있으면 `409`로 거부된다. 달성 또는 취소된 Goal에는 Issue를 추가할 수 없다.
 
+Issue `identifier`는 서버가 PostgreSQL sequence로 생성하는 읽기 전용 값이다. 동시 생성 요청도 서로 다른 `R2-{number}` identifier를 받는다.
+
 ### Agent
 
 | Method | Path | 설명 |

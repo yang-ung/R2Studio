@@ -51,6 +51,7 @@ npm run test:integration
 ## 테스트 배치
 
 - `test/runtime.test.ts`: Runtime 결과 Zod 검증
+- `test/migrate.test.ts`: migration session lock·transaction·rollback 경로
 - `test/prompt.test.ts`: Wiki 선택 정책
 - `test/evidence-gate.test.ts`: 산출물과 수락 조건 gate
 - `test/openai-runtime.test.ts`: OpenAI adapter

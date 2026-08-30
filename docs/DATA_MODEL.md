@@ -29,7 +29,7 @@ Company
 | `agents` | 역할·Runtime·예산·실행 정책 | 회사 내 slug 고유, wake ≥ 60초, runtime ≤ 7200초 |
 | `goals` | 수락 조건을 가진 성과 목표 | 상태는 draft부터 achieved/cancelled까지 |
 | `projects` | workspace와 Goal 연결 | 회사 내 slug 고유 |
-| `issues` | 현재 기본 실행 단위 | 회사 내 identifier 고유, priority 1–5 |
+| `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, priority 1–5 |
 | `issue_dependencies` | Issue blocker 그래프 | 자기 참조 금지, pair 고유; cycle은 아직 DB에서 차단하지 않음 |
 | `heartbeat_runs` | Runtime 호출 단위 | started/succeeded/failed, 예약 비용과 대상 기록 |
 | `issue_checkpoints` | 반복 간 구조화 상태 | summary, artifacts, verification, blockers, next action |
@@ -65,7 +65,7 @@ Issue/Task 상태는 다음 의미로 사용한다.
 
 ## 마이그레이션
 
-`src/server/migrate.ts`는 파일명을 정렬해 한 번씩 적용하고 `schema_migrations`에 기록한다. PostgreSQL advisory lock으로 동시 실행을 직렬화하며 각 파일은 transaction 안에서 적용된다.
+`src/server/migrate.ts`는 파일명을 정렬해 한 번씩 적용하고 `schema_migrations`에 기록한다. migration runner는 하나의 `PoolClient`에서 session advisory lock을 획득하고, 각 파일의 `BEGIN`/SQL/기록/`COMMIT`을 같은 연결에서 수행한 뒤 lock을 해제한다. 따라서 API와 Worker가 동시에 시작해도 migration 적용은 직렬화되고 파일 단위 transaction은 원자적으로 처리된다.
 
 새 마이그레이션 규칙:
 
@@ -77,7 +77,6 @@ Issue/Task 상태는 다음 의미로 사용한다.
 
 ## 알려진 데이터 위험
 
-- Issue identifier 생성이 `MAX + 1` 방식이므로 고동시성 생성에서 충돌할 수 있다.
 - dependency cycle 검사가 없다.
 - 월 지출 reset과 실제 공급자 비용 정산이 없다.
 - Wiki 갱신 이력은 version 숫자만 증가하고 이전 본문을 별도 보존하지 않는다.

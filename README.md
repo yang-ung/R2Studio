@@ -85,6 +85,7 @@ npm run test:integration
 | [개발 가이드](docs/DEVELOPMENT.md) | 기여자 | 변경 절차, 테스트, 문서 동기화 기준 |
 | [루프 엔지니어링](docs/LOOP_ENGINEERING.md) | 에이전트/설계자 | 반복 실행 계약, 종료·정체·승인·평가 규칙 |
 | [구현 로드맵](docs/ROADMAP.md) | 제품/기술 책임자 | 구현 필요 항목, 우선순위, 완료 정의 |
+| [개선 실행 계획](docs/IMPROVEMENT_PLAN.md) | 개발·운영 책임자 | 확인된 약점, 단계별 수락 조건, verifier, rollback |
 | [보안 모델](docs/SECURITY.md) | 운영/보안 담당자 | 신뢰 경계, 위협, 배포 전 필수 통제 |
 | [TaskContract v0.1](docs/TASK_CONTRACT_V0.1.md) | Runtime 구현자 | 구조화된 업무 결과 계약 |
 | [Paperclip 참조](docs/PAPERCLIP_ADOPTION.md) | 설계자 | 채택한 도메인 경계와 출처 |

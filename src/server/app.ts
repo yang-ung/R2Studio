@@ -98,8 +98,10 @@ export function createApp(pool: pg.Pool): express.Express {
       if (goal.rows[0]?.status === "achieved" || goal.rows[0]?.status === "cancelled") return response.status(409).json({ error: "달성 또는 취소된 목표에는 새 Issue를 추가할 수 없습니다. 새 목표를 생성하거나 목표를 재개해야 합니다." });
     }
     const result = await withTransaction(pool, async (client) => {
-      const number = await client.query<{ next: number }>("SELECT COALESCE(MAX((regexp_match(identifier, '^R2-([0-9]+)$'))[1]::int), 0) + 1 AS next FROM issues WHERE company_id = $1", [COMPANY_ID]);
-      return client.query("INSERT INTO issues (company_id, project_id, goal_id, parent_issue_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id, identifier, title, status", [COMPANY_ID, input.projectId, input.goalId, input.parentIssueId, input.assigneeAgentId, `R2-${number.rows[0]?.next ?? 1}`, input.title, input.description, JSON.stringify(input.acceptanceCriteria), input.priority]);
+      const sequence = await client.query<{ next: string }>("SELECT nextval('issue_identifier_sequence')::text AS next");
+      const next = sequence.rows[0]?.next;
+      if (!next) throw new Error("Issue identifier sequence에서 다음 값을 읽지 못했습니다.");
+      return client.query("INSERT INTO issues (company_id, project_id, goal_id, parent_issue_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id, identifier, title, status", [COMPANY_ID, input.projectId, input.goalId, input.parentIssueId, input.assigneeAgentId, `R2-${next}`, input.title, input.description, JSON.stringify(input.acceptanceCriteria), input.priority]);
     });
     await activity(pool, result.rows[0].id, "human", null, "issue.created", { identifier: result.rows[0].identifier }); response.status(201).json(result.rows[0]);
   });

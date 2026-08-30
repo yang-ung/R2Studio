@@ -36,7 +36,7 @@ Worker scheduler ──────┘
     └─ Deterministic Runtime
 ```
 
-Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migration runner는 advisory lock을 사용하므로 동시에 시작해도 한 프로세스씩 적용한다.
+Compose에서는 API와 Worker가 시작할 때 migration을 실행한다. migration runner는 하나의 DB session에서 advisory lock과 파일 단위 transaction을 유지하므로 동시에 시작해도 한 프로세스씩 적용한다.
 
 ## 업무 실행 흐름
 
@@ -101,9 +101,10 @@ Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범�
 
 - DB 다중 변경은 `withTransaction`을 사용한다.
 - agent execution lock은 동일 직원의 중복 실행을 막는다.
-- migration은 PostgreSQL advisory lock으로 직렬화한다.
+- migration은 하나의 `PoolClient`의 PostgreSQL advisory lock과 파일 단위 transaction으로 직렬화한다.
+- Issue identifier는 PostgreSQL sequence로 생성해 동시 API 요청에서도 고유성을 보장한다.
 - Issue는 `status_version`을 가지지만 API의 optimistic concurrency 검사에는 아직 사용하지 않는다.
-- identifier 생성과 dependency cycle 등 남은 동시성 위험은 [데이터 모델](DATA_MODEL.md)에 기록한다.
+- dependency cycle과 optimistic concurrency 등 남은 동시성 위험은 [데이터 모델](DATA_MODEL.md)에 기록한다.
 
 ## 안전 경계
 

@@ -97,7 +97,10 @@ Approval 데이터 모델과 결정 API는 있으나 실제 action adapter와 �
 
 ### 데이터 무결성 — 부분 구현
 
-- sequence 기반 Issue identifier
+- PostgreSQL sequence 기반 Issue identifier
+
+추가 구현:
+
 - dependency cycle 검출
 - optimistic concurrency의 `status_version` 실제 사용
 - Wiki revision history와 rollback
