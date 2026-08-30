@@ -5,6 +5,7 @@ import { DockerCommandVerifierExecutor } from "./docker-job-executor.js";
 import { FixedVerificationBatchExecutor } from "./verification-batch-executor.js";
 import { FixedWorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
 import { assertStageFreshnessServerReady, UnixSocketStageFreshnessValidator } from "./stage-freshness.js";
+import { CandidateWorkspaceManager } from "./candidate-workspace.js";
 import { parseWorkspaceRoots } from "../worker/workspace-policy.js";
 import { redactText } from "../shared/redaction.js";
 import { MAX_COMMAND_VERIFIER_TIMEOUT_MS } from "../shared/verifier-registry.js";
@@ -22,6 +23,7 @@ const RUNNER_DOCKER_SOCKET_ENV = "R2STUDIO_DOCKER_SOCKET_PATH";
 const RUNNER_STAGE_VOLUME_ENV = "R2STUDIO_RUNNER_STAGE_VOLUME";
 const RUNNER_SUPERVISOR_ID_ENV = "R2STUDIO_RUNNER_SUPERVISOR_ID";
 const RUNNER_JOB_IMAGE_ENV = "R2STUDIO_RUNNER_JOB_IMAGE";
+const RUNNER_CANDIDATE_ROOT_ENV = "R2STUDIO_RUNNER_CANDIDATE_ROOT";
 const RUNNER_SHUTDOWN_TIMEOUT_MS = 30_000;
 
 async function main(): Promise<void> {
@@ -38,6 +40,8 @@ async function main(): Promise<void> {
   if (!stageFreshnessSocket || !isAbsolute(stageFreshnessSocket)) throw new Error(`${RUNNER_STAGE_FRESHNESS_SOCKET_ENV}은 절대 경로여야 합니다.`);
   const stageRoot = process.env[RUNNER_STAGE_ROOT_ENV]?.trim();
   if (!stageRoot || !isAbsolute(stageRoot)) throw new Error(`${RUNNER_STAGE_ROOT_ENV}은 절대 경로여야 합니다.`);
+  const candidateRoot = process.env[RUNNER_CANDIDATE_ROOT_ENV]?.trim();
+  if (!candidateRoot || !isAbsolute(candidateRoot)) throw new Error(`${RUNNER_CANDIDATE_ROOT_ENV}은 절대 경로여야 합니다.`);
   const dockerSocketPath = process.env[RUNNER_DOCKER_SOCKET_ENV]?.trim();
   if (!dockerSocketPath || !isAbsolute(dockerSocketPath)) throw new Error(`${RUNNER_DOCKER_SOCKET_ENV}은 절대 경로여야 합니다.`);
   const stageVolumeName = process.env[RUNNER_STAGE_VOLUME_ENV]?.trim();
@@ -62,6 +66,10 @@ async function main(): Promise<void> {
   const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots });
   const stageFreshnessValidator = new UnixSocketStageFreshnessValidator({ socketPath: stageFreshnessSocket });
   const verificationBatchExecutor = new FixedVerificationBatchExecutor({ stageRoot, commandVerifierExecutor: executor, workspaceFileVerifierExecutor, stageFreshnessValidator });
+  // candidate root은 아직 Codex capability를 여는 trigger가 아니다. P0-4a에서는 trusted
+  // runner가 sealed candidate primitive를 준비·검사할 수 있는 volume만 확보한다.
+  const candidateWorkspaceManager = new CandidateWorkspaceManager({ stageRoot, candidateRoot });
+  await candidateWorkspaceManager.assertAvailable();
   const app = createRunnerApp({
     token,
     executor,
@@ -71,6 +79,7 @@ async function main(): Promise<void> {
     readinessProbe: async () => {
       await assertStageFreshnessServerReady(stageFreshnessSocket);
       await executor.assertAvailable();
+      await candidateWorkspaceManager.assertAvailable();
       return true;
     },
     maxConcurrentJobs,

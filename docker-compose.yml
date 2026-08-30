@@ -71,6 +71,7 @@ services:
       R2STUDIO_RUNNER_TOKEN_FILE: ${R2STUDIO_RUNNER_TOKEN_FILE:-}
       R2STUDIO_RUNNER_WORKSPACE_ROOTS_JSON: '{}'
       R2STUDIO_RUNNER_STAGE_ROOT: /runner-workspaces
+      R2STUDIO_RUNNER_CANDIDATE_ROOT: /runner-candidates
       R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET: /runner-control/stage-freshness.sock
       R2STUDIO_DOCKER_SOCKET_PATH: /var/run/docker.sock
       R2STUDIO_RUNNER_STAGE_VOLUME: ${R2STUDIO_RUNNER_STAGE_VOLUME_NAME:-${COMPOSE_PROJECT_NAME:-r2studio}_runner_workspace_stage}
@@ -80,6 +81,7 @@ services:
       R2STUDIO_RUNNER_MAX_TIMEOUT_MS: ${R2STUDIO_RUNNER_MAX_TIMEOUT_MS:-300000}
     volumes:
       - runner_workspace_stage:/runner-workspaces:ro
+      - runner_candidate_workspace:/runner-candidates
       - runner_stage_control:/runner-control:ro
       # Docker socket은 supervisor만 가진다. job container·Worker에는 절대 mount하지 않는다.
       - /var/run/docker.sock:/var/run/docker.sock
@@ -172,6 +174,8 @@ volumes:
   postgres_data:
   runner_workspace_stage:
     name: ${R2STUDIO_RUNNER_STAGE_VOLUME_NAME:-${COMPOSE_PROJECT_NAME:-r2studio}_runner_workspace_stage}
+  runner_candidate_workspace:
+    name: ${R2STUDIO_RUNNER_CANDIDATE_VOLUME_NAME:-${COMPOSE_PROJECT_NAME:-r2studio}_runner_candidate_workspace}
   runner_stage_control:
 
 networks:

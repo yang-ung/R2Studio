@@ -49,6 +49,7 @@ interface E2eStack {
   projectName: string;
   jobImage: string;
   stageVolumeName: string;
+  candidateVolumeName: string;
   supervisorId: string;
   token: string;
   environment: NodeJS.ProcessEnv;
@@ -136,6 +137,7 @@ async function runPositiveStack(): Promise<void> {
     await assertForeignScopeSentinelSurvived(stack);
     await assertLegacyScopeSentinelSurvived(stack);
     const expectedJobImageId = await assertJobImageWiring(stack);
+    await assertCandidateWorkspacePrimitive(stack);
 
     const request = verificationBatchRequest({
       criterionId: "candidate-tests",
@@ -216,6 +218,7 @@ async function createStack(kind: CandidateKind): Promise<E2eStack> {
   const projectName = `r2e2e${nonce}`;
   const jobImage = `r2studio-runner-e2e:${nonce}`;
   const stageVolumeName = `r2studio_e2e_stage_${nonce}`;
+  const candidateVolumeName = `r2studio_e2e_candidate_${nonce}`;
   const supervisorId = `supervisor-${nonce}`;
   const token = randomBytes(32).toString("hex");
   const artifactDirectory = join(artifactsRoot, `${kind}-${nonce}`);
@@ -229,12 +232,14 @@ async function createStack(kind: CandidateKind): Promise<E2eStack> {
     projectName,
     jobImage,
     stageVolumeName,
+    candidateVolumeName,
     supervisorId,
     token,
     environment: composeEnvironment({
       R2STUDIO_RUNNER_TOKEN: token,
       R2STUDIO_RUNNER_JOB_IMAGE: jobImage,
       R2STUDIO_RUNNER_STAGE_VOLUME_NAME: stageVolumeName,
+      R2STUDIO_RUNNER_CANDIDATE_VOLUME_NAME: candidateVolumeName,
       R2STUDIO_RUNNER_SUPERVISOR_ID: supervisorId,
       R2STUDIO_PROJECT_WORKSPACE_HOST_PATH: candidateProject,
       R2STUDIO_RUNNER_STAGE_AGENT_SOURCE_HOST_PATH: agentsRoot
@@ -502,7 +507,69 @@ async function assertJobImageWiring(stack: E2eStack): Promise<string> {
   assert.ok(Array.isArray(runnerEnvironment), "runner Config.Env가 배열이어야 합니다.");
   assert.ok(runnerEnvironment.includes(`R2STUDIO_RUNNER_JOB_IMAGE=${stack.jobImage}`), "runner가 E2E job image reference를 받아야 합니다.");
   assert.ok(runnerEnvironment.includes(`R2STUDIO_RUNNER_SUPERVISOR_ID=${stack.supervisorId}`), "runner가 E2E supervisor ID를 받아야 합니다.");
+  assert.ok(runnerEnvironment.includes("R2STUDIO_RUNNER_CANDIDATE_ROOT=/runner-candidates"), "runner가 candidate root를 받아야 합니다.");
+  assertRunnerCandidateMount(runner, stack.candidateVolumeName);
   return imageId;
+}
+
+/** P0-4a는 image-owned fixture만 runner 안에서 실행한다. 외부 Codex/provider capability는 열지 않는다. */
+async function assertCandidateWorkspacePrimitive(stack: E2eStack): Promise<void> {
+  const program = [
+    'import { randomUUID } from "node:crypto";',
+    'import { readFile, writeFile } from "node:fs/promises";',
+    'import { join } from "node:path";',
+    'import { CandidateWorkspaceManager } from "./src/runner/candidate-workspace.ts";',
+    'import { resolveCurrentStageGeneration } from "./src/runner/stage-generation.ts";',
+    'import { fingerprintVerifierWorkspace } from "./src/shared/verifier-workspace.ts";',
+    'const stageRoot = "/runner-workspaces";',
+    'const workspace = { rootKey: "projects", relativePath: "default" };',
+    'const stage = await resolveCurrentStageGeneration(stageRoot);',
+    'const stageWorkspace = join(stageRoot, "generations", stage.generation.generationId, "projects", "default");',
+    'const beforeFingerprint = await fingerprintVerifierWorkspace(stageWorkspace);',
+    'const pointerBefore = await readFile(join(stageRoot, "current.v1.json"), "utf8");',
+    'const manager = new CandidateWorkspaceManager({ stageRoot, candidateRoot: "/runner-candidates" });',
+    'const executionId = randomUUID();',
+    'const result = await manager.create({ executionId, inputGeneration: { ...stage.generation, workspace, workspaceFingerprint: beforeFingerprint }, workspace, scope: { includePaths: ["src"], excludePaths: [] } }, { write: async (candidateWorkspace) => writeFile(join(candidateWorkspace, "src", "candidate-e2e.ts"), "export const candidateE2e = true;\\n", "utf8") });',
+    'const afterFingerprint = await fingerprintVerifierWorkspace(stageWorkspace);',
+    'const pointerAfter = await readFile(join(stageRoot, "current.v1.json"), "utf8");',
+    'process.stdout.write(JSON.stringify({ beforeFingerprint, afterFingerprint, pointerBefore, pointerAfter, manifest: result.manifest }));'
+  ].join("\n");
+  const result = await runCompose(stack, [
+    "exec",
+    "-T",
+    "runner",
+    "/usr/local/bin/node",
+    "--import",
+    "/app/node_modules/tsx/dist/loader.mjs",
+    "--input-type=module",
+    "-e",
+    program
+  ], "runner-owned candidate workspace fixture", 90_000);
+  const value = asRecord(parseLastJsonLine(result.stdout, "candidate workspace fixture response"), "candidate workspace fixture response");
+  assert.equal(value.beforeFingerprint, value.afterFingerprint, "candidate writer가 immutable stage bytes를 바꾸면 안 됩니다.");
+  assert.equal(value.pointerBefore, value.pointerAfter, "candidate writer가 current pointer를 바꾸면 안 됩니다.");
+  const manifest = asRecord(value.manifest, "candidate generation manifest");
+  assert.equal(typeof manifest.executionId, "string");
+  const changes = manifest.changes;
+  assert.ok(Array.isArray(changes) && changes.length === 1, "candidate manifest에는 fixture 변경 하나가 있어야 합니다.");
+  const change = asRecord(changes[0], "candidate change");
+  assert.equal(change.kind, "added");
+  assert.equal(change.path, "src/candidate-e2e.ts");
+  assert.equal(typeof manifest.workspaceFingerprint, "string");
+  assert.equal(typeof manifest.changeManifestSha256, "string");
+}
+
+function assertRunnerCandidateMount(runner: DockerInspect, candidateVolumeName: string): void {
+  const mounts = runner.Mounts;
+  assert.ok(Array.isArray(mounts), "runner Mounts가 배열이어야 합니다.");
+  const candidateMount = mounts.map((value) => asOptionalRecord(value) as DockerMount | undefined).find((mount) => mount?.Destination === "/runner-candidates");
+  assert.ok(candidateMount, "runner에 candidate volume mount가 없습니다.");
+  assert.equal(candidateMount.Type, "volume");
+  assert.equal(candidateMount.Name, candidateVolumeName);
+  assert.equal(candidateMount.RW, true, "candidate volume은 runner-owned publish를 위해 writable이어야 합니다.");
+  const stageMount = mounts.map((value) => asOptionalRecord(value) as DockerMount | undefined).find((mount) => mount?.Destination === "/runner-workspaces");
+  assert.ok(stageMount, "runner에 immutable stage mount가 없습니다.");
+  assert.equal(stageMount.RW, false, "runner stage mount는 candidate writer에게 writable하면 안 됩니다.");
 }
 
 async function inspectComposeService(stack: E2eStack, service: "runner" | "runner-job-image"): Promise<DockerInspect> {
@@ -667,6 +734,14 @@ async function assertStackResourcesRemoved(stack: E2eStack): Promise<void> {
     timeoutMs: 20_000
   }).wait;
   assert.notEqual(volume.exitCode, 0, "E2E stage volume이 cleanup 뒤 남아 있습니다.");
+
+  const candidateVolume = await startCommand("docker", ["volume", "inspect", stack.candidateVolumeName], {
+    cwd: projectRoot,
+    env: stack.environment,
+    label: "isolated candidate volume cleanup 확인",
+    timeoutMs: 20_000
+  }).wait;
+  assert.notEqual(candidateVolume.exitCode, 0, "E2E candidate volume이 cleanup 뒤 남아 있습니다.");
 
   const image = await startCommand("docker", ["image", "inspect", stack.jobImage], {
     cwd: projectRoot,
