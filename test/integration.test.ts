@@ -2000,9 +2000,10 @@ test("실행 중인 Issue는 같은 run·계약·agent lock이 유지될 때만 
 
     public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
       const issue = input.task as { id: string };
-      await pool.query("UPDATE issues SET execution_lock_expires_at = now() + interval '1 second' WHERE id = $1", [issue.id]);
-      await pool.query("UPDATE agent_execution_locks SET expires_at = now() + interval '1 second' WHERE agent_id = $1", [builderAgentId]);
-      await new Promise<void>((resolve) => setTimeout(resolve, 800));
+      await pool.query("UPDATE issues SET execution_lock_expires_at = now() + interval '5 seconds' WHERE id = $1", [issue.id]);
+      await pool.query("UPDATE agent_execution_locks SET expires_at = now() + interval '5 seconds' WHERE agent_id = $1", [builderAgentId]);
+      // watcher poll·DB transaction이 일시적으로 지연돼도 original lease의 1/3 갱신 조건을 관찰할 수 있게 여유를 둔다.
+      await new Promise<void>((resolve) => setTimeout(resolve, 1_600));
       const renewed = await pool.query<{ issueRemaining: number; agentRemaining: number }>(
         `SELECT EXTRACT(EPOCH FROM i.execution_lock_expires_at - now())::double precision AS "issueRemaining",
                 EXTRACT(EPOCH FROM lock.expires_at - now())::double precision AS "agentRemaining"
@@ -2250,6 +2251,75 @@ test("Worker startup tick은 crash 뒤 만료된 started run만 supersede하고 
   }
 });
 
+test("동시 Worker tick은 회사 advisory fence를 공유해 하나의 실행만 시작한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const workspaceRoot = join(process.cwd(), "runtime", "agents");
+  await mkdir(workspaceRoot, { recursive: true });
+  const workspace = await mkdtemp(join(workspaceRoot, "r2studio-worker-fence-"));
+  const priorAgents = await snapshotAgents(pool);
+  let issueId: string | undefined;
+  let enteredRuntime!: () => void;
+  const runtimeEntered = new Promise<void>((resolve) => { enteredRuntime = resolve; });
+  let releaseRuntime!: () => void;
+  const runtimeRelease = new Promise<void>((resolve) => { releaseRuntime = resolve; });
+  const runtime: LlmRuntime = {
+    async run(): Promise<RuntimeResult> {
+      enteredRuntime();
+      await runtimeRelease;
+      return {
+        summary: "worker tick fence 검증 완료",
+        taskPatch: { status: "done", nextAction: "Verifier evidence를 확인합니다." },
+        checkpoint: { artifacts: ["report.md"], verification: [], blockers: [], nextAction: "Reviewer evidence를 기다립니다." }
+      };
+    }
+  };
+  try {
+    await writeFile(join(workspace, "report.md"), "worker advisory fence evidence", "utf8");
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, basename(workspace), JSON.stringify(["filesystem", "git", "test"])]);
+    const issue = await request<{ id: string }>("/api/issues", "POST", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: builderAgentId,
+      title: "Worker tick advisory fence",
+      description: "동일 회사의 두 Worker tick은 하나의 Runtime 실행만 시작해야 합니다.",
+      acceptanceCriteria: [workspaceCriterion("fence-report", "report.md")],
+      executionContract: executionContract({ allowedTools: ["filesystem"] }),
+      priority: 1
+    });
+    issueId = issue.id;
+    const firstTick = workerWithTestRunner(pool, runtime).tick();
+    await runtimeEntered;
+    assert.equal(await workerWithTestRunner(pool, runtime).tick(), 0);
+    releaseRuntime();
+    assert.equal(await firstTick, 1);
+    const fenceProbe = new pg.Client({ connectionString: databaseUrl });
+    let probeLockHeld = false;
+    try {
+      await fenceProbe.connect();
+      const probe = await fenceProbe.query<{ locked: boolean }>("SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS locked", ["r2studio:worker-tick:v1:00000000-0000-4000-8000-000000000001"]);
+      probeLockHeld = probe.rows[0]?.locked === true;
+      assert.equal(probeLockHeld, true);
+    } finally {
+      if (probeLockHeld) await fenceProbe.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", ["r2studio:worker-tick:v1:00000000-0000-4000-8000-000000000001"]);
+      await fenceProbe.end();
+    }
+    const runs = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE issue_id = $1", [issueId]);
+    assert.equal(runs.rows[0]?.count, 1);
+  } finally {
+    releaseRuntime?.();
+    if (issueId) {
+      await pool.query("DELETE FROM issue_verification_runs WHERE issue_id = $1", [issueId]);
+      await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = $1", [issueId]);
+      await pool.query("DELETE FROM issues WHERE id = $1", [issueId]);
+    }
+    await restoreAgents(pool, priorAgents);
+    await rm(workspace, { recursive: true, force: true });
+    await pool.end();
+  }
+});
+
 test("Reviewer verifier도 같은 run·계약·agent lock이 유지될 때만 lease를 갱신한다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const workspaceRoot = join(process.cwd(), "runtime", "agents");
@@ -2264,9 +2334,10 @@ test("Reviewer verifier도 같은 run·계약·agent lock이 유지될 때만 le
     ...baseRunner,
     async runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
       if (reviewerLeaseProbe && issueId) {
-        await pool.query("UPDATE issues SET execution_lock_expires_at = now() + interval '1 second' WHERE id = $1", [issueId]);
-        await pool.query("UPDATE agent_execution_locks SET expires_at = now() + interval '1 second' WHERE agent_id = $1", [reviewerAgentId]);
-        await new Promise<void>((resolve) => setTimeout(resolve, 800));
+        await pool.query("UPDATE issues SET execution_lock_expires_at = now() + interval '5 seconds' WHERE id = $1", [issueId]);
+        await pool.query("UPDATE agent_execution_locks SET expires_at = now() + interval '5 seconds' WHERE agent_id = $1", [reviewerAgentId]);
+        // reviewer watcher도 같은 renewal transaction을 완료할 수 있는 관찰 창이 필요하다.
+        await new Promise<void>((resolve) => setTimeout(resolve, 1_600));
         const renewed = await pool.query<{ issueRemaining: number; agentRemaining: number }>(
           `SELECT EXTRACT(EPOCH FROM i.execution_lock_expires_at - now())::double precision AS "issueRemaining",
                   EXTRACT(EPOCH FROM lock.expires_at - now())::double precision AS "agentRemaining"

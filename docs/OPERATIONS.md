@@ -383,7 +383,7 @@ preflight blocker는 heartbeat run과 Runtime 비용을 만들지 않는다. 같
 
 - `docker compose ps`와 PostgreSQL healthcheck를 확인한다.
 - 해당 process의 `DATABASE_URL`과 `R2STUDIO_*_DATABASE_URL`, DNS, credential, connection 수를 확인한다. API는 `r2studio_api`, Worker는 `r2studio_worker`, migration은 `r2studio_migrator`여야 한다.
-- Worker는 유휴 PostgreSQL connection의 error event를 기록하고 다음 single-flight tick에서 pool이 만든 새 connection으로 재시도한다. Compose Worker는 `unless-stopped` restart policy를 사용한다. 실제 DB restart 뒤 `worker`가 계속 `Up`인지 확인한다.
+- Worker는 process 안의 single-flight 외에 고정 회사 범위의 PostgreSQL session advisory lock을 tick 전체에 보유한다. 경쟁 Worker process는 lock을 얻지 못하면 checkout이나 stale recovery를 수행하지 않고 해당 tick을 끝낸다. process·DB session 종료 시 PostgreSQL이 lock을 해제하므로 다음 Worker tick이 이어받을 수 있다. 유휴 PostgreSQL connection의 error event는 기록하고 다음 tick에서 pool이 만든 새 connection으로 재시도한다. Compose Worker는 `unless-stopped` restart policy를 사용한다. 실제 DB restart 뒤 `worker`가 계속 `Up`인지 확인한다.
 - Worker는 각 tick 시작에 lease가 만료됐거나 새 run으로 대체된 `started` heartbeat를 `superseded`로 바꾸고 만료된 Issue/Agent lock만 해제한다. 같은 run의 activity/audit에는 `heartbeat.stale_recovered`와 failure fingerprint가 남는다. 이는 Runtime process abort나 durable Worker instance record가 아니므로, lease가 아직 유효한 실행은 회수하지 않으며 DB 장기 장애·shutdown timeout 뒤에는 run을 계속 점검해야 한다.
 - failed Issue run은 activity, checkpoint, `heartbeat_runs`에 같은 `errorClass`/`errorFingerprint`를 남긴다. fingerprint가 같으면 UUID·digest·숫자만 다른 같은 구조의 오류로 보고 먼저 runner/DB/계약 환경을 한 번 수정한 뒤 재개한다. fingerprint 자체는 자동 재시도·backoff 권한이 아니며, Issue는 계속 `blocked`로 남는다.
 - 실패한 Runtime 결과로 업무 상태를 수동 완료 처리하지 않는다.

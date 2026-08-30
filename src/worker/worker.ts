@@ -17,6 +17,7 @@ import { runnerCandidateReceiptSchema, type RunnerCandidateReceipt, type RunnerW
 const VERIFIER_MAX_SECONDS = 120;
 const LEASE_GRACE_SECONDS = 90;
 const ISSUE_CANCELLATION_POLL_MS = 250;
+const WORKER_TICK_FENCE_SCOPE = "r2studio:worker-tick:v1";
 
 /** public activity는 candidate pin의 execution ID와 동일한 generation ID를 보존하지 않는다. */
 function publicActivityGeneration(batch: VerificationBatch | undefined): { generationId: string | null; generationContentSha256: string | null } {
@@ -159,7 +160,26 @@ export class CompanyWorker {
   }
 
   public async tick(): Promise<number> {
-    return runWithDatabaseContext({ companyId: COMPANY_ID, source: "worker" }, () => this.tickForCompany());
+    return runWithDatabaseContext({ companyId: COMPANY_ID, source: "worker" }, async () => {
+      const client = await this.pool.connect();
+      let fenceHeld = false;
+      try {
+        const result = await client.query<{ locked: boolean }>("SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS locked", [`${WORKER_TICK_FENCE_SCOPE}:${COMPANY_ID}`]);
+        if (!result.rows[0]?.locked) return 0;
+        fenceHeld = true;
+        return await this.tickForCompany();
+      } finally {
+        if (fenceHeld) {
+          try {
+            await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [`${WORKER_TICK_FENCE_SCOPE}:${COMPANY_ID}`]);
+          } catch (error: unknown) {
+            // 연결 손실이면 PostgreSQL이 session lock을 해제한다. 원래 tick 실패 원인을 가리지 않고 다음 scheduler tick이 재시도하게 한다.
+            console.error("worker tick fence release failed", redactValue(error));
+          }
+        }
+        client.release();
+      }
+    });
   }
 
   private async tickForCompany(): Promise<number> {

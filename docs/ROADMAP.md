@@ -66,7 +66,7 @@
 - exponential backoff, jitter, dead-letter/수동 재개
 - stagnation/progress score와 동일 오류 반복 중단
 - 전체 deadline, 변경 파일 수·diff 크기, 외부 action 수의 실제 계수
-- durable Worker instance fencing·crash recovery
+- durable in-flight crash recovery
 - scope include/exclude의 OS 수준 filesystem/network containment
 - runner 원격 job·외부 action 취소 protocol, durable Worker instance recovery, error fingerprint 기반 backoff·명시적 재개
 
