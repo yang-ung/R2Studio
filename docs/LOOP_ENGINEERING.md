@@ -50,7 +50,7 @@ Issue는 실행 전에 다음 정보를 가져야 한다.
 | Rollback | 상태 변경을 되돌리는 방법 |
 | Escalation owner | 사람 또는 Reviewer |
 
-현재 새 Issue는 위 실행 정보를 구조화한 `executionContract`를 API에 함께 제출해야 한다. 계약은 `scope(includePaths, excludePaths, summary)`, `allowedTools`, `deliveryMode(candidate_required | evidence_only)`, `riskClass`, `budget(maxIterations, maxRuntimeSeconds, maxCostCents, maxFailures, maxExternalActions)`, 네 개의 필수 stop flag, rollback strategy/instructions, escalation owner로 구성된다. `candidate_required`는 sealed candidate receipt와 candidate verifier 결과가 없으면 검토에 올릴 수 없는 코드 변경 업무용이고, `evidence_only`는 조사·분석·검증 업무용이다. API 저장은 SHA-256 digest를 가진 새 v2 revision snapshot을 추가한다. v1 `delivery_mode = NULL` snapshot은 기존 SHA-256 결속을 보존하려 field 없는 canonical form으로 검증하고 실행 동작에서는 `evidence_only`로 처리하지만, API/UI에서는 `deliveryMode: null`, `formatVersion: 1`로 후보 요구 미기록을 구분한다. 기존 Issue처럼 revision이 없거나 snapshot 무결성이 맞지 않으면 checkout은 fail-closed로 `blocked`된다. API mutation은 Bearer principal의 company/role을 검사하고, API/Worker runtime DB role의 tenant RLS·restricted DML, tenant-qualified composite FK와 derived-table tenant-reference trigger가 별도 company row/reference 경계를 적용한다. user-to-DB identity, 다중 회사 Worker, `FORCE RLS` controlled maintenance path와 migration checksum은 아직 없다.
+현재 새 Issue는 위 실행 정보를 구조화한 `executionContract`를 API에 함께 제출해야 한다. 계약은 `scope(includePaths, excludePaths, summary)`, `allowedTools`, `deliveryMode(candidate_required | evidence_only)`, `riskClass`, `budget(maxIterations, maxRuntimeSeconds, maxCostCents, maxFailures, maxExternalActions)`, 네 개의 필수 stop flag, rollback strategy/instructions, escalation owner로 구성된다. `candidate_required`는 sealed candidate receipt와 candidate verifier 결과가 없으면 검토에 올릴 수 없는 코드 변경 업무용이고, `evidence_only`는 조사·분석·검증 업무용이다. API 저장은 SHA-256 digest를 가진 새 v2 revision snapshot을 추가한다. v1 `delivery_mode = NULL` snapshot은 기존 SHA-256 결속을 보존하려 field 없는 canonical form으로 검증하고 실행 동작에서는 `evidence_only`로 처리하지만, API/UI에서는 `deliveryMode: null`, `formatVersion: 1`로 후보 요구 미기록을 구분한다. 기존 Issue처럼 revision이 없거나 snapshot 무결성이 맞지 않으면 checkout은 fail-closed로 `blocked`된다. API mutation은 Bearer principal의 company/role을 검사하고, API/Worker runtime DB role의 tenant RLS·restricted DML, tenant-qualified composite FK와 derived-table tenant-reference trigger가 별도 company row/reference 경계를 적용한다. `020` 이후 migration 이름·SHA-256은 DB에 함께 기록되고 artifact와 다르면 migrator와 readiness가 fail-closed한다. user-to-DB identity, 다중 회사 Worker와 `FORCE RLS` controlled maintenance path는 아직 없다.
 
 계약 변경은 실행 중이 아닌 `todo`·`blocked`·`failed` Issue에서 `status_version` CAS를 통과할 때만 새 revision으로 만든다. 기존 snapshot은 덮어쓰지 않는다. scope 경로는 workspace 기준 안전한 상대 경로로 입력 검증하지만, 현재 include/exclude는 prompt와 checkpoint에 전달하는 정책일 뿐 filesystem 또는 네트워크의 OS 수준 경계가 아니다.
 
@@ -232,7 +232,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 - loop pause/resume/cancel과 operator override
 - benchmark Issue suite와 회귀 dashboard
 - 승인 action의 idempotency와 resume token
-- user-to-DB identity, 다중 회사 Worker, `FORCE RLS` controlled maintenance path, migration checksum, persistent bootstrap LOGIN credential의 tenant scope 제한/회전/폐기, OIDC/token lifecycle
+- user-to-DB identity, 다중 회사 Worker, `FORCE RLS` controlled maintenance path, persistent bootstrap LOGIN credential의 tenant scope 제한/회전/폐기, OIDC/token lifecycle
 
 구체적인 우선순위와 완료 정의는 [구현 로드맵](ROADMAP.md)에 있다.
 

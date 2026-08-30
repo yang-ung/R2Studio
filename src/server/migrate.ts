@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +11,12 @@ export const MIGRATION_SCHEMA_OWNER_ROLE = "r2studio_schema_owner";
 
 type MigrationLogger = (message: string) => void;
 type MigrationPool = Pick<pg.Pool, "connect">;
+
+export interface MigrationManifestEntry {
+  name: string;
+  checksum: string;
+  sql: string;
+}
 
 export async function applyMigrations(
   pool: MigrationPool,
@@ -35,18 +42,30 @@ export async function applyMigrations(
     await ensureMigrationTable(client);
     await markInitialMigrationWhenSchemaAlreadyExists(client);
 
+    const manifest = await listMigrationManifest(directory);
+    if (await hasMigrationChecksumColumn(client)) {
+      await assertAppliedMigrationChecksums(client, manifest);
+    }
+
     const applied: string[] = [];
-    for (const name of await listMigrationNames(directory)) {
-      const alreadyApplied = await client.query("SELECT 1 FROM schema_migrations WHERE name = $1", [name]);
+    for (const migration of manifest) {
+      const alreadyApplied = await client.query("SELECT 1 FROM schema_migrations WHERE name = $1", [migration.name]);
       if (alreadyApplied.rowCount) continue;
 
       await client.query("BEGIN");
       try {
-        await client.query(await readFile(resolve(directory, name), "utf8"));
-        await client.query("INSERT INTO schema_migrations (name) VALUES ($1)", [name]);
+        await client.query(migration.sql);
+        if (await hasMigrationChecksumColumn(client)) {
+          await client.query("INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)", [migration.name, migration.checksum]);
+          // 020의 static manifest와 현재 artifact를 같은 transaction에서 대조해야 변조된
+          // 과거 SQL을 새 checksum 체계가 조용히 승인하는 전환을 막을 수 있다.
+          await assertAppliedMigrationChecksums(client, manifest);
+        } else {
+          await client.query("INSERT INTO schema_migrations (name) VALUES ($1)", [migration.name]);
+        }
         await client.query("COMMIT");
-        applied.push(name);
-        log(`applied ${name}`);
+        applied.push(migration.name);
+        log(`applied ${migration.name}`);
       } catch (error: unknown) {
         await client.query("ROLLBACK");
         throw error;
@@ -62,7 +81,24 @@ export async function applyMigrations(
 }
 
 export async function listMigrationNames(directory = migrationsDirectory): Promise<string[]> {
-  return (await readdir(directory)).filter((file) => file.endsWith(".sql")).sort();
+  return (await listMigrationManifest(directory)).map((migration) => migration.name);
+}
+
+export async function listMigrationManifest(directory = migrationsDirectory): Promise<MigrationManifestEntry[]> {
+  const names = (await readdir(directory)).filter((file) => file.endsWith(".sql")).sort();
+  const migrations = await Promise.all(names.map(async (name) => {
+    const sql = await readFile(resolve(directory, name), "utf8");
+    return {
+      name,
+      sql,
+      checksum: createHash("sha256").update(sql).digest("hex")
+    };
+  }));
+
+  if (new Set(migrations.map((migration) => migration.name)).size !== migrations.length) {
+    throw new Error("migration_manifest_invalid: duplicate migration name");
+  }
+  return migrations;
 }
 
 async function ensureMigrationTable(client: pg.PoolClient): Promise<void> {
@@ -76,6 +112,31 @@ async function markInitialMigrationWhenSchemaAlreadyExists(client: pg.PoolClient
   const existingSchema = await client.query<{ agents_table: string | null }>("SELECT to_regclass('public.agents') AS agents_table");
   if (existingSchema.rows[0]?.agents_table) {
     await client.query("INSERT INTO schema_migrations (name) VALUES ('001_initial.sql') ON CONFLICT DO NOTHING");
+  }
+}
+
+async function hasMigrationChecksumColumn(client: pg.PoolClient): Promise<boolean> {
+  const result = await client.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1
+         FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'schema_migrations'
+          AND column_name = 'checksum'
+     ) AS exists`
+  );
+  return result.rows[0]?.exists === true;
+}
+
+async function assertAppliedMigrationChecksums(client: pg.PoolClient, manifest: readonly MigrationManifestEntry[]): Promise<void> {
+  const expectedChecksums = new Map(manifest.map((migration) => [migration.name, migration.checksum]));
+  const result = await client.query<{ name: string; checksum: string | null }>("SELECT name, checksum FROM schema_migrations ORDER BY name");
+
+  for (const migration of result.rows) {
+    const expectedChecksum = expectedChecksums.get(migration.name);
+    if (!expectedChecksum) throw new Error(`migration_checksum_unexpected: ${migration.name}`);
+    if (!migration.checksum) throw new Error(`migration_checksum_unrecorded: ${migration.name}`);
+    if (migration.checksum !== expectedChecksum) throw new Error(`migration_checksum_mismatch: ${migration.name}`);
   }
 }
 

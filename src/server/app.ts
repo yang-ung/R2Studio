@@ -55,7 +55,7 @@ export interface CreateAppOptions {
 
 export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {}): express.Express {
   const pool = contextualDatabasePool(poolInput);
-  const readinessConfig = options.readiness ?? { runtime: unconfiguredApiRuntimeConfig(), expectedMigrationNames: [] };
+  const readinessConfig = options.readiness ?? { runtime: unconfiguredApiRuntimeConfig(), expectedMigrations: [] };
   const app = express();
   app.use((request, response, next) => {
     const requestId = request.get("x-request-id");

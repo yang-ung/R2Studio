@@ -1,18 +1,18 @@
 import { createApp } from "./app.js";
 import { hashAccessToken } from "./auth.js";
 import { assertRuntimeDatabaseRole, createPool } from "./db.js";
-import { listMigrationNames } from "./migrate.js";
+import { listMigrationManifest } from "./migrate.js";
 import { loadApiStartupConfig } from "./runtime-config.js";
 
 const port = Number(process.env.PORT ?? 3001);
 const startupConfig = loadApiStartupConfig(process.env);
-const expectedMigrationNames = await listMigrationNames();
+const expectedMigrations = await listMigrationManifest();
 const pool = createPool();
 await assertRuntimeDatabaseRole(pool, "r2studio_api");
 const app = createApp(pool, {
   readiness: {
     runtime: startupConfig.runtime,
-    expectedMigrationNames,
+    expectedMigrations,
     ...(startupConfig.bootstrapAccessToken ? { bootstrapTokenHash: hashAccessToken(startupConfig.bootstrapAccessToken.token) } : {})
   }
 });

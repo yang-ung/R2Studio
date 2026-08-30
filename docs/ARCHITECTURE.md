@@ -58,7 +58,7 @@ Compose에서는 `migrate` one-shot service만 migration을 실행하고, `boots
 
 API는 시작 시 `R2STUDIO_AUTH_MODE`를 `bootstrap` 또는 `preprovisioned`로 명시적으로 해석한다. `bootstrap`은 bootstrap token으로 local owner를 만들 수 있고, `preprovisioned`는 bootstrap token 없이 이미 provision된 인증 주체만 사용한다. 하지만 one-shot `bootstrap` service 완료는 `r2studio_bootstrap` DB LOGIN credential을 폐기하지 않는다. 이 role의 auth helper는 existing company ID에 owner membership/token을 만들 수 있어 persistent credential의 tenant scope를 제한·회전·폐기하는 P1 구현 전에는 live candidate writer와 production multi-tenant deployment를 지원하지 않는다. Docker build는 모든 target image의 OCI `org.opencontainers.image.revision` label에 `R2STUDIO_BUILD_REVISION`을 bake한다. API·Worker·Web·trusted runner/runner-stage에는 runtime 환경변수도 bake하지만, disposable `runner-job`은 closed-set sandbox 환경을 보존하기 위해 label만 사용한다.
 
-공개 `/api/health`는 최소 DB 연결만 확인한다. 공개 `/api/ready`는 현재 API artifact가 아는 migration 집합과 DB 적용 집합의 정확한 일치, usable API 인증 주체, 기대 revision과 baked revision의 일치, unverified revision이 아님을 함께 판정한다. API Compose healthcheck와 Web의 `depends_on`은 이 endpoint를 사용한다.
+공개 `/api/health`는 최소 DB 연결만 확인한다. 공개 `/api/ready`는 현재 API artifact의 migration 이름·SHA-256 manifest와 DB 적용 이름·checksum의 정확한 일치, usable API 인증 주체, 기대 revision과 baked revision의 일치, unverified revision이 아님을 함께 판정한다. checksum 없는 legacy migration row와 checksum mismatch는 각각 기계 판정 가능한 `503` 사유다. API Compose healthcheck와 Web의 `depends_on`은 이 endpoint를 사용한다.
 
 `/api/ready=200`은 API data plane에만 대한 신호다. Worker는 PostgreSQL healthcheck만 기다려 기동하며 자체 durable readiness endpoint가 없고, runner는 기본 비활성 Compose profile의 별도 authenticated health/capability 경계다. 따라서 API ready는 Worker scheduler·lease recovery, Runtime credential/egress, runner, `candidate_required` provider/writer의 준비 상태를 포함하거나 보장하지 않는다.
 
@@ -158,7 +158,7 @@ command와 workspace file verifier는 같은 client의 단일 `verification_batc
 
 ## 현재 제약
 
-- API의 OIDC/MFA/token lifecycle, user-to-DB identity, 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path, migration checksum, persistent bootstrap LOGIN credential의 tenant scope 제한/회전/폐기 부재
+- API의 OIDC/MFA/token lifecycle, user-to-DB identity, 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path, persistent bootstrap LOGIN credential의 tenant scope 제한/회전/폐기 부재
 - 단일 scheduler와 DB polling
 - Task/Issue 이중 실행 모델
 - 실제 비용 정산, token telemetry, error fingerprint·stagnation 판정, retry backoff 부재

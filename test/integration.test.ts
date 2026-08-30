@@ -10,7 +10,7 @@ import { hashAccessToken, type CompanyMembershipRole } from "../src/server/auth.
 import { createApp } from "../src/server/app.js";
 import { assertRuntimeDatabaseRole, COMPANY_ID } from "../src/server/db.js";
 import { loadIssueExecutionContract } from "../src/server/issue-execution-contract.js";
-import { applyMigrations } from "../src/server/migrate.js";
+import { applyMigrations, listMigrationManifest } from "../src/server/migrate.js";
 import {
   RunnerUnavailableError,
   UnavailableRunnerClient,
@@ -47,6 +47,7 @@ const migrationSourceDirectory = join(process.cwd(), "db", "migrations");
 const baselineSeedSource = join(process.cwd(), "db", "seed.sql");
 const securityDefinerGuardMigrationSource = join(process.cwd(), "db", "migrations", "017_legacy_security_definer_guard.sql");
 const defaultPrivilegeGuardMigrationSource = join(process.cwd(), "db", "migrations", "019_default_privilege_guard.sql");
+const migrationChecksumManifestSource = join(process.cwd(), "db", "migrations", "020_migration_checksum_manifest.sql");
 const builderAgentId = "00000000-0000-4000-8000-000000000012";
 const reviewerAgentId = "00000000-0000-4000-8000-000000000013";
 const sharedWorkerWorkspaceRelativePath = `r2studio-integration-${randomUUID()}`;
@@ -929,6 +930,76 @@ test("016 auth helper ACL과 legacy PUBLIC·NULL ACL SECURITY DEFINER는 isolate
     if (migratorPool) await migratorPool.end();
     if (bootstrapPool) await bootstrapPool.end();
     if (apiPool) await apiPool.end();
+    if (adminPool) await adminPool.end();
+    if (isolatedDatabaseCreated) {
+      await maintenancePool.query(`DROP DATABASE IF EXISTS ${quotePostgresIdentifier(isolatedDatabaseName)}`).catch(() => undefined);
+    }
+    await maintenancePool.end();
+  }
+});
+
+test("020 migration checksum manifest는 과거 SQL 변조를 전환 중에도 fail-closed하고 정상 upgrade는 digest를 기록한다", { skip: securityDefinerIntegrationSkip }, async () => {
+  if (!databaseUrl || !apiDatabaseUrl || !bootstrapDatabaseUrl || !migratorDatabaseUrl || !workerDatabaseUrl) {
+    throw new Error("migration checksum 검증 DSN이 준비되지 않았습니다.");
+  }
+  const suffix = randomUUID().replaceAll("-", "");
+  const isolatedDatabaseName = `r2studio_migration_hash_${suffix}`;
+  const isolatedAdminDatabaseUrl = databaseUrlForDatabase(databaseUrl, isolatedDatabaseName);
+  const isolatedApiDatabaseUrl = databaseUrlForDatabase(apiDatabaseUrl, isolatedDatabaseName);
+  const isolatedBootstrapDatabaseUrl = databaseUrlForDatabase(bootstrapDatabaseUrl, isolatedDatabaseName);
+  const isolatedMigratorDatabaseUrl = databaseUrlForDatabase(migratorDatabaseUrl, isolatedDatabaseName);
+  const isolatedWorkerDatabaseUrl = databaseUrlForDatabase(workerDatabaseUrl, isolatedDatabaseName);
+  const maintenancePool = new pg.Pool({ connectionString: databaseUrlForDatabase(databaseUrl, "postgres"), max: 1 });
+  let adminPool: pg.Pool | undefined;
+  let migratorPool: pg.Pool | undefined;
+  let migrationDirectory: string | undefined;
+  let isolatedDatabaseCreated = false;
+
+  try {
+    await maintenancePool.query(`CREATE DATABASE ${quotePostgresIdentifier(isolatedDatabaseName)}`);
+    isolatedDatabaseCreated = true;
+    await runBootstrapDatabaseRoles({
+      adminDatabaseUrl: isolatedAdminDatabaseUrl,
+      apiDatabaseUrl: isolatedApiDatabaseUrl,
+      bootstrapDatabaseUrl: isolatedBootstrapDatabaseUrl,
+      migratorDatabaseUrl: isolatedMigratorDatabaseUrl,
+      workerDatabaseUrl: isolatedWorkerDatabaseUrl
+    });
+    adminPool = new pg.Pool({ connectionString: isolatedAdminDatabaseUrl, max: 1 });
+    migratorPool = new pg.Pool({ connectionString: isolatedMigratorDatabaseUrl, max: 1 });
+    await initializeSecurityDefinerDatabase(migratorPool);
+
+    migrationDirectory = await mkdtemp(join(tmpdir(), "r2studio-migration-checksum-"));
+    await copyFile(initialMigrationSource, join(migrationDirectory, "001_initial.sql"));
+    await copyMigrationsThrough019(migrationDirectory);
+    await applyMigrations(migratorPool, migrationDirectory, () => undefined);
+
+    const tamperedMigrationPath = join(migrationDirectory, "019_default_privilege_guard.sql");
+    const originalMigration = await readFile(tamperedMigrationPath, "utf8");
+    await writeFile(tamperedMigrationPath, `${originalMigration}\n-- integration tamper fixture\n`, "utf8");
+    await copyFile(migrationChecksumManifestSource, join(migrationDirectory, "020_migration_checksum_manifest.sql"));
+
+    await assert.rejects(
+      applyMigrations(migratorPool, migrationDirectory, () => undefined),
+      /migration_checksum_mismatch: 019_default_privilege_guard.sql/u
+    );
+    const failedTransition = await adminPool.query<{ markerCount: string; checksumColumnCount: string }>(
+      `SELECT (SELECT count(*)::TEXT FROM schema_migrations WHERE name = '020_migration_checksum_manifest.sql') AS "markerCount",
+              (SELECT count(*)::TEXT
+                 FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'schema_migrations' AND column_name = 'checksum') AS "checksumColumnCount"`
+    );
+    assert.deepEqual(failedTransition.rows, [{ markerCount: "0", checksumColumnCount: "0" }]);
+
+    await writeFile(tamperedMigrationPath, originalMigration, "utf8");
+    assert.deepEqual(await applyMigrations(migratorPool, migrationDirectory, () => undefined), ["020_migration_checksum_manifest.sql"]);
+
+    const expected = await listMigrationManifest(migrationDirectory);
+    const stored = await adminPool.query<{ name: string; checksum: string }>("SELECT name, checksum FROM schema_migrations ORDER BY name");
+    assert.deepEqual(stored.rows, expected.map(({ name, checksum }) => ({ name, checksum })));
+  } finally {
+    if (migrationDirectory) await rm(migrationDirectory, { recursive: true, force: true });
+    if (migratorPool) await migratorPool.end();
     if (adminPool) await adminPool.end();
     if (isolatedDatabaseCreated) {
       await maintenancePool.query(`DROP DATABASE IF EXISTS ${quotePostgresIdentifier(isolatedDatabaseName)}`).catch(() => undefined);
@@ -2722,6 +2793,10 @@ async function copyMigrationsThrough017(targetDirectory: string): Promise<void> 
 
 async function copyMigrationsThrough018(targetDirectory: string): Promise<void> {
   await copyMigrationsThrough(targetDirectory, "018_tenant_reference_integrity.sql");
+}
+
+async function copyMigrationsThrough019(targetDirectory: string): Promise<void> {
+  await copyMigrationsThrough(targetDirectory, "019_default_privilege_guard.sql");
 }
 
 async function copyMigrationsThrough(targetDirectory: string, lastMigrationName: string): Promise<void> {

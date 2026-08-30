@@ -21,7 +21,7 @@
 추가 구현:
 
 - user-to-DB identity 또는 claim 검증 proxy로 compromised API credential의 arbitrary context 설정 방지
-- 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path, migration checksum
+- 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path
 - persistent `r2studio_bootstrap` LOGIN credential의 tenant scope 제한·one-shot 회전/폐기. 현재 credential은 arbitrary existing company ID에 owner membership/token을 만들 수 있어 P1이지만 live writer와 production multi-tenant 운영의 blocker
 - OIDC/MFA, token 발급·만료·회전 API, CORS allowlist, rate limit, CSRF/abuse 정책
 
@@ -40,12 +40,12 @@
 추가 구현:
 
 - deployment controller의 immutable revision/attestation 검증과 release promotion 정책
-- `schema_migrations`에 적용 migration SHA-256을 저장하고 artifact manifest와 대조해, 금지된 기존 migration 본문 변경을 ready `503`으로 검출
+- `020`은 `schema_migrations`에 적용 migration SHA-256을 저장하고 artifact manifest와 대조해, 금지된 기존 migration 본문 변경을 runner와 ready `503`으로 검출한다.
 - Worker durable readiness, run/lease recovery 상태와 runner preflight를 별도 운영 신호로 노출
 
 완료 기준:
 
-- revision mismatch·migration 파일명 drift·usable 인증 부재가 API ready `503`과 기계 판정 가능한 사유로 재현되고, P1 checksum 도입 뒤에는 적용 SQL 본문 drift도 같은 방식으로 재현된다.
+- revision mismatch·migration 파일명/checksum drift·usable 인증 부재가 API ready `503`과 기계 판정 가능한 사유로 재현된다.
 - API ready와 Worker/runner operational readiness가 별도 signal과 장애 대응 절차로 검증된다.
 
 ### 루프 제어 plane — 부분 구현
@@ -197,7 +197,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 - Wiki revision history와 rollback
 - 월 비용 period와 실제 사용량 reconciliation
 - lease renewal, stale lease recovery, 다중 Worker crash recovery
-- persistent bootstrap LOGIN credential의 company 범위 제한·one-shot 회전/폐기와 migration checksum
+- persistent bootstrap LOGIN credential의 company 범위 제한·one-shot 회전/폐기
 
 완료 기준:
 

@@ -4,7 +4,7 @@
 
 R2Studio 0.1.0은 접근이 통제된 내부 운영 환경용이다. API Bearer 인증, principal membership 역할 검사, application-level company resource filter, logical workspace containment, HTTP Runtime egress allowlist, best-effort redaction, Builder→Reviewer runner generation provenance pin, candidate producer binding seal, API/Worker PostgreSQL role 분리와 tenant RLS가 구현되어 있다. `019_default_privilege_guard.sql`은 schema/auth owner의 global·public default ACL에서 owner 외 grant 또는 grant option을 차단한다. 이 사실만으로 공용 인터넷 또는 적대적 Runtime 실행에 안전하다는 뜻은 아니다.
 
-특히 OIDC/외부 identity provider, user-to-DB identity, 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path, migration checksum, TLS 종료, rate limit, secret manager, 모든 Runtime의 VM 격리, WORM evidence store, generation retention/GC은 아직 구현되지 않았다. `r2studio_bootstrap`은 one-shot container와 별개로 지속하는 LOGIN role이고, 그 credential은 기존 company ID를 대상으로 owner membership/token을 만들 수 있어 P1 credential-boundary 보완 전까지 live writer와 production multi-tenant 운영의 blocker다. command verifier마다 disposable Docker job을 만드는 baseline은 구현됐지만 Docker-socket supervisor와 local control-plane build context는 여전히 강한 TCB다. 개발 Compose의 PostgreSQL, API, Web published port는 host loopback에만 바인딩하지만, 이는 원격 ingress 감소일 뿐 신뢰 경계나 tenant 격리를 완성하지 않는다.
+특히 OIDC/외부 identity provider, user-to-DB identity, 다중 회사 Worker dispatcher, `FORCE RLS`용 controlled maintenance path, TLS 종료, rate limit, secret manager, 모든 Runtime의 VM 격리, WORM evidence store, generation retention/GC은 아직 구현되지 않았다. `r2studio_bootstrap`은 one-shot container와 별개로 지속하는 LOGIN role이고, 그 credential은 기존 company ID를 대상으로 owner membership/token을 만들 수 있어 P1 credential-boundary 보완 전까지 live writer와 production multi-tenant 운영의 blocker다. command verifier마다 disposable Docker job을 만드는 baseline은 구현됐지만 Docker-socket supervisor와 local control-plane build context는 여전히 강한 TCB다. 개발 Compose의 PostgreSQL, API, Web published port는 host loopback에만 바인딩하지만, 이는 원격 ingress 감소일 뿐 신뢰 경계나 tenant 격리를 완성하지 않는다.
 
 ## 신뢰 경계
 
@@ -37,7 +37,7 @@ generation workspace
 
 ### API principal과 권한
 
-- `/api/health`, `/api/ready`만 인증 없이 호출할 수 있다. `/api/health`는 최소 DB 연결만 확인하고, `/api/ready`는 API migration 집합·usable 인증 주체·expected/build revision만 판정한다. `/api/ready=200`은 Worker scheduler, Runtime credential/egress, runner health/profile, candidate provider/writer 준비 상태를 뜻하지 않는다.
+- `/api/health`, `/api/ready`만 인증 없이 호출할 수 있다. `/api/health`는 최소 DB 연결만 확인하고, `/api/ready`는 API migration 이름·SHA-256 checksum 집합, usable 인증 주체, expected/build revision만 판정한다. checksum 없는 legacy row 또는 artifact mismatch는 `503`으로 차단한다. `/api/ready=200`은 Worker scheduler, Runtime credential/egress, runner health/profile, candidate provider/writer 준비 상태를 뜻하지 않는다.
 - token 원문 대신 SHA-256 hash를 저장하고, 비활성 principal/membership, revoked token, 다중 membership의 모호한 company 선택을 fail-closed한다.
 - 활성 membership이 둘 이상인 principal은 `X-R2-Company-Id`를 명시해야 한다. 이 header는 하이픈 UUID 표기 하나만 받으며, 형식 오류는 token DB 조회 전에 `400`으로 끝난다.
 - `owner`, `operator`, `reviewer`, `approver`, `viewer` 역할을 endpoint에서 검사하고, human activity/audit에는 `actor_principal_id`를 기록한다.

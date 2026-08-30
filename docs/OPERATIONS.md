@@ -39,7 +39,7 @@ Compose는 `R2STUDIO_AUTH_MODE`가 없을 때 `bootstrap` mode를 기본으로 �
 | Endpoint | `200`이 뜻하는 범위 | 포함하지 않는 범위 |
 |---|---|---|
 | `/api/health` | API가 PostgreSQL에 `SELECT 1`을 수행할 수 있음 | migration 집합, usable 인증, release revision, Worker, runner |
-| `/api/ready` | migration **파일명** 집합과 DB 적용 파일명 집합의 exact match, bootstrap mode의 현재 token 또는 preprovisioned mode의 active API token/principal/membership, 기대 revision과 API build revision의 match, non-`development-unverified` revision | Worker scheduler/lease recovery, Runtime credential·egress, runner health/profile, candidate provider/writer, 이미 적용된 migration SQL 본문 checksum |
+| `/api/ready` | migration **파일명·SHA-256 checksum** manifest와 DB 적용 값의 exact match, bootstrap mode의 현재 token 또는 preprovisioned mode의 active API token/principal/membership, 기대 revision과 API build revision의 match, non-`development-unverified` revision | Worker scheduler/lease recovery, Runtime credential·egress, runner health/profile, candidate provider/writer |
 
 Docker build의 `R2STUDIO_BUILD_REVISION`은 API·Worker·Web·trusted runner/runner-stage image의 runtime 환경과 모든 target image의 OCI `org.opencontainers.image.revision` label에 bake된다. `runner-job`은 closed-set sandbox 환경을 보존하기 위해 runtime 환경변수 없이 label만 가진다. API의 `R2STUDIO_EXPECTED_BUILD_REVISION`은 release controller가 기대하는 값이며 없거나 bake된 값과 다르면 `/api/ready`는 `503`이다. Compose API healthcheck는 `/api/ready`를 사용하고 Web은 그 healthcheck가 통과한 뒤 시작한다. Worker는 PostgreSQL healthcheck만 기다리며 runner는 기본 비활성 profile이므로, API ready를 Worker/runner readiness로 사용해서는 안 된다.
 
@@ -338,6 +338,6 @@ npm run test:integration
 
 통합 테스트 skip은 검증 완료가 아니다. 결과와 알려진 제한을 Issue checkpoint에 남긴다. 2026-08-31 P0-3b DB role hardening slice의 isolated PostgreSQL/API `npm run test:integration`은 30/30 pass, skip 0으로 topology/direct ACL negative case, 새 pre-`016` DB의 `016` marker·service identity table rollback, auth helper ACL fresh/upgrade regression, unknown public `SECURITY DEFINER` rejection, `018` tenant-reference integrity, `019` default-ACL migration rollback·runtime drift 차단을 확인했다. 이 수치는 integration slice 결과이며 전체 quality/runner E2E gate 완료를 뜻하지 않는다.
 
-GitHub Actions는 개발 DB를 재사용하지 않는다. 빈 PostgreSQL service에서 `db:bootstrap-roles`, `db:initialize`, `db:migrate`, admin/API DSN을 명시한 `test:tenant-reference-integrity`, one-shot `auth:bootstrap`, preprovisioned API health/`/api/ready`, `test:integration`을 순서대로 실행하고 실패 시 API log를 artifact로 보존한다. `test:integration`에는 `019` default-ACL drift/rollback 회귀도 포함된다. `db:initialize`는 fresh database 전용이고, 기존 volume에는 실행하지 않는다. CI fresh DB 경로는 legacy volume의 권한 회수를 대행하지 않으므로 기존 volume은 위 maintenance 절차와 승인 기록이 별도로 필요하다.
+GitHub Actions는 개발 DB를 재사용하지 않는다. 빈 PostgreSQL service에서 `db:bootstrap-roles`, `db:initialize`, `db:migrate`, admin/API DSN을 명시한 `test:tenant-reference-integrity`, one-shot `auth:bootstrap`, preprovisioned API health/`/api/ready`, `test:integration`을 순서대로 실행하고 실패 시 API log를 artifact로 보존한다. `test:integration`에는 `019` default-ACL drift/rollback과 `020` checksum transition/rollback 회귀가 포함된다. `db:initialize`는 fresh database 전용이고, 기존 volume에는 실행하지 않는다. CI fresh DB 경로는 legacy volume의 권한 회수를 대행하지 않으므로 기존 volume은 위 maintenance 절차와 승인 기록이 별도로 필요하다.
 
 장기 자율 실행의 정지 조건과 운영 지표는 [루프 엔지니어링](LOOP_ENGINEERING.md)을 따른다.

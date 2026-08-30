@@ -15,13 +15,21 @@ class FakeMigrationClient {
   public readonly queries: RecordedQuery[] = [];
   public released = false;
 
-  public constructor(private readonly failingSql?: string) {}
+  public constructor(
+    private readonly failingSql?: string,
+    private readonly checksumColumnActive = false,
+    private readonly appliedChecksums = new Map<string, string | null>()
+  ) {}
 
   public async query(sql: string, values?: readonly unknown[]): Promise<{ rowCount: number; rows: Array<Record<string, unknown>> }> {
     this.queries.push({ sql, values });
     if (sql === this.failingSql) throw new Error("fixture migration failed");
+    if (sql.includes("information_schema.columns")) return { rowCount: 1, rows: [{ exists: this.checksumColumnActive }] };
+    if (sql === "SELECT name, checksum FROM schema_migrations ORDER BY name") {
+      return { rowCount: this.appliedChecksums.size, rows: [...this.appliedChecksums].map(([name, checksum]) => ({ name, checksum })) };
+    }
     if (sql === "SELECT 1 FROM schema_migrations WHERE name = '001_initial.sql'") return { rowCount: 1, rows: [] };
-    if (sql === "SELECT 1 FROM schema_migrations WHERE name = $1") return { rowCount: 0, rows: [] };
+    if (sql === "SELECT 1 FROM schema_migrations WHERE name = $1") return { rowCount: this.appliedChecksums.has(String(values?.[0])) ? 1 : 0, rows: [] };
     return { rowCount: 1, rows: [] };
   }
 
@@ -52,6 +60,23 @@ test("migration runner는 하나의 client에서 lock, transaction, 기록을 �
     assert.equal(client.queries.some((query) => query.sql === "SELECT 42;"), true);
     assert.equal(client.queries.some((query) => query.sql === "INSERT INTO schema_migrations (name) VALUES ($1)" && query.values?.[0] === "001_example.sql"), true);
     assert.equal(client.queries.some((query) => query.sql === "COMMIT"), true);
+    assert.deepEqual(client.queries.at(-2), { sql: "SELECT pg_advisory_unlock($1)", values: [MIGRATION_LOCK_KEY] });
+    assert.deepEqual(client.queries.at(-1), { sql: "RESET ROLE", values: undefined });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("기록된 checksum이 현재 migration 내용과 다르면 runner는 SQL 실행 전에 중단한다", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "r2studio-migrations-"));
+  const client = new FakeMigrationClient(undefined, true, new Map([["001_tampered.sql", "0".repeat(64)]]));
+  try {
+    await writeFile(join(directory, "001_tampered.sql"), "SELECT 42;", "utf8");
+
+    await assert.rejects(applyMigrations(poolFor(client), directory, () => undefined), /migration_checksum_mismatch: 001_tampered.sql/);
+
+    assert.equal(client.queries.some((query) => query.sql === "SELECT 42;"), false);
+    assert.equal(client.queries.some((query) => query.sql === "BEGIN"), false);
     assert.deepEqual(client.queries.at(-2), { sql: "SELECT pg_advisory_unlock($1)", values: [MIGRATION_LOCK_KEY] });
     assert.deepEqual(client.queries.at(-1), { sql: "RESET ROLE", values: undefined });
   } finally {

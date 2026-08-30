@@ -47,7 +47,7 @@ Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/members
 
 `GET /health`는 `SELECT 1`이 성공하면 `200`과 `{ "ok": true, "now": "..." }`를 반환한다. migration 집합, usable 인증 주체, build revision은 검사하지 않는다.
 
-`GET /ready`는 API process의 deployment readiness다. 현재 artifact가 아는 migration **파일명** 집합과 `schema_migrations`의 적용 파일명 집합이 정확히 같고, `bootstrap` mode에서는 현재 bootstrap token hash에, `preprovisioned` mode에서는 임의의 만료되지 않은 active token에 active principal과 active membership이 연결되며, `R2STUDIO_EXPECTED_BUILD_REVISION`이 있고 API runtime의 `R2STUDIO_BUILD_REVISION`과 같고 `development-unverified`가 아닐 때만 `200`을 반환한다. 적용 migration SQL 본문 SHA-256은 아직 저장·대조하지 않으므로 이미 적용된 파일의 본문 변경 검출은 P1이다. 그 외에는 같은 JSON 형태로 `503`을 반환한다.
+`GET /ready`는 API process의 deployment readiness다. 현재 artifact manifest의 migration **파일명과 SHA-256**이 `schema_migrations`의 적용 이름·checksum과 정확히 같고, `bootstrap` mode에서는 현재 bootstrap token hash에, `preprovisioned` mode에서는 임의의 만료되지 않은 active token에 active principal과 active membership이 연결되며, `R2STUDIO_EXPECTED_BUILD_REVISION`이 있고 API runtime의 `R2STUDIO_BUILD_REVISION`과 같고 `development-unverified`가 아닐 때만 `200`을 반환한다. `checksum` 열이 없는 legacy name-only 상태는 `migration_checksum_unrecorded`, 저장값과 artifact digest가 다르면 `migration_checksum_mismatch`로 같은 JSON 형태의 `503`을 반환한다.
 
 ```json
 {
