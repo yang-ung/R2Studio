@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { relativeArtifactPathSchema } from "../shared/verifier-artifact.js";
+import { runnerVerificationBatchRequestSchema } from "../shared/runner-contract.js";
 
 const commandVerifierKeys = ["npm.typecheck.v1", "npm.test.v1", "npm.build.v1"] as const;
 
@@ -41,6 +42,7 @@ const codexPayloadSchema = z.object({
 export const runnerJobRequestSchema = z.discriminatedUnion("operation", [
   z.object({ version: z.literal(1), operation: z.literal("command_verifier"), payload: commandVerifierPayloadSchema }).strict(),
   z.object({ version: z.literal(1), operation: z.literal("workspace_file_verifier"), payload: workspaceFileVerifierPayloadSchema }).strict(),
+  z.object({ version: z.literal(1), operation: z.literal("verification_batch"), payload: runnerVerificationBatchRequestSchema }).strict(),
   z.object({ version: z.literal(1), operation: z.literal("codex"), payload: codexPayloadSchema }).strict()
 ]);
 

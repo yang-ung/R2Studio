@@ -8,9 +8,8 @@ FROM base AS api
 CMD ["sh", "-c", "npm run db:migrate && exec npm run api"]
 
 FROM base AS worker
-# Worker는 Codex binary를 설치하지 않는다. workspace mount는 아직 logical path
-# 검증·source fingerprint와 trusted stage input용이며, 다음 단계에서 제거한다.
-RUN mkdir -p /app/runtime/agents /app/runtime/projects
+# Worker는 source workspace를 mount하거나 local Codex/verifier를 실행하지 않는다.
+# logical workspace reference와 runner evidence 계약만 처리한다.
 CMD ["sh", "-c", "npm run db:migrate && exec npm run worker"]
 
 FROM base AS runner

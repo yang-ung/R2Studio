@@ -2,26 +2,32 @@ import { readFileSync } from "node:fs";
 import { z } from "zod";
 import {
   parseRunnerCommandVerifierResult,
+  parseRunnerVerificationBatchResult,
   parseRunnerWorkspaceFileVerifierResult,
   runnerHealthSchema,
   type IsolatedRunnerOperation,
   type RunnerCodexRequest,
   type RunnerCommandVerifierRequest,
   type RunnerCommandVerifierResult,
+  type RunnerVerificationBatchRequest,
+  type RunnerVerificationBatchResult,
   type RunnerWorkspaceFileVerifierRequest,
   type RunnerWorkspaceFileVerifierResult,
   type RunnerHealth
 } from "../shared/runner-contract.js";
 import { redactText } from "../shared/redaction.js";
-import { VERIFIER_REGISTRY_DIGEST } from "../shared/verifier-registry.js";
+import { MAX_COMMAND_VERIFIER_TIMEOUT_MS, VERIFIER_REGISTRY_DIGEST } from "../shared/verifier-registry.js";
 
 export {
   parseRunnerCommandVerifierResult,
+  parseRunnerVerificationBatchResult,
   parseRunnerWorkspaceFileVerifierResult,
   type IsolatedRunnerOperation,
   type RunnerCodexRequest,
   type RunnerCommandVerifierRequest,
   type RunnerCommandVerifierResult,
+  type RunnerVerificationBatchRequest,
+  type RunnerVerificationBatchResult,
   type RunnerWorkspaceFileVerifierRequest,
   type RunnerWorkspaceFileVerifierResult,
   type RunnerHealth
@@ -33,7 +39,6 @@ export const RUNNER_TOKEN_FILE_ENV = "R2STUDIO_RUNNER_TOKEN_FILE";
 export const RUNNER_STARTUP_WAIT_MS_ENV = "R2STUDIO_RUNNER_STARTUP_WAIT_MS";
 
 const RUNNER_TOKEN_MIN_BYTES = 32;
-const HEALTH_CACHE_TTL_MS = 5_000;
 
 export interface RunnerClient {
   assertAvailable(operation: IsolatedRunnerOperation): void;
@@ -42,6 +47,7 @@ export interface RunnerClient {
   runCodex(input: RunnerCodexRequest): Promise<unknown>;
   runCommandVerifier(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult>;
   runWorkspaceFileVerifier(input: RunnerWorkspaceFileVerifierRequest): Promise<RunnerWorkspaceFileVerifierResult>;
+  runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult>;
 }
 
 export class RunnerUnavailableError extends Error {
@@ -88,18 +94,21 @@ export class UnavailableRunnerClient implements RunnerClient {
   public async runWorkspaceFileVerifier(_input: RunnerWorkspaceFileVerifierRequest): Promise<RunnerWorkspaceFileVerifierResult> {
     throw new RunnerUnavailableError("workspace_file_verifier", this.reason);
   }
+
+  public async runVerificationBatch(_input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
+    throw new RunnerUnavailableError("verification_batch", this.reason);
+  }
 }
 
 export type RunnerFetch = typeof fetch;
 
 /**
- * 신뢰된 runner supervisor의 job/health API adapter다. health 응답은 짧게만
- * cache해 capability 철회가 checkout 전 차단으로 빠르게 반영되게 한다.
+ * 신뢰된 runner supervisor의 job/health API adapter다. stager socket readiness는 짧은
+ * 시간에도 바뀔 수 있으므로 Issue별 preflight는 live health를 다시 확인한다.
  */
 export class HttpRunnerClient implements RunnerClient {
   private readonly jobsEndpoint: URL;
   private readonly healthEndpoint: URL;
-  private healthCache: { expiresAt: number; value: RunnerHealth } | undefined;
   private healthInFlight: Promise<RunnerHealth> | undefined;
 
   public constructor(
@@ -122,7 +131,7 @@ export class HttpRunnerClient implements RunnerClient {
   public async preflight(operation: IsolatedRunnerOperation): Promise<void> {
     const health = await this.assertReady(operation);
     if (!health.capabilities.includes(operation)) throw new RunnerUnavailableError(operation, `runner가 ${operation} capability를 광고하지 않습니다.`);
-    if ((operation === "command_verifier" || operation === "workspace_file_verifier") && health.verifierRegistryDigest !== VERIFIER_REGISTRY_DIGEST) {
+    if ((operation === "command_verifier" || operation === "workspace_file_verifier" || operation === "verification_batch") && health.verifierRegistryDigest !== VERIFIER_REGISTRY_DIGEST) {
       throw new RunnerUnavailableError(operation, "runner verifier registry digest가 Worker registry와 일치하지 않습니다.");
     }
   }
@@ -153,17 +162,23 @@ export class HttpRunnerClient implements RunnerClient {
     }
   }
 
+  public async runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
+    // batch는 source-controlled criterion을 순차 실행하므로 단일 command 최대 시간보다
+    // 짧은 client timeout으로 정상 evidence를 끊지 않는다.
+    const result = await this.post("verification_batch", input, Math.max(input.criteria.length * MAX_COMMAND_VERIFIER_TIMEOUT_MS + 10_000, 10_000));
+    try {
+      return parseRunnerVerificationBatchResult(result);
+    } catch (error: unknown) {
+      throw new RunnerUnavailableError("verification_batch", redactText(`runner verification batch 응답 계약 위반: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
   private async getHealth(operation: IsolatedRunnerOperation): Promise<RunnerHealth> {
-    const now = Date.now();
-    if (this.healthCache && this.healthCache.expiresAt > now) return this.healthCache.value;
     if (this.healthInFlight) return this.healthInFlight;
     const request = this.fetchHealth(operation);
     this.healthInFlight = request;
     try {
-      const health = await request;
-      // ready=false는 Compose startup race 동안 즉시 다시 확인해야 하므로 cache하지 않는다.
-      this.healthCache = health.ready ? { value: health, expiresAt: Date.now() + HEALTH_CACHE_TTL_MS } : undefined;
-      return health;
+      return await request;
     } finally {
       this.healthInFlight = undefined;
     }
@@ -214,7 +229,6 @@ export class HttpRunnerClient implements RunnerClient {
       throw new RunnerUnavailableError(operation, redactText(`runner 요청 실패: ${error instanceof Error ? error.message : String(error)}`));
     }
     if (!response.ok) {
-      this.healthCache = undefined;
       throw new RunnerUnavailableError(operation, `runner HTTP ${response.status}`);
     }
     let body: unknown;

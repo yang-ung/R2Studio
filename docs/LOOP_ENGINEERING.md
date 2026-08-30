@@ -53,9 +53,9 @@ Issue는 실행 전에 다음 정보를 가져야 한다.
 
 계약 변경은 실행 중이 아닌 `todo`·`blocked`·`failed` Issue에서 `status_version` CAS를 통과할 때만 새 revision으로 만든다. 기존 snapshot은 덮어쓰지 않는다. scope 경로는 workspace 기준 안전한 상대 경로로 입력 검증하지만, 현재 include/exclude는 prompt와 checkpoint에 전달하는 정책일 뿐 filesystem 또는 네트워크의 OS 수준 경계가 아니다.
 
-Builder checkout은 Runtime 전에 계약 누락·무결성 실패, Agent 허용 도구와의 불일치, 고위험 등급, `web` 도구와 0 외부 action 예산의 조합, `maxExternalActions > 0`, 현재 계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산, Codex·command verifier·workspace file verifier가 필요할 때 runner URL/token과 인증된 health의 `ready`/capability를 검사한다. 하나라도 실패하면 Runtime과 비용 예약 없이 `blocked` checkpoint/activity를 남긴다. 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 실제 승인 record와 외부 action accounting이 없으므로 그러한 계약은 자동 실행할 수 없다.
+Builder checkout은 Runtime 전에 계약 누락·무결성 실패, Agent 허용 도구와의 불일치, 고위험 등급, `web` 도구와 0 외부 action 예산의 조합, `maxExternalActions > 0`, 현재 계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산, Codex 또는 등록 verifier가 필요할 때 runner URL/token과 인증된 health의 `ready`/`codex`·`verification_batch` capability를 검사한다. 하나라도 실패하면 Runtime과 비용 예약 없이 `blocked` checkpoint/activity를 남긴다. 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 실제 승인 record와 외부 action accounting이 없으므로 그러한 계약은 자동 실행할 수 없다.
 
-command criterion은 현재 static `runner-stage`의 포함된 sanitized tree fingerprint와만 실행할 수 있다. 해당 tree를 바꾼 뒤에는 Worker·runner를 멈추고 stage/runner를 강제 재생성한 뒤 Worker를 다시 기동해야 한다. 재stage API나 실행 중 갱신은 없으며 stale fingerprint의 runner `422`는 verifier `error`와 Issue `blocked`로 귀결된다. 따라서 이 local checkpoint를 mutable Builder→verifier 자동 루프의 근거로 쓰지 않는다.
+command criterion은 현재 static `runner-stage`의 포함된 sanitized tree fingerprint와만 실행할 수 있다. persistent stager가 batch 전후 raw source/stage fingerprint를 비교하므로 해당 tree를 바꾼 뒤에는 runner `422`가 verifier `error`와 Issue `blocked`로 귀결된다. control socket health와 runner readiness는 stale inode가 아닌 protocol probe로 판단하고 source hash 요청은 유한 connection/queue와 absolute deadline을 넘기면 `422`로 fail-closed 한다. raw source는 stage publish 중 path 교체가 없는 operator-owned trusted tree여야 하며 concurrent symlink replacement를 완전히 막는 immutable generation/no-follow descriptor traversal은 아직 없다. 변경을 반영하려면 Worker·runner를 멈추고 stage/runner를 강제 재생성한 뒤 Worker를 다시 기동해야 한다. `runner-stage` 자동 재시작과 재stage API·실행 중 갱신은 없으며, 따라서 이 local checkpoint를 mutable Builder→verifier 자동 루프의 근거로 쓰지 않는다.
 
 모호한 “개선한다”, “완벽하게 만든다”를 그대로 종료 조건으로 사용하지 않는다. 예: “API를 개선한다” 대신 “OpenAPI lint 0건, 계약 테스트 통과, 기존 endpoint 호환성 유지”로 쓴다.
 
@@ -203,7 +203,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 
 ## 11. 구현에 필요한 제어 기능
 
-현재 R2Studio에는 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, 실행 계약 revision/digest, 계약별 반복·실패·시간·비용 preflight가 있다. Codex·command verifier·workspace file verifier는 `RunnerClient`를 통해서만 요청하며 endpoint/token 부재 또는 authenticated health의 `ready`/capability 부재는 checkout 전 차단한다. bundled runner는 command/file verifier만 제공하므로 Codex는 정상적으로 blocked된다. Worker는 artifact metadata·realpath·manifest hash를 만들지 않지만 logical reference와 batch 전후 source fingerprint를 계산하기 위해 workspace tree를 streaming read하는 mount는 아직 유지한다. Workspace는 `realpath` containment로 해석하고 HTTP Runtime endpoint는 exact-origin allowlist로 검증한다. lease를 잃은 결과는 상태를 덮어쓰지 않고 `superseded` run으로 보존한다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
+현재 R2Studio에는 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, 실행 계약 revision/digest, 계약별 반복·실패·시간·비용 preflight가 있다. Codex·등록 verifier는 `RunnerClient`를 통해서만 요청하며 endpoint/token 부재 또는 authenticated health의 `ready`/capability 부재는 checkout 전 차단한다. bundled runner는 Worker 경로용 `verification_batch`만 제공하므로 Codex와 legacy direct verifier는 정상적으로 blocked된다. Worker에는 source workspace mount가 없고 logical reference와 runner response binding만 처리한다. Workspace `realpath` containment와 stage fingerprint는 runner가 수행하고 persistent stager는 batch 전후 raw source/stage freshness를 확인하며 HTTP Runtime endpoint는 exact-origin allowlist로 검증한다. lease를 잃은 결과는 상태를 덮어쓰지 않고 `superseded` run으로 보존한다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
 
 - 반복 번호, 오류 fingerprint, progress score, stop reason 저장
 - transient 오류의 exponential backoff와 dead-letter 상태

@@ -42,16 +42,12 @@ services:
       LLM_RUNTIME_URL: ${LLM_RUNTIME_URL:-}
       LLM_RUNTIME_TOKEN: ${LLM_RUNTIME_TOKEN:-}
       R2STUDIO_HTTP_RUNTIME_ORIGINS: ${R2STUDIO_HTTP_RUNTIME_ORIGINS:-[]}
-      R2STUDIO_WORKSPACE_ROOTS_JSON: '${R2STUDIO_WORKSPACE_ROOTS_JSON:-{"agents":"/app/runtime/agents","projects":"/app/runtime/projects"}}'
       R2STUDIO_API_URL: http://api:3001
       R2STUDIO_RUNNER_URL: ${R2STUDIO_RUNNER_URL:-}
       R2STUDIO_RUNNER_TOKEN: ${R2STUDIO_RUNNER_TOKEN:-}
       R2STUDIO_RUNNER_TOKEN_FILE: ${R2STUDIO_RUNNER_TOKEN_FILE:-}
       R2STUDIO_RUNNER_STARTUP_WAIT_MS: ${R2STUDIO_RUNNER_STARTUP_WAIT_MS:-30000}
       WORKER_SHUTDOWN_TIMEOUT_MS: ${WORKER_SHUTDOWN_TIMEOUT_MS:-90000}
-    volumes:
-      - ./runtime/agents:/app/runtime/agents
-      - ${R2STUDIO_PROJECT_WORKSPACE_HOST_PATH:-.}:/app/runtime/projects/default:rw
     networks:
       - default
       - runner_control
@@ -70,11 +66,13 @@ services:
       R2STUDIO_RUNNER_TOKEN: ${R2STUDIO_RUNNER_TOKEN:-}
       R2STUDIO_RUNNER_TOKEN_FILE: ${R2STUDIO_RUNNER_TOKEN_FILE:-}
       R2STUDIO_RUNNER_WORKSPACE_ROOTS_JSON: '{"agents":"/runner-workspaces/agents","projects":"/runner-workspaces/projects"}'
+      R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET: /runner-control/stage-freshness.sock
       R2STUDIO_RUNNER_JOB_ROOT: /app/.runner-jobs
       R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS: ${R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS:-1}
       R2STUDIO_RUNNER_MAX_TIMEOUT_MS: ${R2STUDIO_RUNNER_MAX_TIMEOUT_MS:-120000}
     volumes:
       - runner_workspace_stage:/runner-workspaces:ro
+      - runner_stage_control:/runner-control:ro
     networks:
       - runner_control
     user: "10001:10001"
@@ -91,7 +89,7 @@ services:
     mem_limit: 512m
     cpus: 1.0
     depends_on:
-      runner-stage: { condition: service_completed_successfully }
+      runner-stage: { condition: service_healthy }
   runner-stage:
     profiles: ["runner"]
     build:
@@ -101,10 +99,12 @@ services:
       R2STUDIO_RUNNER_STAGE_AGENT_SOURCE: /source/agents
       R2STUDIO_RUNNER_STAGE_PROJECT_SOURCE: /source/project
       R2STUDIO_RUNNER_STAGE_ROOT: /runner-stage
+      R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET: /runner-control/stage-freshness.sock
     volumes:
       - ./runtime/agents:/source/agents:ro
       - ${R2STUDIO_PROJECT_WORKSPACE_HOST_PATH:-.}:/source/project:ro
       - runner_workspace_stage:/runner-stage
+      - runner_stage_control:/runner-control
     network_mode: "none"
     read_only: true
     tmpfs:
@@ -117,6 +117,17 @@ services:
     pids_limit: 64
     mem_limit: 256m
     cpus: 0.5
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          node -e 'const socket=require("node:net").connect("/runner-control/stage-freshness.sock"); let received=""; const timer=setTimeout(()=>finish(1),1000); const finish=(code)=>{clearTimeout(timer);socket.destroy();process.exit(code);}; socket.once("connect",()=>socket.write("{\"version\":1,\"operation\":\"probe\"}\n")); socket.on("data",(chunk)=>{received+=chunk;}); socket.once("end",()=>finish(received.trim()==="{\"ok\":true,\"ready\":true}"?0:1)); socket.once("error",()=>finish(1));'
+      interval: 2s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+    # static stage는 operator가 명시적으로 재publish한다. crash restart가 live runner 옆에서
+    # in-place stage를 교체하지 않도록 자동 재시작을 금지한다.
     restart: "no"
   web:
     build:
@@ -130,6 +141,7 @@ services:
 volumes:
   postgres_data:
   runner_workspace_stage:
+  runner_stage_control:
 
 networks:
   runner_control:

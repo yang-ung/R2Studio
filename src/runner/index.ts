@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { createRunnerApp } from "./app.js";
 import { FixedCommandVerifierExecutor } from "./verifier-executor.js";
+import { FixedVerificationBatchExecutor } from "./verification-batch-executor.js";
 import { FixedWorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
+import { assertStageFreshnessServerReady, UnixSocketStageFreshnessValidator } from "./stage-freshness.js";
 import { parseWorkspaceRoots } from "../worker/workspace-policy.js";
 import { redactText } from "../shared/redaction.js";
 import { MAX_COMMAND_VERIFIER_TIMEOUT_MS } from "../shared/verifier-registry.js";
@@ -15,6 +17,7 @@ const RUNNER_TOKEN_FILE_ENV = "R2STUDIO_RUNNER_TOKEN_FILE";
 const RUNNER_MAX_CONCURRENT_JOBS_ENV = "R2STUDIO_RUNNER_MAX_CONCURRENT_JOBS";
 const RUNNER_MAX_TIMEOUT_MS_ENV = "R2STUDIO_RUNNER_MAX_TIMEOUT_MS";
 const RUNNER_DEPENDENCY_LOCK_DIGEST_FILE = ".runner-package-lock.sha256";
+const RUNNER_STAGE_FRESHNESS_SOCKET_ENV = "R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET";
 
 async function main(): Promise<void> {
   const token = loadToken(process.env);
@@ -28,9 +31,25 @@ async function main(): Promise<void> {
   const maxTimeoutMs = parseBoundedInteger(process.env[RUNNER_MAX_TIMEOUT_MS_ENV], MAX_COMMAND_VERIFIER_TIMEOUT_MS, RUNNER_MAX_TIMEOUT_MS_ENV, MAX_COMMAND_VERIFIER_TIMEOUT_MS, 10 * 60 * 1_000);
   const port = parseBoundedInteger(process.env[RUNNER_PORT_ENV], 3_002, RUNNER_PORT_ENV, 1, 65_535);
   const dependencyLockDigest = loadDependencyLockDigest();
+  const stageFreshnessSocket = process.env[RUNNER_STAGE_FRESHNESS_SOCKET_ENV]?.trim();
+  if (!stageFreshnessSocket || !isAbsolute(stageFreshnessSocket)) throw new Error(`${RUNNER_STAGE_FRESHNESS_SOCKET_ENV}은 절대 경로여야 합니다.`);
   const executor = new FixedCommandVerifierExecutor({ workspaceRoots, jobRoot, maxConcurrentJobs, maxTimeoutMs, dependencyLockDigest });
   const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots });
-  const app = createRunnerApp({ token, executor, workspaceFileVerifierExecutor, maxConcurrentJobs, maxTimeoutMs });
+  const stageFreshnessValidator = new UnixSocketStageFreshnessValidator({ socketPath: stageFreshnessSocket });
+  const verificationBatchExecutor = new FixedVerificationBatchExecutor({ workspaceRoots, commandVerifierExecutor: executor, workspaceFileVerifierExecutor, stageFreshnessValidator });
+  const app = createRunnerApp({
+    token,
+    executor,
+    workspaceFileVerifierExecutor,
+    verificationBatchExecutor,
+    enableLegacyVerifierOperations: false,
+    readinessProbe: async () => {
+      await assertStageFreshnessServerReady(stageFreshnessSocket);
+      return true;
+    },
+    maxConcurrentJobs,
+    maxTimeoutMs
+  });
   const server = app.listen(port, "0.0.0.0", () => {
     console.info(`trusted verifier runner가 ${port} 포트에서 준비되었습니다.`);
   });

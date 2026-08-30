@@ -1,7 +1,7 @@
 import { z } from "zod";
-import { artifactManifestEntrySchema } from "./verifier-artifact.js";
+import { artifactManifestEntrySchema, relativeArtifactPathSchema } from "./verifier-artifact.js";
 
-export const isolatedRunnerOperations = ["codex", "command_verifier", "workspace_file_verifier"] as const;
+export const isolatedRunnerOperations = ["codex", "command_verifier", "workspace_file_verifier", "verification_batch"] as const;
 export type IsolatedRunnerOperation = (typeof isolatedRunnerOperations)[number];
 
 export interface RunnerWorkspaceReference {
@@ -38,6 +38,48 @@ export interface RunnerWorkspaceFileVerifierRequest {
   workspaceFingerprint: string;
   workspace: RunnerWorkspaceReference;
 }
+
+const commandVerifierKeys = ["npm.typecheck.v1", "npm.test.v1", "npm.build.v1"] as const;
+const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
+const criterionIdSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
+const workspaceReferenceSchema = z.object({
+  rootKey: z.string().min(1).max(64),
+  relativePath: z.string().min(1).max(500)
+}).strict();
+const verificationBatchRequestIdSchema = z.string().uuid();
+const commandVerificationBatchCriterionSchema = z.object({
+  criterionId: criterionIdSchema,
+  verifierKey: z.enum(commandVerifierKeys),
+  verifierDefinitionDigest: sha256Schema
+}).strict();
+
+const workspaceFileVerificationBatchCriterionSchema = z.object({
+  criterionId: criterionIdSchema,
+  verifierKey: z.literal("workspace.file.v1"),
+  verifierDefinitionDigest: sha256Schema,
+  artifactPath: relativeArtifactPathSchema
+}).strict();
+
+export const runnerVerificationBatchCriterionSchema = z.discriminatedUnion("verifierKey", [
+  commandVerificationBatchCriterionSchema,
+  workspaceFileVerificationBatchCriterionSchema
+]);
+
+export type RunnerVerificationBatchCriterion = z.infer<typeof runnerVerificationBatchCriterionSchema>;
+
+export const runnerVerificationBatchRequestSchema = z.object({
+  requestId: verificationBatchRequestIdSchema,
+  criteriaContractDigest: sha256Schema,
+  workspace: workspaceReferenceSchema,
+  criteria: z.array(runnerVerificationBatchCriterionSchema).min(1).max(30)
+}).strict().superRefine((value, context) => {
+  const ids = value.criteria.map((criterion) => criterion.criterionId);
+  if (new Set(ids).size !== ids.length) {
+    context.addIssue({ code: "custom", path: ["criteria"], message: "verification batch criterionId는 중복될 수 없습니다." });
+  }
+});
+
+export type RunnerVerificationBatchRequest = z.infer<typeof runnerVerificationBatchRequestSchema>;
 
 export type RunnerCommandVerifierOutcome = "pass" | "fail" | "timeout" | "error";
 
@@ -78,6 +120,65 @@ export type RunnerWorkspaceFileVerifierResult = z.infer<typeof runnerWorkspaceFi
 
 export function parseRunnerWorkspaceFileVerifierResult(value: unknown): RunnerWorkspaceFileVerifierResult {
   return runnerWorkspaceFileVerifierResultSchema.parse(value);
+}
+
+const verificationBatchResultBaseSchema = z.object({
+  criterionId: criterionIdSchema,
+  verifierDefinitionDigest: sha256Schema,
+  durationMs: z.number().int().nonnegative().max(10 * 60 * 1_000),
+  stdoutSha256: sha256Schema,
+  stderrSha256: sha256Schema,
+  outputExcerpt: z.string().max(4_096)
+}).strict();
+
+const commandVerificationBatchResultSchema = z.discriminatedUnion("outcome", [
+  verificationBatchResultBaseSchema.extend({ verifierKey: z.enum(commandVerifierKeys), outcome: z.literal("pass"), exitCode: z.literal(0), artifact: z.null() }),
+  verificationBatchResultBaseSchema.extend({ verifierKey: z.enum(commandVerifierKeys), outcome: z.literal("fail"), exitCode: z.number().int().refine((code) => code !== 0, "fail 결과의 exitCode는 0이 아니어야 합니다."), artifact: z.null() }),
+  verificationBatchResultBaseSchema.extend({ verifierKey: z.enum(commandVerifierKeys), outcome: z.literal("timeout"), exitCode: z.null(), artifact: z.null() }),
+  verificationBatchResultBaseSchema.extend({ verifierKey: z.enum(commandVerifierKeys), outcome: z.literal("error"), exitCode: z.null(), artifact: z.null() })
+]);
+
+const workspaceFileVerificationBatchResultSchema = z.discriminatedUnion("outcome", [
+  verificationBatchResultBaseSchema.extend({ verifierKey: z.literal("workspace.file.v1"), outcome: z.literal("pass"), exitCode: z.literal(0), artifact: artifactManifestEntrySchema }),
+  verificationBatchResultBaseSchema.extend({ verifierKey: z.literal("workspace.file.v1"), outcome: z.literal("fail"), exitCode: z.number().int().refine((code) => code !== 0, "fail 결과의 exitCode는 0이 아니어야 합니다."), artifact: z.null() }),
+  verificationBatchResultBaseSchema.extend({ verifierKey: z.literal("workspace.file.v1"), outcome: z.literal("error"), exitCode: z.null(), artifact: z.null() })
+]);
+
+export const runnerVerificationBatchCriterionResultSchema = z.union([
+  commandVerificationBatchResultSchema,
+  workspaceFileVerificationBatchResultSchema
+]);
+
+export type RunnerVerificationBatchCriterionResult = z.infer<typeof runnerVerificationBatchCriterionResultSchema>;
+
+export const runnerVerificationBatchResultSchema = z.object({
+  requestId: verificationBatchRequestIdSchema,
+  registryDigest: sha256Schema,
+  criteriaContractDigest: sha256Schema,
+  workspaceFingerprint: sha256Schema,
+  environmentFingerprint: z.object({
+    runner: z.string().min(1).max(120),
+    node: z.string().min(1).max(120),
+    platform: z.string().min(1).max(120),
+    arch: z.string().min(1).max(120),
+    registryDigest: sha256Schema
+  }).strict(),
+  artifactManifest: z.array(artifactManifestEntrySchema).max(30),
+  artifactManifestSha256: sha256Schema,
+  startedAt: z.string().datetime({ offset: true }),
+  finishedAt: z.string().datetime({ offset: true }),
+  results: z.array(runnerVerificationBatchCriterionResultSchema).min(1).max(30)
+}).strict().superRefine((value, context) => {
+  const ids = value.results.map((result) => result.criterionId);
+  if (new Set(ids).size !== ids.length) {
+    context.addIssue({ code: "custom", path: ["results"], message: "verification batch 결과 criterionId는 중복될 수 없습니다." });
+  }
+});
+
+export type RunnerVerificationBatchResult = z.infer<typeof runnerVerificationBatchResultSchema>;
+
+export function parseRunnerVerificationBatchResult(value: unknown): RunnerVerificationBatchResult {
+  return runnerVerificationBatchResultSchema.parse(value);
 }
 
 const runnerCapabilitiesSchema = z.array(z.enum(isolatedRunnerOperations)).max(isolatedRunnerOperations.length).refine(

@@ -8,10 +8,13 @@ import test from "node:test";
 import type express from "express";
 import { createRunnerApp } from "../src/runner/app.js";
 import { FixedCommandVerifierExecutor, type CommandVerifierExecutor } from "../src/runner/verifier-executor.js";
+import { FixedVerificationBatchExecutor } from "../src/runner/verification-batch-executor.js";
 import { FixedWorkspaceFileVerifierExecutor } from "../src/runner/workspace-file-executor.js";
+import { RunnerRequestError } from "../src/runner/contracts.js";
+import type { StageFreshnessValidator } from "../src/runner/stage-freshness.js";
 import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 import { VERIFIER_REGISTRY_DIGEST, verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
-import type { RunnerCommandVerifierRequest, RunnerCommandVerifierResult, RunnerWorkspaceFileVerifierRequest, RunnerWorkspaceFileVerifierResult } from "../src/shared/runner-contract.js";
+import type { RunnerCommandVerifierRequest, RunnerCommandVerifierResult, RunnerVerificationBatchRequest, RunnerVerificationBatchResult, RunnerWorkspaceFileVerifierRequest, RunnerWorkspaceFileVerifierResult } from "../src/shared/runner-contract.js";
 
 const token = "0123456789abcdef0123456789abcdef";
 const emptyHash = createHash("sha256").update("").digest("hex");
@@ -22,6 +25,18 @@ class RecordingExecutor implements CommandVerifierExecutor {
   public async execute(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult> {
     this.requests.push(input);
     return { outcome: "pass", exitCode: 0, durationMs: 1, stdoutSha256: emptyHash, stderrSha256: emptyHash, outputExcerpt: "verified" };
+  }
+}
+
+class RecordingStageFreshnessValidator implements StageFreshnessValidator {
+  public readonly requests: Array<{ rootKey: string; relativePath: string; fingerprint: string }> = [];
+  public rejectOnCall: number | undefined;
+
+  public async assertFresh(workspace: { rootKey: string; relativePath: string }, expectedStageFingerprint: string): Promise<void> {
+    this.requests.push({ ...workspace, fingerprint: expectedStageFingerprint });
+    if (this.rejectOnCall === this.requests.length) {
+      throw new RunnerRequestError(422, "published runner stage가 현재 trusted source와 일치하지 않습니다.");
+    }
   }
 }
 
@@ -67,6 +82,30 @@ test("runner는 bearer 인증과 strict request 계약을 child 실행 전에 �
       result: { outcome: "pass", exitCode: 0, durationMs: 1, stdoutSha256: emptyHash, stderrSha256: emptyHash, outputExcerpt: "verified" }
     });
     assert.equal(executor.requests.length, 1);
+  } finally {
+    await runner.close();
+  }
+});
+
+test("runner health는 trusted stager probe가 실패하면 capability를 광고하지 않는다", async () => {
+  const executor = new RecordingExecutor();
+  const runner = await startRunner(createRunnerApp({
+    token,
+    executor,
+    readinessProbe: async () => false,
+    maxConcurrentJobs: 1,
+    maxTimeoutMs: 120_000
+  }));
+  try {
+    const health = await fetch(`${runner.baseUrl}/v1/health`, { headers: authorizationHeaders() });
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), {
+      version: 1,
+      ready: false,
+      capabilities: [],
+      verifierRegistryDigest: VERIFIER_REGISTRY_DIGEST,
+      limits: { maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }
+    });
   } finally {
     await runner.close();
   }
@@ -140,6 +179,126 @@ test("runner는 staged workspace에서 workspace.file artifact를 만들고 raw 
     assert.equal(missingBody.result.outcome, "fail");
     assert.equal(missingBody.result.exitCode, 1);
     assert.equal(missingBody.result.artifact, null);
+  } finally {
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runner verification batch는 하나의 stage fingerprint로 command·artifact evidence를 묶고 strict 계약을 강제한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-batch-service-"));
+  const workspaceRoot = join(root, "workspaces");
+  const workspace = join(workspaceRoot, "project");
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, "report.md"), "verified batch artifact", "utf8");
+  const commandExecutor = new RecordingExecutor();
+  const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: { projects: workspaceRoot } });
+  const stageFreshnessValidator = new RecordingStageFreshnessValidator();
+  const verificationBatchExecutor = new FixedVerificationBatchExecutor({
+    workspaceRoots: { projects: workspaceRoot },
+    commandVerifierExecutor: commandExecutor,
+    workspaceFileVerifierExecutor,
+    stageFreshnessValidator
+  });
+  const runner = await startRunner(createRunnerApp({ token, executor: commandExecutor, workspaceFileVerifierExecutor, verificationBatchExecutor, enableLegacyVerifierOperations: false, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }));
+  try {
+    const health = await fetch(`${runner.baseUrl}/v1/health`, { headers: authorizationHeaders() });
+    const healthBody = await health.json() as { capabilities: string[] };
+    assert.equal(health.status, 200);
+    assert.deepEqual(healthBody.capabilities, ["verification_batch"]);
+
+    const legacyDirect = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(commandRequest({ workspaceFingerprint: await fingerprintVerifierWorkspace(workspace) }))
+    });
+    assert.equal(legacyDirect.status, 409);
+    assert.equal(commandExecutor.requests.length, 0);
+
+    const response = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest())
+    });
+    const body = await response.json() as { result: RunnerVerificationBatchResult };
+    assert.equal(response.status, 200);
+    assert.match(body.result.workspaceFingerprint, /^[a-f0-9]{64}$/);
+    assert.equal(body.result.registryDigest, VERIFIER_REGISTRY_DIGEST);
+    assert.equal(body.result.results.length, 2);
+    assert.equal(body.result.results[0]?.outcome, "pass");
+    assert.equal(body.result.results[1]?.artifact?.relativePath, "report.md");
+    assert.equal(body.result.artifactManifest.length, 1);
+    assert.equal(commandExecutor.requests.length, 1);
+    assert.equal(commandExecutor.requests[0]?.workspaceFingerprint, body.result.workspaceFingerprint);
+    assert.equal(stageFreshnessValidator.requests.length, 2);
+    assert.equal(stageFreshnessValidator.requests[0]?.fingerprint, body.result.workspaceFingerprint);
+    assert.equal(stageFreshnessValidator.requests[1]?.fingerprint, body.result.workspaceFingerprint);
+    assert.equal(JSON.stringify(body).includes(workspace), false);
+
+    const rawPath = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify({ ...verificationBatchRequest(), payload: { ...verificationBatchRequest().payload, workspaceFingerprint: "0".repeat(64) } })
+    });
+    assert.equal(rawPath.status, 400);
+    assert.equal(commandExecutor.requests.length, 1);
+
+    const duplicateCriterion = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify({ ...verificationBatchRequest(), payload: { ...verificationBatchRequest().payload, criteria: [verificationBatchRequest().payload.criteria[0], { ...verificationBatchRequest().payload.criteria[0], verifierKey: "workspace.file.v1", artifactPath: "report.md" }] } })
+    });
+    assert.equal(duplicateCriterion.status, 400);
+    assert.equal(commandExecutor.requests.length, 1);
+
+    const definitionMismatch = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest({ criteria: [{ criterionId: "typecheck", verifierKey: "npm.typecheck.v1", verifierDefinitionDigest: "f".repeat(64) }] }))
+    });
+    assert.equal(definitionMismatch.status, 422);
+    assert.equal(commandExecutor.requests.length, 1);
+  } finally {
+    await runner.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runner verification batch는 trusted stager freshness가 없거나 batch 중 source가 바뀌면 PASS를 반환하지 않는다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-batch-stale-"));
+  const workspaceRoot = join(root, "workspaces");
+  const workspace = join(workspaceRoot, "project");
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, "report.md"), "verified batch artifact", "utf8");
+  const commandExecutor = new RecordingExecutor();
+  const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: { projects: workspaceRoot } });
+  const stageFreshnessValidator = new RecordingStageFreshnessValidator();
+  const verificationBatchExecutor = new FixedVerificationBatchExecutor({
+    workspaceRoots: { projects: workspaceRoot },
+    commandVerifierExecutor: commandExecutor,
+    workspaceFileVerifierExecutor,
+    stageFreshnessValidator
+  });
+  const runner = await startRunner(createRunnerApp({ token, executor: commandExecutor, workspaceFileVerifierExecutor, verificationBatchExecutor, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }));
+  try {
+    stageFreshnessValidator.rejectOnCall = 1;
+    const staleBefore = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest())
+    });
+    assert.equal(staleBefore.status, 422);
+    assert.equal(commandExecutor.requests.length, 0);
+
+    stageFreshnessValidator.rejectOnCall = 3;
+    const staleAfter = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest())
+    });
+    assert.equal(staleAfter.status, 422);
+    assert.equal(commandExecutor.requests.length, 1);
+    assert.equal(stageFreshnessValidator.requests.length, 3);
   } finally {
     await runner.close();
     await rm(root, { recursive: true, force: true });
@@ -307,6 +466,23 @@ function workspaceFileRequest(overrides: Partial<RunnerWorkspaceFileVerifierRequ
       artifactPath: "report.md",
       workspaceFingerprint: "0".repeat(64),
       workspace: { rootKey: "projects", relativePath: "project" },
+      ...overrides
+    }
+  };
+}
+
+function verificationBatchRequest(overrides: Partial<RunnerVerificationBatchRequest> = {}): { version: 1; operation: "verification_batch"; payload: RunnerVerificationBatchRequest } {
+  return {
+    version: 1,
+    operation: "verification_batch",
+    payload: {
+      requestId: "00000000-0000-4000-8000-000000000001",
+      criteriaContractDigest: "a".repeat(64),
+      workspace: { rootKey: "projects", relativePath: "project" },
+      criteria: [
+        { criterionId: "typecheck", verifierKey: "npm.typecheck.v1", verifierDefinitionDigest: verifierDefinitionDigest("npm.typecheck.v1")! },
+        { criterionId: "report", verifierKey: "workspace.file.v1", verifierDefinitionDigest: verifierDefinitionDigest("workspace.file.v1")!, artifactPath: "report.md" }
+      ],
       ...overrides
     }
   };

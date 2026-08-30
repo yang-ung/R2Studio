@@ -5,9 +5,9 @@ import { loadIssueCriteria, persistVerificationBatch } from "../server/issue-ver
 import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
 import { compilePrompt, selectWiki, type CheckpointContext, type WikiContext } from "./prompt.js";
 import { createRunnerClientFromEnvironment, type IsolatedRunnerOperation, type RunnerClient } from "./runner-client.js";
-import { ensureRuntimeWorkspace, resolveRuntimeWorkspace, runtimeResultSchema, selectRuntime, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
+import { runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
 import { VERIFIER_REGISTRY_DIGEST, evaluateVerificationBatch, getVerifierDefinition, isCompletePassingBatch, type IssueCriterionContract } from "./verifiers.js";
-import { WorkspacePolicyError, type ResolvedWorkspaceReference } from "./workspace-policy.js";
+import { validateWorkspaceReference, WorkspacePolicyError } from "./workspace-policy.js";
 import { redactText, redactValue } from "../shared/redaction.js";
 
 const VERIFIER_MAX_SECONDS = 120;
@@ -176,8 +176,7 @@ export class CompanyWorker {
     }
     let executionAgent: AgentRow;
     try {
-      const workspace = await ensureRuntimeWorkspace(agent);
-      executionAgent = { ...agent, workspacePath: workspace.path, workspaceRootKey: workspace.rootKey, workspaceRelativePath: workspace.relativePath };
+      executionAgent = this.logicalExecutionAgent(agent);
     } catch (error: unknown) {
       await this.blockTaskForWorkspacePolicy(agent, task, error);
       return;
@@ -226,7 +225,7 @@ export class CompanyWorker {
       const requestedStatus = result.taskPatch?.status;
       const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
       const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
-      const workspace = canEvaluate ? await resolveRuntimeWorkspace(executionAgent) : null;
+      const workspace = canEvaluate ? this.logicalWorkspaceReference(executionAgent) : null;
       const verificationBatch = canEvaluate ? await evaluateVerificationBatch({ criteria, workspace, runnerClient: this.runnerClient }) : undefined;
       const evidenceComplete = Boolean(verificationBatch && isCompletePassingBatch(criteria, verificationBatch, verificationBatch.results));
 
@@ -294,7 +293,7 @@ export class CompanyWorker {
   private async verifyIssueForReview(agent: AgentRow, claim: ReviewExecutionClaim): Promise<void> {
     const { issue, criteria, contract, runId, executionAgent } = claim;
     try {
-      const batch = await evaluateVerificationBatch({ criteria, workspace: await resolveRuntimeWorkspace(executionAgent), runnerClient: this.runnerClient });
+      const batch = await evaluateVerificationBatch({ criteria, workspace: this.logicalWorkspaceReference(executionAgent), runnerClient: this.runnerClient });
       const evidenceComplete = isCompletePassingBatch(criteria, batch, batch.results);
       await withTransaction(this.pool, async (client) => {
         await this.assertIssueLease(client, claim);
@@ -363,14 +362,18 @@ export class CompanyWorker {
           return { kind: "blocked", issueId: issue.id };
         }
         const effectiveAgent: AgentRow = { ...agent, allowedTools: policy.allowedTools, maxRuntimeSeconds: policy.maxRuntimeSeconds, maxMonthlyCents: policy.maxMonthlyCents, monthlySpendCents: policy.monthlySpendCents, estimatedRunCents: policy.estimatedRunCents };
-        let approvedWorkspace: ResolvedWorkspaceReference;
+        let executionAgent: AgentRow;
         try {
-          approvedWorkspace = await ensureRuntimeWorkspace(this.issueWorkspaceAgent(issue, effectiveAgent));
+          const workspaceAgent = this.issueWorkspaceAgent(issue, effectiveAgent);
+          executionAgent = this.logicalExecutionAgent({
+            ...workspaceAgent,
+            allowedTools: [...contract.contract.allowedTools],
+            maxRuntimeSeconds: Math.min(policy.maxRuntimeSeconds, contract.contract.budget.maxRuntimeSeconds)
+          });
         } catch (error: unknown) {
           await this.recordPreflightBlock(client, agent, issue, contract, this.workspacePolicyBlocker(error));
           return { kind: "blocked", issueId: issue.id };
         }
-        const executionAgent: AgentRow = { ...effectiveAgent, workspacePath: approvedWorkspace.path, workspaceRootKey: approvedWorkspace.rootKey, workspaceRelativePath: approvedWorkspace.relativePath, allowedTools: [...contract.contract.allowedTools], maxRuntimeSeconds: Math.min(policy.maxRuntimeSeconds, contract.contract.budget.maxRuntimeSeconds) };
         const leaseSeconds = this.issueLeaseSeconds(executionAgent.maxRuntimeSeconds, criteria.length);
         const started = await client.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, issue_id, status, execution_contract_revision, execution_contract_sha256) VALUES ($1, $2, $3, 'started', $4, $5) RETURNING id", [COMPANY_ID, agent.id, issue.id, contract.revision, contract.digest]);
         const runId = started.rows[0]?.id;
@@ -445,14 +448,13 @@ export class CompanyWorker {
           await this.recordPreflightBlock(client, agent, issue, contract, runnerBlocker);
           return { kind: "blocked", issueId: issue.id };
         }
-        let approvedWorkspace: ResolvedWorkspaceReference;
+        let executionAgent: AgentRow;
         try {
-          approvedWorkspace = await resolveRuntimeWorkspace(this.issueWorkspaceAgent(issue, agent));
+          executionAgent = this.logicalExecutionAgent(this.issueWorkspaceAgent(issue, agent));
         } catch (error: unknown) {
           await this.recordPreflightBlock(client, agent, issue, contract, this.workspacePolicyBlocker(error));
           return { kind: "blocked", issueId: issue.id };
         }
-        const executionAgent: AgentRow = { ...agent, workspacePath: approvedWorkspace.path, workspaceRootKey: approvedWorkspace.rootKey, workspaceRelativePath: approvedWorkspace.relativePath };
         const leaseSeconds = this.issueLeaseSeconds(0, criteria.length);
         const started = await client.query<{ id: string }>("INSERT INTO heartbeat_runs (company_id, agent_id, issue_id, status, execution_contract_revision, execution_contract_sha256) VALUES ($1, $2, $3, 'started', $4, $5) RETURNING id", [COMPANY_ID, agent.id, issue.id, contract.revision, contract.digest]);
         const runId = started.rows[0]?.id;
@@ -545,22 +547,17 @@ export class CompanyWorker {
   ): Promise<CheckoutBlocker | undefined> {
     const operations = new Set<IsolatedRunnerOperation>();
     if (requireCodexRunner && agent.runtimeType === "codex_cli") operations.add("codex");
-    if (criteria.some((criterion) => criterion.verifierKey !== null && getVerifierDefinition(criterion.verifierKey)?.kind === "command")) {
-      operations.add("command_verifier");
-    }
-    if (criteria.some((criterion) => criterion.verifierKey !== null && getVerifierDefinition(criterion.verifierKey)?.kind === "workspace_file")) {
-      operations.add("workspace_file_verifier");
-    }
+    if (criteria.some((criterion) => criterion.verifierKey !== null && getVerifierDefinition(criterion.verifierKey) !== undefined)) operations.add("verification_batch");
     for (const operation of operations) {
       try {
         await this.runnerClient.preflight(operation);
       } catch (error: unknown) {
         const detail = redactText(error instanceof Error ? error.message : String(error));
-        const operationLabel = operation === "codex" ? "Codex 실행" : operation === "command_verifier" ? "command verifier 실행" : "workspace file verifier 실행";
+        const operationLabel = operation === "codex" ? "Codex 실행" : operation === "verification_batch" ? "verification batch 실행" : operation === "command_verifier" ? "command verifier 실행" : "workspace file verifier 실행";
         return {
           code: "isolated_runner_unavailable",
           message: `${operationLabel}은 Worker 내부에서 직접 실행할 수 없고, 격리 runner가 준비되지 않았습니다: ${detail}`,
-          nextAction: `${operation === "codex" ? "Codex" : operation === "command_verifier" ? "command verifier" : "workspace file verifier"} capability를 허용한 trusted runner의 R2STUDIO_RUNNER_URL과 R2STUDIO_RUNNER_TOKEN을 설정한 뒤 Issue를 todo로 재개하십시오.`
+          nextAction: `${operation === "codex" ? "Codex" : operation === "verification_batch" ? "verification batch" : operation === "command_verifier" ? "command verifier" : "workspace file verifier"} capability를 허용한 trusted runner의 R2STUDIO_RUNNER_URL과 R2STUDIO_RUNNER_TOKEN을 설정한 뒤 Issue를 todo로 재개하십시오.`
         };
       }
     }
@@ -720,6 +717,19 @@ export class CompanyWorker {
       workspaceRootKey: issue.assigneeWorkspaceRootKey ?? fallbackAgent.workspaceRootKey ?? null,
       workspaceRelativePath: issue.assigneeWorkspaceRelativePath ?? fallbackAgent.workspaceRelativePath ?? null
     };
+  }
+
+  /**
+   * Worker는 logical reference 형식만 확인하고 raw filesystem을 resolve하지 않는다.
+   * 실제 root 존재·realpath containment는 trusted runner가 stage에서 판정한다.
+   */
+  private logicalExecutionAgent(agent: AgentRow): AgentRow {
+    const workspace = this.logicalWorkspaceReference(agent);
+    return { ...agent, workspacePath: null, workspaceRootKey: workspace.rootKey, workspaceRelativePath: workspace.relativePath };
+  }
+
+  private logicalWorkspaceReference(agent: Pick<RuntimeAgent, "slug" | "workspacePath" | "workspaceRootKey" | "workspaceRelativePath">): { rootKey: string; relativePath: string } {
+    return validateWorkspaceReference(workspaceReferenceForAgent(agent));
   }
 
   private workspacePolicyBlocker(error: unknown): CheckoutBlocker {

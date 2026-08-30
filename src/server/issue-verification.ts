@@ -28,6 +28,7 @@ interface VerificationRunRow {
   registryDigest: string;
   contractDigest: string;
   artifactManifest: VerificationBatch["artifactManifest"];
+  artifactManifestSha256: string;
 }
 
 interface VerificationResultRow {
@@ -150,7 +151,7 @@ export async function hasCurrentPassingVerificationBatch(client: Queryable, issu
   const criteria = await loadIssueCriteria(client, issueId, criteriaRevision);
   if (criteria.length === 0) return false;
   const batch = await client.query<VerificationRunRow>(
-    `SELECT id, outcome, registry_fingerprint_sha256 AS "registryDigest", criteria_fingerprint_sha256 AS "contractDigest", artifact_manifest AS "artifactManifest"
+    `SELECT id, outcome, registry_fingerprint_sha256 AS "registryDigest", criteria_fingerprint_sha256 AS "contractDigest", artifact_manifest AS "artifactManifest", artifact_manifest_sha256 AS "artifactManifestSha256"
      FROM issue_verification_runs
      WHERE issue_id = $1 AND criteria_revision = $2 AND source = $3 AND issue_status_version = $4
        AND execution_contract_revision = $5 AND execution_contract_sha256 = $6
@@ -176,7 +177,7 @@ export async function hasCurrentPassingVerificationBatch(client: Queryable, issu
      ORDER BY criterion_id`,
     [run.id]
   );
-  return isCompletePassingBatch(criteria, { outcome: run.outcome, registryDigest: run.registryDigest, contractDigest: run.contractDigest, artifactManifest: run.artifactManifest }, result.rows);
+  return isCompletePassingBatch(criteria, { outcome: run.outcome, registryDigest: run.registryDigest, contractDigest: run.contractDigest, artifactManifest: run.artifactManifest, artifactManifestSha256: run.artifactManifestSha256 }, result.rows);
 }
 
 export function criteriaDescriptions(criteria: readonly IssueCriterionContract[]): string[] {

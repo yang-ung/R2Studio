@@ -1,11 +1,9 @@
-import { createHash } from "node:crypto";
-import { arch, platform, release } from "node:os";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { createRunnerClientFromEnvironment, parseRunnerCommandVerifierResult, parseRunnerWorkspaceFileVerifierResult, type RunnerClient } from "./runner-client.js";
-import type { ResolvedWorkspaceReference } from "./workspace-policy.js";
+import { createRunnerClientFromEnvironment, parseRunnerVerificationBatchResult, type RunnerClient } from "./runner-client.js";
 import { redactText } from "../shared/redaction.js";
 import { relativeArtifactPathSchema, type ArtifactManifestEntry as SharedArtifactManifestEntry } from "../shared/verifier-artifact.js";
-import { fingerprintVerifierWorkspace } from "../shared/verifier-workspace.js";
+import type { RunnerVerificationBatchCriterion, RunnerVerificationBatchCriterionResult, RunnerWorkspaceReference } from "../shared/runner-contract.js";
 import {
   VERIFIER_REGISTRY_DIGEST,
   getVerifierDefinition,
@@ -108,59 +106,91 @@ export function criteriaContractDigest(criteria: readonly IssueCriterionContract
   return sha256(stableJson(criteria.map((criterion) => ({ id: criterion.id, position: criterion.position, description: criterion.description, verifierKey: criterion.verifierKey, verifierConfig: criterion.verifierConfig, legacy: criterion.legacy }))));
 }
 
-export async function evaluateVerificationBatch(input: { criteria: readonly IssueCriterionContract[]; workspace: ResolvedWorkspaceReference | null; runnerClient?: RunnerClient }): Promise<VerificationBatch> {
-  const startedAt = new Date();
+/**
+ * verification batch의 source 접근·fingerprint·artifact capture는 Runner만 한다.
+ * Worker는 source-controlled criterion 계약과 Runner 응답의 상호 결속만 검증한다.
+ */
+export async function evaluateVerificationBatch(input: { criteria: readonly IssueCriterionContract[]; workspace: RunnerWorkspaceReference | null; runnerClient?: RunnerClient }): Promise<VerificationBatch> {
+  const localStartedAt = new Date();
+  const startedAtMs = localStartedAt.getTime();
   const contractDigest = criteriaContractDigest(input.criteria);
-  const requiresRunnerWorkspaceFingerprint = input.criteria.some((criterion) => criterion.verifierKey !== null && getVerifierDefinition(criterion.verifierKey) !== undefined);
-  let workspaceFingerprint: string;
-  let workspaceFingerprintError: string | undefined;
-  if (input.workspace) {
-    if (requiresRunnerWorkspaceFingerprint) {
-      try {
-        workspaceFingerprint = await fingerprintVerifierWorkspace(input.workspace.path);
-      } catch (error: unknown) {
-        workspaceFingerprint = sha256("unavailable:workspace-fingerprint");
-        workspaceFingerprintError = redactText(error instanceof Error ? error.message : String(error));
-      }
-    } else {
-      workspaceFingerprint = sha256(input.workspace.path);
-    }
-  } else {
-    workspaceFingerprint = sha256("unavailable:workspace");
-  }
-  const environmentFingerprint = { node: process.version, platform: platform(), arch: arch(), kernel: release(), registryDigest: VERIFIER_REGISTRY_DIGEST };
-  const results: VerificationResult[] = [];
   const runnerClient = input.runnerClient ?? createRunnerClientFromEnvironment();
+  // test/runtime callers가 확장된 workspace 객체를 넘겨도 root/path 같은 raw metadata가
+  // runner transport에 섞이지 않게 계약 필드만 새 DTO로 축소한다.
+  const workspace = input.workspace ? { rootKey: input.workspace.rootKey, relativePath: input.workspace.relativePath } : null;
+  const resultsByCriterionId = new Map<string, VerificationResult>();
+  const prepared: Extract<PreparedRunnerCriterion, { kind: "runner" }>[] = [];
   for (const criterion of input.criteria) {
-    if (workspaceFingerprintError) results.push(workspaceFingerprintFailureResult(criterion, workspaceFingerprintError));
-    else results.push(await evaluateCriterion(criterion, input.workspace, workspaceFingerprint, runnerClient));
+    const preparedCriterion = prepareRunnerCriterion(criterion, startedAtMs);
+    if (preparedCriterion.kind === "result") {
+      resultsByCriterionId.set(criterion.id, preparedCriterion.result);
+      continue;
+    }
+    if (!workspace) {
+      resultsByCriterionId.set(criterion.id, resultFromMessage(criterion.id, preparedCriterion.definition.key, preparedCriterion.definitionDigest, "error", null, startedAtMs, "유효한 logical workspace reference를 확인할 수 없습니다."));
+      continue;
+    }
+    prepared.push(preparedCriterion);
   }
-  if (input.workspace && requiresRunnerWorkspaceFingerprint && !workspaceFingerprintError) {
+
+  let workspaceFingerprint = sha256(workspace ? "unavailable:runner-verification-batch" : "unavailable:workspace");
+  let environmentFingerprint: Record<string, string> = { runner: "unavailable", registryDigest: VERIFIER_REGISTRY_DIGEST };
+  let artifactManifest: ArtifactManifestEntry[] = [];
+  let artifactManifestSha256 = sha256(stableJson(artifactManifest));
+  let startedAt = localStartedAt;
+  let finishedAt = new Date();
+  if (prepared.length > 0 && workspace) {
+    const requestId = randomUUID();
     try {
-      const afterFingerprint = await fingerprintVerifierWorkspace(input.workspace.path);
-      if (afterFingerprint !== workspaceFingerprint) invalidatePassingResults(results, "verifier 실행 중 workspace source revision이 변경되어 결과를 완료 근거로 사용할 수 없습니다.");
+      await runnerClient.preflight("verification_batch");
+      const response = parseRunnerVerificationBatchResult(await runnerClient.runVerificationBatch({
+        requestId,
+        criteriaContractDigest: contractDigest,
+        workspace,
+        criteria: prepared.map((item) => item.request)
+      }));
+      validateRunnerBatchResponse(response, requestId, contractDigest, prepared);
+      workspaceFingerprint = response.workspaceFingerprint;
+      environmentFingerprint = response.environmentFingerprint;
+      artifactManifest = response.artifactManifest;
+      artifactManifestSha256 = response.artifactManifestSha256;
+      startedAt = new Date(response.startedAt);
+      finishedAt = new Date(response.finishedAt);
+      for (const criterion of prepared) {
+        const result = response.results.find((candidate) => candidate.criterionId === criterion.criterion.id);
+        if (!result) throw new Error("runner verification batch가 criterion 결과를 누락했습니다.");
+        resultsByCriterionId.set(criterion.criterion.id, verificationResultFromRunner(criterion, result));
+      }
     } catch (error: unknown) {
-      invalidatePassingResults(results, `verifier 실행 뒤 workspace fingerprint를 다시 확인할 수 없습니다: ${redactText(error instanceof Error ? error.message : String(error))}`);
+      const message = redactText(error instanceof Error ? error.message : String(error));
+      for (const criterion of prepared) {
+        resultsByCriterionId.set(criterion.criterion.id, resultFromMessage(criterion.criterion.id, criterion.definition.key, criterion.definitionDigest, "error", null, startedAtMs, message));
+      }
+      finishedAt = new Date();
     }
   }
-  const artifactManifest = results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
-  const outcome = aggregateBatchOutcome(results);
+  const results = input.criteria.map((criterion) => resultsByCriterionId.get(criterion.id) ?? resultFromMessage(criterion.id, criterion.verifierKey ?? "unconfigured.v1", verifierDefinitionDigest(criterion.verifierKey ?? "") ?? sha256(criterion.verifierKey ?? "unconfigured.v1"), "error", null, startedAtMs, "verification batch 결과를 만들지 못했습니다."));
+  if (artifactManifest.length === 0) {
+    artifactManifest = results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+    artifactManifestSha256 = sha256(stableJson(artifactManifest));
+  }
   return {
-    outcome,
+    outcome: aggregateBatchOutcome(results),
     registryDigest: VERIFIER_REGISTRY_DIGEST,
     contractDigest,
     workspaceFingerprint,
     environmentFingerprint,
     artifactManifest,
-    artifactManifestSha256: sha256(stableJson(artifactManifest)),
+    artifactManifestSha256,
     startedAt,
-    finishedAt: new Date(),
+    finishedAt,
     results
   };
 }
 
-export function isCompletePassingBatch(criteria: readonly IssueCriterionContract[], batch: Pick<VerificationBatch, "outcome" | "registryDigest" | "contractDigest" | "artifactManifest">, results: readonly VerificationResult[]): boolean {
+export function isCompletePassingBatch(criteria: readonly IssueCriterionContract[], batch: Pick<VerificationBatch, "outcome" | "registryDigest" | "contractDigest" | "artifactManifest" | "artifactManifestSha256">, results: readonly VerificationResult[]): boolean {
   if (criteria.length === 0 || batch.outcome !== "passed" || batch.registryDigest !== VERIFIER_REGISTRY_DIGEST || batch.contractDigest !== criteriaContractDigest(criteria)) return false;
+  if (batch.artifactManifestSha256 !== sha256(stableJson(batch.artifactManifest))) return false;
   const byCriterionId = new Map<string, VerificationResult>();
   for (const result of results) {
     if (byCriterionId.has(result.criterionId)) return false;
@@ -186,132 +216,107 @@ export function isCompletePassingBatch(criteria: readonly IssueCriterionContract
   });
 }
 
-async function evaluateCriterion(criterion: IssueCriterionContract, workspace: ResolvedWorkspaceReference | null, workspaceFingerprint: string, runnerClient: RunnerClient): Promise<VerificationResult> {
-  const startedAt = Date.now();
+type PreparedRunnerCriterion = {
+  kind: "runner";
+  criterion: IssueCriterionContract;
+  definition: VerifierDefinition;
+  definitionDigest: string;
+  request: RunnerVerificationBatchCriterion;
+} | {
+  kind: "result";
+  result: VerificationResult;
+};
+
+function prepareRunnerCriterion(criterion: IssueCriterionContract, startedAt: number): PreparedRunnerCriterion {
   const fallbackKey = criterion.legacy ? "legacy.unconfigured.v1" : criterion.verifierKey ?? "unconfigured.v1";
   const fallbackDigest = sha256(fallbackKey);
-  if (criterion.legacy || !criterion.verifierKey) return resultFromMessage(criterion.id, fallbackKey, fallbackDigest, "configuration_error", null, startedAt, "legacy 수락 조건에는 등록 verifier가 없습니다.");
+  if (criterion.legacy || !criterion.verifierKey) {
+    return { kind: "result", result: resultFromMessage(criterion.id, fallbackKey, fallbackDigest, "configuration_error", null, startedAt, "legacy 수락 조건에는 등록 verifier가 없습니다.") };
+  }
   const definition = getVerifierDefinition(criterion.verifierKey);
   const definitionDigest = verifierDefinitionDigest(criterion.verifierKey) ?? fallbackDigest;
-  if (!definition) return resultFromMessage(criterion.id, criterion.verifierKey, definitionDigest, "configuration_error", null, startedAt, "등록되지 않은 verifier key입니다.");
-  if (!workspace) return resultFromMessage(criterion.id, definition.key, definitionDigest, "error", null, startedAt, "유효한 실행 workspace를 확인할 수 없습니다.");
+  if (!definition) {
+    return { kind: "result", result: resultFromMessage(criterion.id, criterion.verifierKey, definitionDigest, "configuration_error", null, startedAt, "등록되지 않은 verifier key입니다.") };
+  }
   if (definition.kind === "workspace_file") {
     const config = workspaceFileConfigSchema.safeParse(criterion.verifierConfig);
-    if (!config.success) return resultFromMessage(criterion.id, definition.key, definitionDigest, "configuration_error", null, startedAt, "workspace.file.v1 설정이 올바르지 않습니다.");
-    return executeRunnerWorkspaceFile(criterion.id, definition, workspace, workspaceFingerprint, config.data.artifactPath, startedAt, runnerClient);
-  }
-  return executeRunnerCommand(criterion.id, definition, workspace, workspaceFingerprint, startedAt, runnerClient);
-}
-
-async function executeRunnerCommand(
-  criterionId: string,
-  definition: CommandVerifierDefinition,
-  workspace: ResolvedWorkspaceReference,
-  workspaceFingerprint: string,
-  startedAt: number,
-  runnerClient: RunnerClient
-): Promise<VerificationResult> {
-  const definitionDigest = verifierDefinitionDigest(definition.key) ?? sha256(definition.key);
-  try {
-    await runnerClient.preflight("command_verifier");
-    const result = parseRunnerCommandVerifierResult(await runnerClient.runCommandVerifier({
-      verifierKey: definition.key,
-      verifierDefinitionDigest: definitionDigest,
-      timeoutMs: definition.timeoutMs,
-      workspaceFingerprint,
-      workspace: { rootKey: workspace.rootKey, relativePath: workspace.relativePath }
-    }));
-    return {
-      criterionId,
-      verifierKey: definition.key,
-      verifierDefinitionDigest: definitionDigest,
-      outcome: result.outcome,
-      exitCode: result.exitCode,
-      durationMs: result.durationMs,
-      stdoutSha256: result.stdoutSha256,
-      stderrSha256: result.stderrSha256,
-      outputExcerpt: redactText(result.outputExcerpt).slice(0, MAX_PROCESS_OUTPUT_EXCERPT_BYTES),
-      artifact: null
-    };
-  } catch (error: unknown) {
-    return resultFromMessage(
-      criterionId,
-      definition.key,
-      definitionDigest,
-      "error",
-      null,
-      startedAt,
-      error instanceof Error ? error.message : String(error)
-    );
-  }
-}
-
-async function executeRunnerWorkspaceFile(
-  criterionId: string,
-  definition: WorkspaceFileVerifierDefinition,
-  workspace: ResolvedWorkspaceReference,
-  workspaceFingerprint: string,
-  artifactPath: string,
-  startedAt: number,
-  runnerClient: RunnerClient
-): Promise<VerificationResult> {
-  const definitionDigest = verifierDefinitionDigest(definition.key) ?? sha256(definition.key);
-  try {
-    await runnerClient.preflight("workspace_file_verifier");
-    const result = parseRunnerWorkspaceFileVerifierResult(await runnerClient.runWorkspaceFileVerifier({
-      verifierKey: definition.key,
-      verifierDefinitionDigest: definitionDigest,
-      artifactPath,
-      workspaceFingerprint,
-      workspace: { rootKey: workspace.rootKey, relativePath: workspace.relativePath }
-    }));
-    if (result.outcome === "pass" && !matchesExpectedWorkspaceArtifact(result.artifact, artifactPath)) {
-      return resultFromMessage(criterionId, definition.key, definitionDigest, "error", null, startedAt, "runner artifact manifest가 criterion의 요청 경로와 일치하지 않습니다.");
+    if (!config.success) {
+      return { kind: "result", result: resultFromMessage(criterion.id, definition.key, definitionDigest, "configuration_error", null, startedAt, "workspace.file.v1 설정이 올바르지 않습니다.") };
     }
     return {
-      criterionId,
-      verifierKey: definition.key,
-      verifierDefinitionDigest: definitionDigest,
-      outcome: result.outcome,
-      exitCode: result.exitCode,
-      durationMs: result.durationMs,
-      stdoutSha256: result.stdoutSha256,
-      stderrSha256: result.stderrSha256,
-      outputExcerpt: redactText(result.outputExcerpt).slice(0, MAX_PROCESS_OUTPUT_EXCERPT_BYTES),
-      artifact: result.artifact
-    };
-  } catch (error: unknown) {
-    return resultFromMessage(
-      criterionId,
-      definition.key,
+      kind: "runner",
+      criterion,
+      definition,
       definitionDigest,
-      "error",
-      null,
-      startedAt,
-      error instanceof Error ? error.message : String(error)
-    );
-  }
-}
-
-function workspaceFingerprintFailureResult(criterion: IssueCriterionContract, message: string): VerificationResult {
-  const key = criterion.legacy ? "legacy.unconfigured.v1" : criterion.verifierKey ?? "unconfigured.v1";
-  const digest = verifierDefinitionDigest(key) ?? sha256(key);
-  return resultFromMessage(criterion.id, key, digest, "error", null, Date.now(), `workspace fingerprint를 확인할 수 없어 verifier를 실행하지 않습니다: ${message}`);
-}
-
-function invalidatePassingResults(results: VerificationResult[], message: string): void {
-  for (const [index, result] of results.entries()) {
-    if (result.outcome !== "pass") continue;
-    results[index] = {
-      ...result,
-      outcome: "error",
-      exitCode: null,
-      stdoutSha256: sha256(""),
-      stderrSha256: sha256(message),
-      outputExcerpt: redactText(message).slice(0, MAX_PROCESS_OUTPUT_EXCERPT_BYTES),
-      artifact: null
+      request: { criterionId: criterion.id, verifierKey: "workspace.file.v1", verifierDefinitionDigest: definitionDigest, artifactPath: config.data.artifactPath }
     };
   }
+  return {
+    kind: "runner",
+    criterion,
+    definition,
+    definitionDigest,
+    request: { criterionId: criterion.id, verifierKey: definition.key, verifierDefinitionDigest: definitionDigest }
+  };
+}
+
+function validateRunnerBatchResponse(
+  response: ReturnType<typeof parseRunnerVerificationBatchResult>,
+  requestId: string,
+  contractDigest: string,
+  prepared: readonly Extract<PreparedRunnerCriterion, { kind: "runner" }>[]
+): void {
+  if (response.requestId !== requestId) throw new Error("runner verification batch requestId가 요청과 일치하지 않습니다.");
+  if (response.registryDigest !== VERIFIER_REGISTRY_DIGEST || response.environmentFingerprint.registryDigest !== VERIFIER_REGISTRY_DIGEST) {
+    throw new Error("runner verification batch registry digest가 Worker registry와 일치하지 않습니다.");
+  }
+  if (response.criteriaContractDigest !== contractDigest) throw new Error("runner verification batch criteria contract digest가 요청과 일치하지 않습니다.");
+  const startedAt = Date.parse(response.startedAt);
+  const finishedAt = Date.parse(response.finishedAt);
+  if (!Number.isFinite(startedAt) || !Number.isFinite(finishedAt) || finishedAt < startedAt) throw new Error("runner verification batch timestamp가 올바르지 않습니다.");
+  const expectedById = new Map(prepared.map((criterion) => [criterion.criterion.id, criterion]));
+  if (response.results.length !== expectedById.size) throw new Error("runner verification batch criterion 결과 수가 요청과 일치하지 않습니다.");
+  for (const result of response.results) {
+    const expected = expectedById.get(result.criterionId);
+    if (!expected) throw new Error("runner verification batch가 요청하지 않은 criterion 결과를 반환했습니다.");
+    if (result.verifierKey !== expected.definition.key || result.verifierDefinitionDigest !== expected.definitionDigest) {
+      throw new Error("runner verification batch criterion verifier binding이 요청과 일치하지 않습니다.");
+    }
+    if (expected.definition.kind === "workspace_file" && result.outcome === "pass") {
+      const artifactPath = expected.request.verifierKey === "workspace.file.v1" ? expected.request.artifactPath : undefined;
+      if (!artifactPath || !result.artifact || !matchesExpectedWorkspaceArtifact(result.artifact, artifactPath)) {
+        throw new Error("runner verification batch artifact manifest가 criterion 요청 경로와 일치하지 않습니다.");
+      }
+    }
+  }
+  const expectedManifest = response.results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+  if (!artifactManifestMatches(response.artifactManifest, expectedManifest)) throw new Error("runner verification batch artifact manifest가 result evidence와 일치하지 않습니다.");
+  if (response.artifactManifestSha256 !== sha256(stableJson(response.artifactManifest))) throw new Error("runner verification batch artifact manifest digest가 일치하지 않습니다.");
+}
+
+function verificationResultFromRunner(
+  criterion: Extract<PreparedRunnerCriterion, { kind: "runner" }>,
+  result: RunnerVerificationBatchCriterionResult
+): VerificationResult {
+  return {
+    criterionId: criterion.criterion.id,
+    verifierKey: criterion.definition.key,
+    verifierDefinitionDigest: criterion.definitionDigest,
+    outcome: result.outcome,
+    exitCode: result.exitCode,
+    durationMs: result.durationMs,
+    stdoutSha256: result.stdoutSha256,
+    stderrSha256: result.stderrSha256,
+    outputExcerpt: redactText(result.outputExcerpt).slice(0, MAX_PROCESS_OUTPUT_EXCERPT_BYTES),
+    artifact: result.artifact
+  };
+}
+
+function artifactManifestMatches(actual: readonly ArtifactManifestEntry[], expected: readonly ArtifactManifestEntry[]): boolean {
+  return actual.length === expected.length && actual.every((artifact, index) => {
+    const expectedArtifact = expected[index];
+    return expectedArtifact !== undefined && artifactsMatch(artifact, expectedArtifact);
+  });
 }
 
 function resultFromMessage(criterionId: string, verifierKey: string, verifierDefinitionDigest: string, outcome: VerificationOutcome, exitCode: number | null, startedAt: number, message: string, artifact: ArtifactManifestEntry | null = null): VerificationResult {

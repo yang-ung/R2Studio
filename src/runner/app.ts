@@ -1,15 +1,19 @@
 import { timingSafeEqual } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
-import { runnerHealthSchema, type IsolatedRunnerOperation, type RunnerCommandVerifierRequest, type RunnerWorkspaceFileVerifierRequest } from "../shared/runner-contract.js";
+import { runnerHealthSchema, type IsolatedRunnerOperation, type RunnerCommandVerifierRequest, type RunnerVerificationBatchRequest, type RunnerWorkspaceFileVerifierRequest } from "../shared/runner-contract.js";
 import { VERIFIER_REGISTRY_DIGEST } from "../shared/verifier-registry.js";
 import { RunnerRequestError, runnerJobRequestSchema } from "./contracts.js";
 import type { CommandVerifierExecutor } from "./verifier-executor.js";
+import type { VerificationBatchExecutor } from "./verification-batch-executor.js";
 import type { WorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
 
 export interface RunnerAppOptions {
   token: string;
   executor: CommandVerifierExecutor;
   workspaceFileVerifierExecutor?: WorkspaceFileVerifierExecutor;
+  verificationBatchExecutor?: VerificationBatchExecutor;
+  enableLegacyVerifierOperations?: boolean;
+  readinessProbe?: () => Promise<boolean>;
   maxConcurrentJobs: number;
   maxTimeoutMs: number;
 }
@@ -17,6 +21,7 @@ export interface RunnerAppOptions {
 export function createRunnerApp(options: RunnerAppOptions): express.Express {
   if (Buffer.byteLength(options.token, "utf8") < 32) throw new Error("runner token은 최소 32 byte여야 합니다.");
   const app = express();
+  const legacyVerifierOperationsEnabled = options.enableLegacyVerifierOperations ?? true;
   let activeJobs = 0;
   const executeWithinCapacity = async <T>(limit: number, action: () => Promise<T>): Promise<T> => {
     if (activeJobs >= limit) throw new RunnerRequestError(429, "runner가 허용된 동시 job 수에 도달했습니다.");
@@ -30,16 +35,21 @@ export function createRunnerApp(options: RunnerAppOptions): express.Express {
   app.disable("x-powered-by");
   app.use(express.json({ limit: "32kb", strict: true }));
 
-  app.get("/v1/health", (request, response) => {
+  app.get("/v1/health", async (request, response) => {
     if (!hasValidBearerToken(request, options.token)) {
       response.status(401).json({ error: "unauthorized" });
       return;
     }
-    const capabilities: IsolatedRunnerOperation[] = ["command_verifier"];
-    if (options.workspaceFileVerifierExecutor) capabilities.push("workspace_file_verifier");
+    const ready = await probeReadiness(options.readinessProbe);
+    const capabilities: IsolatedRunnerOperation[] = [];
+    if (ready && legacyVerifierOperationsEnabled) {
+      capabilities.push("command_verifier");
+      if (options.workspaceFileVerifierExecutor) capabilities.push("workspace_file_verifier");
+    }
+    if (ready && options.verificationBatchExecutor) capabilities.push("verification_batch");
     response.json(runnerHealthSchema.parse({
       version: 1,
-      ready: true,
+      ready,
       capabilities,
       verifierRegistryDigest: VERIFIER_REGISTRY_DIGEST,
       limits: { maxConcurrentJobs: options.maxConcurrentJobs, maxTimeoutMs: options.maxTimeoutMs }
@@ -54,13 +64,19 @@ export function createRunnerApp(options: RunnerAppOptions): express.Express {
     try {
       const parsed = runnerJobRequestSchema.safeParse(request.body);
       if (!parsed.success) throw new RunnerRequestError(400, "runner job 요청 형식이 올바르지 않습니다.");
-      const result = await executeWithinCapacity(options.maxConcurrentJobs, () => {
+      const result = await executeWithinCapacity<unknown>(options.maxConcurrentJobs, () => {
         if (parsed.data.operation === "command_verifier") {
+          if (!legacyVerifierOperationsEnabled) throw new RunnerRequestError(409, "runner가 legacy command verifier capability를 제공하지 않습니다.");
           return options.executor.execute(parsed.data.payload as RunnerCommandVerifierRequest);
         }
         if (parsed.data.operation === "workspace_file_verifier") {
+          if (!legacyVerifierOperationsEnabled) throw new RunnerRequestError(409, "runner가 legacy workspace file verifier capability를 제공하지 않습니다.");
           if (!options.workspaceFileVerifierExecutor) throw new RunnerRequestError(409, "runner가 workspace file verifier capability를 제공하지 않습니다.");
           return options.workspaceFileVerifierExecutor.execute(parsed.data.payload as RunnerWorkspaceFileVerifierRequest);
+        }
+        if (parsed.data.operation === "verification_batch") {
+          if (!options.verificationBatchExecutor) throw new RunnerRequestError(409, "runner가 verification batch capability를 제공하지 않습니다.");
+          return options.verificationBatchExecutor.execute(parsed.data.payload as RunnerVerificationBatchRequest);
         }
         throw new RunnerRequestError(409, "runner가 codex capability를 제공하지 않습니다.");
       });
@@ -79,6 +95,15 @@ export function createRunnerApp(options: RunnerAppOptions): express.Express {
     response.status(status).json({ error: status === 413 ? "payload_too_large" : "invalid_request" });
   });
   return app;
+}
+
+async function probeReadiness(readinessProbe: RunnerAppOptions["readinessProbe"]): Promise<boolean> {
+  if (!readinessProbe) return true;
+  try {
+    return await readinessProbe();
+  } catch {
+    return false;
+  }
 }
 
 function hasValidBearerToken(request: Request, expectedToken: string): boolean {

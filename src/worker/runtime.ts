@@ -170,10 +170,31 @@ export class HttpLlmRuntime implements LlmRuntime {
   }
 
   public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
-    const response = await fetch(this.endpoint.endpoint, httpRuntimeFetchOptions({ method: "POST", headers: { "content-type": "application/json", ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) }, body: JSON.stringify(redactValue(input)), signal: AbortSignal.timeout(input.agent.maxRuntimeSeconds * 1_000) }));
+    const response = await fetch(this.endpoint.endpoint, httpRuntimeFetchOptions({ method: "POST", headers: { "content-type": "application/json", ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) }, body: JSON.stringify(redactValue(httpRuntimePayload(input))), signal: AbortSignal.timeout(input.agent.maxRuntimeSeconds * 1_000) }));
     if (!response.ok) throw new Error(`LLM runtime HTTP ${response.status}`);
     return runtimeResultSchema.parse(redactValue(await response.json()));
   }
+}
+
+function httpRuntimePayload(input: RuntimeInvocation): Record<string, unknown> {
+  const workspace = workspaceReferenceForAgent(input.agent);
+  return {
+    prompt: input.prompt,
+    agent: {
+      id: input.agent.id,
+      slug: input.agent.slug,
+      name: input.agent.name,
+      role: input.agent.role,
+      runtimeType: input.agent.runtimeType,
+      model: input.agent.model,
+      allowedTools: input.agent.allowedTools,
+      maxRuntimeSeconds: input.agent.maxRuntimeSeconds,
+      workspace
+    },
+    task: input.task,
+    wiki: input.wiki,
+    skills: input.skills
+  };
 }
 
 export class DeterministicRuntime implements LlmRuntime {

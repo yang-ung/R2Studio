@@ -35,7 +35,7 @@
 
 - 새 Issue는 scope, 허용 도구, risk class, 반복·시간·예약 비용·실패·외부 action 상한, stop condition, rollback, escalation owner를 가진 API-level append-only 실행 계약 revision/SHA-256 snapshot을 필수로 저장한다.
 - Builder checkout은 계약 누락·무결성 실패, Agent 도구 불일치, `high` risk, `web` 도구, `maxExternalActions > 0`, 같은 Issue·계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산을 Runtime 전에 차단한다. 차단 시 비용을 예약하거나 Runtime을 호출하지 않고 Issue를 `blocked`로 기록한다.
-- `codex_cli`, `npm.*`, `workspace.file.v1` verifier는 Worker가 직접 process로 실행하지 않고 `RunnerClient`로만 요청한다. endpoint/token 부재, authenticated runner health 오류, `ready=false`, 필요한 capability 또는 registry digest 부재·불일치는 Builder·Reviewer·Legacy Task를 run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단한다. bundled runner는 command/file verifier만 제공하므로 Codex는 정상적으로 차단된다.
+- `codex_cli`, `npm.*`, `workspace.file.v1` verifier는 Worker가 직접 process로 실행하지 않고 `RunnerClient`로만 요청한다. 등록 criterion은 단일 `verification_batch`로 요청하며 Worker는 source mount·physical resolution·fingerprint·artifact capture를 수행하지 않는다. endpoint/token 부재, authenticated runner health 오류, `ready=false`, 필요한 capability 또는 registry digest 부재·불일치는 Builder·Reviewer·Legacy Task를 run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단한다. health는 Issue preflight마다 live probe하며 bundled runner는 persistent stager control probe 실패 시 `ready=false`와 빈 capability를 반환한다. bundled runner는 verification batch만 제공하므로 Codex와 legacy direct verifier는 정상적으로 차단된다.
 - Builder Runtime은 계약 도구 집합으로 축소되고 timeout은 Agent/계약 상한 중 작은 값이 된다. scope include/exclude는 prompt/checkpoint 정책이며 아직 OS containment가 아니다.
 - Builder와 Reviewer는 `FOR UPDATE SKIP LOCKED` 선택 후 Agent/Issue lease를 claim한다. 저장 시 lease·status/version·계약 revision이 달라지면 결과는 `superseded` run으로 보존된다.
 - 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 외부 action accounting과 Issue Approval이 없으므로 그러한 계약은 자동 실행하지 않는다.
@@ -98,8 +98,8 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 
 ### Secret·sandbox 강화 — 부분 구현
 
-- Project/Agent workspace는 logical `{ rootKey, relativePath }`로 저장하며 `R2STUDIO_WORKSPACE_ROOTS_JSON` allowlist, `realpath` containment, symlink escape/비디렉터리 거부를 적용한다.
-- owner는 Agent legacy raw workspace를 logical reference 또는 기본 workspace로 전환하고 Project logical workspace를 설정할 수 있다. 개발 Compose의 host Project mount는 trusted local convenience일 뿐 Runtime isolation이 아니다.
+- Project/Agent workspace는 logical `{ rootKey, relativePath }`로 저장한다. API는 `R2STUDIO_WORKSPACE_ROOTS_JSON` allowlist로 key를 입력 검증하고, actual `realpath` containment·symlink escape·비디렉터리 거부는 source를 가진 trusted runner가 적용한다.
+- owner는 Agent legacy raw workspace를 logical reference 또는 기본 workspace로 전환하고 Project logical workspace를 설정할 수 있다. 개발 Compose의 host Project mount는 network 없는 `runner-stage`만 읽으며 Worker에는 source mount가 없다.
 - HTTP Runtime은 `R2STUDIO_HTTP_RUNTIME_ORIGINS`의 exact HTTPS origin만 사용하고 redirect, userinfo, fragment, IP literal, loopback host를 거부한다.
 - request/response, Worker 기록, verifier excerpt에는 best-effort redaction을 적용한다.
 - 실행 계약 scope include/exclude는 여전히 prompt/checkpoint 정책이며 Runtime filesystem·network의 OS 수준 경계가 아니다.
@@ -108,7 +108,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 
 - secret manager 연동, redaction coverage/retention 검증
 - DNS-aware egress proxy/firewall과 Runtime별 network policy
-- job별 Docker/VM supervisor, workspace resolver 이전·Worker mount 제거, per-agent volume, network-none, credential/egress broker, immutable evidence store를 포함한 physical runner isolation. 현재 local runner의 health/capability/registry probe·sanitized static stage·포함된 tree content/lockfile fingerprint·non-root source snapshot과 runner-side artifact capture는 이 단계의 선행 slice일 뿐이며 포함된 sanitized tree 변경 후 manual restage가 필요하다.
+- job별 Docker/VM supervisor, per-agent volume, network-none, credential/egress broker, immutable evidence store와 Reviewer snapshot pinning을 포함한 physical runner isolation. 현재 local runner의 health/capability/registry probe·Runner-owned verification batch·sanitized static stage·persistent stager의 batch 전후 raw/stage fingerprint 확인·stage content/lockfile fingerprint·non-root source snapshot과 runner-side artifact capture는 이 단계의 선행 slice일 뿐이며 포함된 sanitized tree 변경 후 manual restage가 필요하다.
 - malicious Wiki/Skill, prompt injection, DNS rebinding 회귀 테스트
 
 완료 기준:
@@ -123,7 +123,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 - Issue criterion ID와 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`의 source-controlled verifier를 연결했다.
 - Worker/Reviewer가 별도 batch로 exit code, duration, stdout/stderr hash, environment/workspace/contract/registry fingerprint, artifact manifest를 남긴다.
 - Runtime의 `checkpoint.verification`은 관찰 메모로 분리했고, legacy 문자열 criterion은 fail-closed 한다.
-- execution contract revision/digest가 현재 Issue와 일치할 때만 verifier batch를 완료 근거로 재사용한다. command와 workspace-file batch는 포함된 sanitized tree content fingerprint를 쓰고 stage 불일치 또는 batch 전후 변경을 error로 무효화한다. excluded file 변경과 batch 뒤 변경은 감지하지 않으며, 어느 쪽도 immutable evidence snapshot은 아니다.
+- execution contract revision/digest가 현재 Issue와 일치할 때만 verifier batch를 완료 근거로 재사용한다. command와 workspace-file batch는 Runner stage content fingerprint를 쓰고 Worker가 response request ID/digest/result set/manifest SHA-256을 재검증한다. persistent stager가 batch 전후 포함된 raw source/stage 불일치를 error로 무효화한다. excluded file과 batch 뒤 승인 전 변경은 감지하지 않으며, 어느 쪽도 immutable evidence snapshot은 아니다.
 
 추가 구현:
 

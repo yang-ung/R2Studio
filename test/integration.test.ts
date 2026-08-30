@@ -16,12 +16,16 @@ import {
   type RunnerCodexRequest,
   type RunnerCommandVerifierRequest,
   type RunnerCommandVerifierResult,
+  type RunnerVerificationBatchRequest,
+  type RunnerVerificationBatchResult,
   type RunnerWorkspaceFileVerifierRequest,
   type RunnerWorkspaceFileVerifierResult
 } from "../src/worker/runner-client.js";
 import { DeterministicRuntime, type LlmRuntime, type RuntimeInvocation, type RuntimeResult } from "../src/worker/runtime.js";
 import { CompanyWorker } from "../src/worker/worker.js";
 import { captureVerifierArtifact, VerifierArtifactError } from "../src/shared/verifier-artifact.js";
+import { runnerVerificationBatchResultSchema } from "../src/shared/runner-contract.js";
+import { VERIFIER_REGISTRY_DIGEST } from "../src/shared/verifier-registry.js";
 import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 import { resolveWorkspaceReference } from "../src/worker/workspace-policy.js";
 
@@ -161,6 +165,37 @@ function integrationRunner(): RunnerClient {
         }
         return workspaceFileError("integration runner artifact error", startedAt);
       }
+    },
+    async runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
+      const startedAt = new Date();
+      const workspace = await resolveWorkspaceReference(input.workspace);
+      const workspaceFingerprint = await fingerprintVerifierWorkspace(workspace.path);
+      const results = await Promise.all(input.criteria.map(async (criterion) => {
+        if (criterion.verifierKey !== "workspace.file.v1") {
+          return { criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, outcome: "pass", exitCode: 0, durationMs: 1, stdoutSha256: sha256(""), stderrSha256: sha256(""), outputExcerpt: "integration command verifier pass", artifact: null };
+        }
+        const resultStartedAt = Date.now();
+        try {
+          const artifact = await captureVerifierArtifact(workspace.path, criterion.artifactPath);
+          return { criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, outcome: "pass", exitCode: 0, durationMs: Math.max(0, Date.now() - resultStartedAt), stdoutSha256: sha256(""), stderrSha256: sha256(""), outputExcerpt: "integration workspace artifact pass", artifact };
+        } catch (error: unknown) {
+          const message = error instanceof VerifierArtifactError ? error.message : "integration runner artifact error";
+          return { criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, outcome: "fail", exitCode: 1, durationMs: Math.max(0, Date.now() - resultStartedAt), stdoutSha256: sha256(""), stderrSha256: sha256(message), outputExcerpt: message, artifact: null };
+        }
+      }));
+      const artifactManifest = results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+      return runnerVerificationBatchResultSchema.parse({
+        requestId: input.requestId,
+        registryDigest: VERIFIER_REGISTRY_DIGEST,
+        criteriaContractDigest: input.criteriaContractDigest,
+        workspaceFingerprint,
+        environmentFingerprint: { runner: "integration-runner", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
+        artifactManifest,
+        artifactManifestSha256: sha256(stableJson(artifactManifest)),
+        startedAt: startedAt.toISOString(),
+        finishedAt: new Date().toISOString(),
+        results
+      });
     }
   };
 }
@@ -175,6 +210,16 @@ function workspaceFileError(message: string, startedAt: number): RunnerWorkspace
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value === "boolean" || typeof value === "number" || typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(",")}]`;
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(",")}}`;
+  }
+  throw new Error("test evidence에는 JSON 호환 값만 허용됩니다.");
 }
 
 test("보호 API는 Bearer token이 없으면 401, viewer mutation이면 403을 반환하고 세션 역할을 노출한다", { skip: integrationSkip }, async () => {
@@ -840,7 +885,7 @@ test("격리 runner가 없으면 Builder·Reviewer·Legacy Task가 run과 비용
   }
 });
 
-test("workspace file runner capability가 없으면 Builder는 lease와 비용 예약 전에 차단된다", { skip: integrationSkip }, async () => {
+test("verification batch runner capability가 없으면 Builder는 lease와 비용 예약 전에 차단된다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const priorAgents = await snapshotAgents(pool);
   let issueId: string | undefined;
@@ -849,14 +894,14 @@ test("workspace file runner capability가 없으면 Builder는 lease와 비용 �
 
     public async run(): Promise<RuntimeResult> {
       this.calls += 1;
-      return { summary: "workspace file capability가 없으면 호출되면 안 됩니다." };
+      return { summary: "verification batch capability가 없으면 호출되면 안 됩니다." };
     }
   }
   const availableElsewhere = integrationRunner();
-  const fileCapabilityUnavailableRunner: RunnerClient = {
+  const batchCapabilityUnavailableRunner: RunnerClient = {
     ...availableElsewhere,
     async preflight(operation): Promise<void> {
-      if (operation === "workspace_file_verifier") throw new RunnerUnavailableError(operation, "integration fixture가 workspace file capability를 제공하지 않습니다.");
+      if (operation === "verification_batch") throw new RunnerUnavailableError(operation, "integration fixture가 verification batch capability를 제공하지 않습니다.");
     }
   };
   try {
@@ -868,15 +913,15 @@ test("workspace file runner capability가 없으면 Builder는 lease와 비용 �
       goalId: null,
       parentIssueId: null,
       assigneeAgentId: builderAgentId,
-      title: "workspace file capability 없는 checkout",
-      description: "workspace.file verifier도 Worker 내부 fallback 없이 runner capability를 요구해야 합니다.",
+      title: "verification batch capability 없는 checkout",
+      description: "workspace.file verifier도 Worker 내부 fallback 없이 verification batch runner capability를 요구해야 합니다.",
       acceptanceCriteria: [workspaceCriterion()],
       executionContract: executionContract({ allowedTools: ["filesystem"] }),
       priority: 1
     });
     issueId = created.id;
     const runtime = new CountingRuntime();
-    assert.equal(await new CompanyWorker(pool, runtime, fileCapabilityUnavailableRunner).tick(), 1);
+    assert.equal(await new CompanyWorker(pool, runtime, batchCapabilityUnavailableRunner).tick(), 1);
     const [issue, runs, checkpoint, afterSpend] = await Promise.all([
       pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [issueId]),
       pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE issue_id = $1", [issueId]),

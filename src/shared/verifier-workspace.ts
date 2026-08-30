@@ -40,6 +40,10 @@ export class VerifierWorkspaceError extends Error {
   }
 }
 
+export interface FingerprintVerifierWorkspaceOptions {
+  signal?: AbortSignal;
+}
+
 /**
  * trusted stager와 Worker가 같은 source 집합을 식별하도록 credential·생성물 경로를
  * 일관되게 제외한다. 이 목록은 임의 파일의 비밀을 탐지하는 보안 스캐너가 아니다.
@@ -58,37 +62,44 @@ export function shouldExcludeVerifierWorkspacePath(segments: readonly string[]):
  * runner가 실제 실행할 sanitized source tree의 내용만 SHA-256으로 묶는다.
  * mtime·ownership은 image/staging 과정에서 달라지므로 포함하지 않는다.
  */
-export async function fingerprintVerifierWorkspace(workspacePath: string): Promise<string> {
+export async function fingerprintVerifierWorkspace(workspacePath: string, options: FingerprintVerifierWorkspaceOptions = {}): Promise<string> {
   const hash = createHash("sha256");
-  await fingerprintPath(hash, workspacePath, []);
+  throwIfAborted(options.signal);
+  await fingerprintPath(hash, workspacePath, [], options.signal);
+  throwIfAborted(options.signal);
   return hash.digest("hex");
 }
 
-export async function sha256VerifierFile(path: string): Promise<string> {
+export async function sha256VerifierFile(path: string, options: FingerprintVerifierWorkspaceOptions = {}): Promise<string> {
   const hash = createHash("sha256");
-  await hashFile(hash, path);
+  await hashFile(hash, path, options.signal);
+  throwIfAborted(options.signal);
   return hash.digest("hex");
 }
 
-async function fingerprintPath(hash: Hash, absolutePath: string, relativeSegments: readonly string[]): Promise<void> {
+async function fingerprintPath(hash: Hash, absolutePath: string, relativeSegments: readonly string[], signal: AbortSignal | undefined): Promise<void> {
+  throwIfAborted(signal);
   let details: Awaited<ReturnType<typeof lstat>>;
   try {
     details = await lstat(absolutePath);
   } catch {
+    throwIfAborted(signal);
     throw new VerifierWorkspaceError("verifier workspace 내용을 읽을 수 없습니다.");
   }
+  throwIfAborted(signal);
   const logicalPath = relativeSegments.join("/");
   if (details.isSymbolicLink()) {
     throw new VerifierWorkspaceError(`verifier workspace의 symbolic link는 허용하지 않습니다: ${logicalPath || "."}`);
   }
   if (details.isDirectory()) {
     hash.update(`directory\0${logicalPath}\0`);
-    const entries = await readDirectoryEntries(absolutePath);
+    const entries = await readDirectoryEntries(absolutePath, signal);
     entries.sort((left, right) => left.name.localeCompare(right.name));
     for (const entry of entries) {
+      throwIfAborted(signal);
       const entrySegments = [...relativeSegments, entry.name];
       if (shouldExcludeVerifierWorkspacePath(entrySegments)) continue;
-      await fingerprintPath(hash, join(absolutePath, entry.name), entrySegments);
+      await fingerprintPath(hash, join(absolutePath, entry.name), entrySegments, signal);
     }
     return;
   }
@@ -98,22 +109,57 @@ async function fingerprintPath(hash: Hash, absolutePath: string, relativeSegment
   // package script가 직접 실행하는 파일의 권한도 verifier 동작을 바꾸므로 content와
   // 함께 executable 여부만 기록한다. ownership·mtime은 staging 과정에서 달라진다.
   hash.update(`file\0${logicalPath}\0${details.size}\0${details.mode & 0o111 ? "executable" : "regular"}\0`);
-  await hashFile(hash, absolutePath);
+  await hashFile(hash, absolutePath, signal);
 }
 
-async function readDirectoryEntries(path: string): Promise<Array<{ name: string }>> {
+async function readDirectoryEntries(path: string, signal: AbortSignal | undefined): Promise<Array<{ name: string }>> {
+  throwIfAborted(signal);
   try {
-    return await readdir(path, { withFileTypes: true, encoding: "utf8" });
+    const entries = await readdir(path, { withFileTypes: true, encoding: "utf8" });
+    throwIfAborted(signal);
+    return entries;
   } catch {
+    throwIfAborted(signal);
     throw new VerifierWorkspaceError("verifier workspace 디렉터리를 읽을 수 없습니다.");
   }
 }
 
-function hashFile(hash: Hash, path: string): Promise<void> {
+function hashFile(hash: Hash, path: string, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolveHash, rejectHash) => {
+    if (signal?.aborted) {
+      rejectHash(abortedFingerprintError());
+      return;
+    }
     const stream = createReadStream(path);
-    stream.on("data", (chunk: Buffer) => hash.update(chunk));
-    stream.once("error", () => rejectHash(new VerifierWorkspaceError("verifier workspace 파일을 읽을 수 없습니다.")));
-    stream.once("end", resolveHash);
+    let settled = false;
+    const finish = (callback: () => void): void => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      callback();
+    };
+    const onAbort = (): void => {
+      stream.destroy(abortedFingerprintError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    stream.on("data", (chunk: Buffer) => {
+      if (signal?.aborted) {
+        stream.destroy(abortedFingerprintError());
+        return;
+      }
+      hash.update(chunk);
+    });
+    stream.once("error", (error: unknown) => finish(() => {
+      rejectHash(error instanceof VerifierWorkspaceError ? error : new VerifierWorkspaceError("verifier workspace 파일을 읽을 수 없습니다."));
+    }));
+    stream.once("end", () => finish(resolveHash));
   });
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw abortedFingerprintError();
+}
+
+function abortedFingerprintError(): VerifierWorkspaceError {
+  return new VerifierWorkspaceError("verifier workspace fingerprint 제한 시간을 초과했습니다.");
 }

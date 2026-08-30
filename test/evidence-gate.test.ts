@@ -10,12 +10,16 @@ import type {
   RunnerCodexRequest,
   RunnerCommandVerifierRequest,
   RunnerCommandVerifierResult,
+  RunnerVerificationBatchRequest,
+  RunnerVerificationBatchResult,
   RunnerWorkspaceFileVerifierRequest,
   RunnerWorkspaceFileVerifierResult
 } from "../src/worker/runner-client.js";
 import { VERIFIER_REGISTRY_DIGEST, criteriaFromInput, evaluateVerificationBatch, isCompletePassingBatch, structuredIssueCriterionSchema } from "../src/worker/verifiers.js";
 import { ensureWorkspaceReference } from "../src/worker/workspace-policy.js";
 import { captureVerifierArtifact, VerifierArtifactError } from "../src/shared/verifier-artifact.js";
+import { runnerVerificationBatchResultSchema } from "../src/shared/runner-contract.js";
+import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 
 function workspaceFileCriterion(id: string, artifactPath: string): ReturnType<typeof structuredIssueCriterionSchema.parse> {
   return structuredIssueCriterionSchema.parse({ id, description: "등록된 산출물 파일이 workspace 안에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath } });
@@ -150,6 +154,15 @@ test("evidence gate는 이전 Worker-local 절대 경로 hash artifact를 재사
 });
 
 function workspaceFileRunner(workspacePath: string): RunnerClient {
+  const executeArtifact = async (artifactPath: string): Promise<RunnerWorkspaceFileVerifierResult> => {
+    try {
+      const artifact = await captureVerifierArtifact(workspacePath, artifactPath);
+      return { outcome: "pass", exitCode: 0, durationMs: 1, stdoutSha256: sha256(""), stderrSha256: sha256(""), outputExcerpt: "runner artifact pass", artifact };
+    } catch (error: unknown) {
+      const message = error instanceof VerifierArtifactError ? error.message : "runner artifact error";
+      return { outcome: "fail", exitCode: 1, durationMs: 1, stdoutSha256: sha256(""), stderrSha256: sha256(message), outputExcerpt: message, artifact: null };
+    }
+  };
   return {
     assertAvailable(): void {
       // Evidence gate는 runner가 이미 checkout preflight를 통과한 경우만 다룬다.
@@ -167,17 +180,45 @@ function workspaceFileRunner(workspacePath: string): RunnerClient {
       return { outcome: "error", exitCode: null, durationMs: 0, stdoutSha256: sha256(""), stderrSha256: sha256("unused"), outputExcerpt: "unused" };
     },
     async runWorkspaceFileVerifier(input: RunnerWorkspaceFileVerifierRequest): Promise<RunnerWorkspaceFileVerifierResult> {
-      try {
-        const artifact = await captureVerifierArtifact(workspacePath, input.artifactPath);
-        return { outcome: "pass", exitCode: 0, durationMs: 1, stdoutSha256: sha256(""), stderrSha256: sha256(""), outputExcerpt: "runner artifact pass", artifact };
-      } catch (error: unknown) {
-        const message = error instanceof VerifierArtifactError ? error.message : "runner artifact error";
-        return { outcome: "fail", exitCode: 1, durationMs: 1, stdoutSha256: sha256(""), stderrSha256: sha256(message), outputExcerpt: message, artifact: null };
-      }
+      return executeArtifact(input.artifactPath);
+    },
+    async runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
+      const startedAt = new Date();
+      const workspaceFingerprint = await fingerprintVerifierWorkspace(workspacePath);
+      const results = await Promise.all(input.criteria.map(async (criterion) => {
+        if (criterion.verifierKey !== "workspace.file.v1") {
+          return { criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, outcome: "error", exitCode: null, durationMs: 0, stdoutSha256: sha256(""), stderrSha256: sha256("unsupported"), outputExcerpt: "unsupported", artifact: null };
+        }
+        const result = await executeArtifact(criterion.artifactPath);
+        return { criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, ...result };
+      }));
+      const artifactManifest = results.flatMap((result) => result.artifact ? [result.artifact] : []).sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+      return runnerVerificationBatchResultSchema.parse({
+        requestId: input.requestId,
+        registryDigest: VERIFIER_REGISTRY_DIGEST,
+        criteriaContractDigest: input.criteriaContractDigest,
+        workspaceFingerprint,
+        environmentFingerprint: { runner: "evidence-gate-test", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
+        artifactManifest,
+        artifactManifestSha256: sha256(stableJson(artifactManifest)),
+        startedAt: startedAt.toISOString(),
+        finishedAt: new Date().toISOString(),
+        results
+      });
     }
   };
 }
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value === "boolean" || typeof value === "number" || typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(",")}]`;
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(",")}}`;
+  }
+  throw new Error("test evidence에는 JSON 호환 값만 허용됩니다.");
 }
