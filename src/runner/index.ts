@@ -1,11 +1,12 @@
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { createRunnerApp } from "./app.js";
-import { DockerCommandVerifierExecutor } from "./docker-job-executor.js";
+import { DockerCommandVerifierExecutor, dockerSandboxScope } from "./docker-job-executor.js";
 import { FixedVerificationBatchExecutor } from "./verification-batch-executor.js";
 import { FixedWorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
 import { assertStageFreshnessServerReady, UnixSocketStageFreshnessValidator } from "./stage-freshness.js";
 import { CandidateWorkspaceManager } from "./candidate-workspace.js";
+import { acquireRunnerSupervisorLease } from "./supervisor-lease.js";
 import { parseWorkspaceRoots } from "../worker/workspace-policy.js";
 import { redactText } from "../shared/redaction.js";
 import { MAX_COMMAND_VERIFIER_TIMEOUT_MS } from "../shared/verifier-registry.js";
@@ -64,68 +65,86 @@ async function main(): Promise<void> {
     maxTimeoutMs,
     dependencyLockDigest
   });
-  // 이전 process가 강제 종료된 뒤 남은 같은 deployment scope job만 새 request 전에
-  // 제거한다. recovery 실패는 runner readiness를 열지 않는 startup failure다.
-  await executor.recoverOrphans();
   const workspaceFileVerifierExecutor = new FixedWorkspaceFileVerifierExecutor({ workspaceRoots });
   const stageFreshnessValidator = new UnixSocketStageFreshnessValidator({ socketPath: stageFreshnessSocket });
   const candidateWorkspaceManager = new CandidateWorkspaceManager({ stageRoot, candidateRoot });
   await candidateWorkspaceManager.assertAvailable();
-  const verificationBatchExecutor = new FixedVerificationBatchExecutor({
-    stageRoot,
-    stageVolumeName,
-    candidateVolumeName,
-    candidateWorkspaceManager,
-    commandVerifierExecutor: executor,
-    verifierImageDigestResolver: executor,
-    workspaceFileVerifierExecutor,
-    stageFreshnessValidator
-  });
-  const app = createRunnerApp({
-    token,
-    executor,
-    workspaceFileVerifierExecutor,
-    verificationBatchExecutor,
-    enableLegacyVerifierOperations: false,
-    readinessProbe: async () => {
-      await assertStageFreshnessServerReady(stageFreshnessSocket);
-      await executor.assertAvailable();
-      await candidateWorkspaceManager.assertAvailable();
-      return true;
-    },
-    maxConcurrentJobs,
-    maxTimeoutMs
-  });
-  const server = app.listen(port, "0.0.0.0", () => {
-    console.info(`trusted verifier runner가 ${port} 포트에서 준비되었습니다.`);
-  });
-  let closing = false;
-  const close = (): void => {
-    if (closing) return;
-    closing = true;
-    // listener를 먼저 닫아 새 job을 막고, 실행 중인 Docker create/wait 경로와 force-remove
-    // cleanup이 끝날 때까지 기다린다. daemon 장애는 bounded non-zero exit로 남기고 다음
-    // startup의 orphan recovery가 같은 deployment scope job만 다시 회수한다.
-    const serverClosed = new Promise<void>((resolveClose) => server.close(() => resolveClose()));
-    const forcedExit = setTimeout(() => process.exit(1), RUNNER_SHUTDOWN_TIMEOUT_MS);
-    forcedExit.unref();
-    void (async () => {
-      let failed = false;
-      try {
-        await executor.shutdown();
-        server.closeAllConnections();
-        await serverClosed;
-      } catch (error: unknown) {
-        failed = true;
-        console.error("runner 종료 cleanup 실패", redactText(error instanceof Error ? error.message : String(error)));
-      } finally {
-        clearTimeout(forcedExit);
-        process.exit(failed ? 1 : 0);
-      }
-    })();
-  };
-  process.once("SIGTERM", close);
-  process.once("SIGINT", close);
+  const supervisorLease = await acquireRunnerSupervisorLease(
+    candidateRoot,
+    dockerSandboxScope(stageVolumeName, candidateVolumeName, supervisorId)
+  );
+  try {
+    // 이전 process가 강제 종료된 뒤 남은 같은 deployment scope job만 새 request 전에
+    // 제거한다. recovery 실패는 runner readiness를 열지 않는 startup failure다.
+    await executor.recoverOrphans();
+    const verificationBatchExecutor = new FixedVerificationBatchExecutor({
+      stageRoot,
+      stageVolumeName,
+      candidateVolumeName,
+      candidateWorkspaceManager,
+      commandVerifierExecutor: executor,
+      verifierImageDigestResolver: executor,
+      workspaceFileVerifierExecutor,
+      stageFreshnessValidator
+    });
+    const app = createRunnerApp({
+      token,
+      executor,
+      workspaceFileVerifierExecutor,
+      verificationBatchExecutor,
+      enableLegacyVerifierOperations: false,
+      readinessProbe: async () => {
+        await assertStageFreshnessServerReady(stageFreshnessSocket);
+        await executor.assertAvailable();
+        await candidateWorkspaceManager.assertAvailable();
+        return true;
+      },
+      maxConcurrentJobs,
+      maxTimeoutMs
+    });
+    const server = app.listen(port, "0.0.0.0", () => {
+      console.info(`trusted verifier runner가  포트에서 준비되었습니다.`);
+    });
+    server.once("error", (error: Error) => {
+      void supervisorLease.release()
+        .catch((releaseError: unknown) => console.error("runner startup lease cleanup 실패", redactText(releaseError instanceof Error ? releaseError.message : String(releaseError))))
+        .finally(() => {
+          console.error("runner listener startup 실패", redactText(error.message));
+          process.exit(1);
+        });
+    });
+    let closing = false;
+    const close = (): void => {
+      if (closing) return;
+      closing = true;
+      // listener를 먼저 닫아 새 job을 막고, 실행 중인 Docker create/wait 경로와 force-remove
+      // cleanup이 끝날 때까지 기다린다. daemon 장애는 bounded non-zero exit로 남기고 다음
+      // startup의 orphan recovery가 같은 deployment scope job만 다시 회수한다.
+      const serverClosed = new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      const forcedExit = setTimeout(() => process.exit(1), RUNNER_SHUTDOWN_TIMEOUT_MS);
+      forcedExit.unref();
+      void (async () => {
+        let failed = false;
+        try {
+          await executor.shutdown();
+          await supervisorLease.release();
+          server.closeAllConnections();
+          await serverClosed;
+        } catch (error: unknown) {
+          failed = true;
+          console.error("runner 종료 cleanup 실패", redactText(error instanceof Error ? error.message : String(error)));
+        } finally {
+          clearTimeout(forcedExit);
+          process.exit(failed ? 1 : 0);
+        }
+      })();
+    };
+    process.once("SIGTERM", close);
+    process.once("SIGINT", close);
+  } catch (error: unknown) {
+    await supervisorLease.release().catch(() => undefined);
+    throw error;
+  }
 }
 
 function loadDependencyLockDigest(): string {

@@ -135,6 +135,7 @@ async function runPositiveStack(): Promise<void> {
     await createOrphanSentinels(stack);
     await startRunner(stack);
     await waitForRunnerReady(stack);
+    await assertDuplicateSupervisorLeaseBlocked(stack);
     await assertOwnedScopeSentinelRecovered(stack);
     await assertForeignScopeSentinelSurvived(stack);
     await assertLegacyScopeSentinelSurvived(stack);
@@ -405,6 +406,17 @@ async function createOrphanSentinel(stack: E2eStack, name: string, scope: string
     label,
     timeoutMs: 30_000
   });
+}
+
+async function assertDuplicateSupervisorLeaseBlocked(stack: E2eStack): Promise<void> {
+  const duplicate = await runComposeOptional(
+    stack,
+    ["run", "--rm", "--no-deps", "runner"],
+    "duplicate runner supervisor lease",
+    30_000
+  );
+  assert.notEqual(duplicate.exitCode, 0, "같은 scope의 두 번째 runner는 startup에 실패해야 합니다.");
+  assert.match([duplicate.stdout, duplicate.stderr].join("\n"), /runner lease가 이미/u, "중복 runner는 supervisor lease 오류를 남겨야 합니다.");
 }
 
 async function assertOwnedScopeSentinelRecovered(stack: E2eStack): Promise<void> {
