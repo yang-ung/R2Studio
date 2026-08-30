@@ -115,7 +115,7 @@ class RecordingRunnerClient implements RunnerClient {
       generation,
       controlProfile: testControlProfile,
       controlProfileReceipt: controlProfileReceipt(workspaceFingerprint, generation),
-      environmentFingerprint: { runner: "recording-runner", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
+      environmentFingerprint: { runner: "recording-runner", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST, verifierImageDigest: "c".repeat(64) },
       artifactManifest,
       artifactManifestSha256: sha256(stableJson(artifactManifest)),
       startedAt: startedAt.toISOString(),
@@ -586,6 +586,140 @@ test("Worker는 resolved verification target의 downgrade·pin 불일치·curren
   }
 });
 
+test("candidate verification target은 full pin과 verifier image digest가 정확히 일치할 때만 evidence로 소비한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-candidate-target-"));
+  const workspace = await ensureWorkspaceReference({ rootKey: "test", relativePath: "workspace" }, { test: root });
+  const candidateGenerationId = "00000000-0000-4000-8000-000000000351";
+  const parentGeneration: RunnerGenerationPin = {
+    generationId: "00000000-0000-4000-8000-000000000352",
+    contentSha256: sha256("candidate-parent-content"),
+    stageFormatVersion: 1,
+    workspace: { rootKey: "test", relativePath: "workspace" },
+    workspaceFingerprint: sha256("candidate-parent-workspace")
+  };
+  const pin: CandidateGenerationPin = {
+    executionId: candidateGenerationId,
+    binding: {
+      issueId: "00000000-0000-4000-8000-000000000353",
+      heartbeatRunId: "00000000-0000-4000-8000-000000000354",
+      executionContractRevision: 2,
+      executionContractDigest: sha256("candidate-contract")
+    },
+    inputGeneration: parentGeneration,
+    workspace: parentGeneration.workspace,
+    scopeSha256: sha256("candidate-scope"),
+    generation: {
+      generationId: candidateGenerationId,
+      contentSha256: sha256("candidate-content"),
+      stageFormatVersion: 1
+    },
+    workspaceFingerprint: sha256("candidate-workspace"),
+    changeManifestSha256: sha256("candidate-change-manifest"),
+    manifestSha256: sha256("candidate-manifest")
+  };
+  let requestedTarget: RunnerVerificationBatchRequest["verificationTarget"] | undefined;
+  const matchingRunner = runnerWithBatch(async (input) => {
+    requestedTarget = input.verificationTarget;
+    const criterion = input.criteria[0]!;
+    return batchResult(input, [{
+      criterionId: criterion.criterionId,
+      verifierKey: criterion.verifierKey,
+      verifierDefinitionDigest: criterion.verifierDefinitionDigest,
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 1,
+      stdoutSha256: emptyHash,
+      stderrSha256: emptyHash,
+      outputExcerpt: "candidate full pin pass",
+      artifact: null
+    }]);
+  });
+  const replayedPin: CandidateGenerationPin = {
+    ...pin,
+    manifestSha256: sha256("candidate-replayed-manifest")
+  };
+  const replayedRunner = runnerWithBatch(async (input) => {
+    const criterion = input.criteria[0]!;
+    return batchResult(input, [{
+      criterionId: criterion.criterionId,
+      verifierKey: criterion.verifierKey,
+      verifierDefinitionDigest: criterion.verifierDefinitionDigest,
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 1,
+      stdoutSha256: emptyHash,
+      stderrSha256: emptyHash,
+      outputExcerpt: "candidate replayed manifest",
+      artifact: null
+    }], {
+      workspaceFingerprint: replayedPin.workspaceFingerprint,
+      generation: replayedPin.generation,
+      resolvedVerificationTarget: { kind: "candidate", pin: replayedPin },
+      controlProfileReceipt: controlProfileReceipt(replayedPin.workspaceFingerprint, replayedPin.generation)
+    });
+  });
+  const imageMismatchRunner = runnerWithBatch(async (input) => {
+    const criterion = input.criteria[0]!;
+    return batchResult(input, [{
+      criterionId: criterion.criterionId,
+      verifierKey: criterion.verifierKey,
+      verifierDefinitionDigest: criterion.verifierDefinitionDigest,
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 1,
+      stdoutSha256: emptyHash,
+      stderrSha256: emptyHash,
+      outputExcerpt: "candidate different image",
+      artifact: null
+    }], {
+      environmentFingerprint: {
+        runner: "runner-client-test",
+        node: process.version,
+        platform: process.platform,
+        arch: process.arch,
+        registryDigest: VERIFIER_REGISTRY_DIGEST,
+        verifierImageDigest: "d".repeat(64)
+      }
+    });
+  });
+  try {
+    const criteria = criteriaFromInput([{ id: "npm-test", description: "candidate full pin과 verifier image가 동일해야 한다.", verifierKey: "npm.test.v1", verifierConfig: {} }]);
+    const matching = await evaluateVerificationBatch({
+      criteria,
+      workspace,
+      verificationTarget: { kind: "candidate", pin },
+      expectedVerifierImageDigest: "c".repeat(64),
+      runnerClient: matchingRunner
+    });
+    assert.equal(matching.outcome, "passed");
+    assert.deepEqual(requestedTarget, { kind: "candidate", pin });
+    assert.deepEqual(matching.resolvedVerificationTarget, { kind: "candidate", pin });
+
+    const replayed = await evaluateVerificationBatch({
+      criteria,
+      workspace,
+      verificationTarget: { kind: "candidate", pin },
+      runnerClient: replayedRunner
+    });
+    assert.equal(replayed.outcome, "error");
+    assert.equal(replayed.resolvedVerificationTarget, null);
+    assert.match(replayed.results[0]?.outputExcerpt ?? "", /candidate full pin과 일치하지 않습니다/);
+
+    const imageMismatch = await evaluateVerificationBatch({
+      criteria,
+      workspace,
+      verificationTarget: { kind: "candidate", pin },
+      expectedVerifierImageDigest: "c".repeat(64),
+      runnerClient: imageMismatchRunner
+    });
+    assert.equal(imageMismatch.outcome, "error");
+    assert.equal(imageMismatch.resolvedVerificationTarget, null);
+    assert.match(imageMismatch.results[0]?.outputExcerpt ?? "", /verifier image digest가 Builder evidence와 일치하지 않습니다/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("in-process runner가 모순된 verifier 결과를 반환해도 PASS evidence로 저장하지 않는다", async () => {
   const root = await mkdtemp(join(tmpdir(), "r2studio-runner-invalid-result-"));
   const workspace = await ensureWorkspaceReference({ rootKey: "test", relativePath: "workspace" }, { test: root });
@@ -754,7 +888,7 @@ function batchResult(input: RunnerVerificationBatchRequest, results: readonly Re
     generation,
     controlProfile: testControlProfile,
     controlProfileReceipt: controlProfileReceipt(workspaceFingerprint, generation),
-    environmentFingerprint: { runner: "runner-client-test", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
+    environmentFingerprint: { runner: "runner-client-test", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST, verifierImageDigest: "c".repeat(64) },
     artifactManifest,
     artifactManifestSha256: sha256(stableJson(artifactManifest)),
     startedAt,

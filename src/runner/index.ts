@@ -77,6 +77,7 @@ async function main(): Promise<void> {
     candidateVolumeName,
     candidateWorkspaceManager,
     commandVerifierExecutor: executor,
+    verifierImageDigestResolver: executor,
     workspaceFileVerifierExecutor,
     stageFreshnessValidator
   });

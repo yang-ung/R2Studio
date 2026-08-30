@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { artifactManifestEntrySchema, relativeArtifactPathSchema } from "./verifier-artifact.js";
 import { runnerGenerationPinSchema, runnerGenerationSchema, runnerWorkspaceReferenceSchema, type RunnerWorkspaceReference } from "./runner-generation.js";
-import { candidateGenerationPinSchema } from "./candidate-generation.js";
+import { candidateExecutionBindingSchema, candidateGenerationPinSchema } from "./candidate-generation.js";
 
 export const isolatedRunnerOperations = ["codex", "command_verifier", "workspace_file_verifier", "verification_batch"] as const;
 export type IsolatedRunnerOperation = (typeof isolatedRunnerOperations)[number];
@@ -90,6 +90,30 @@ export const runnerVerificationTargetSchema = z.discriminatedUnion("kind", [
 ]);
 
 export type RunnerVerificationTarget = z.infer<typeof runnerVerificationTargetSchema>;
+
+/**
+ * full candidate pin은 future runner-owned producer가 발급한 내부 receipt에서만
+ * Worker로 전달한다. Runtime, checkpoint, 공개 API DTO에는 이 값을 노출하지 않는다.
+ */
+export const runnerCandidateReceiptRequestSchema = z.object({
+  executionId: z.string().uuid(),
+  binding: candidateExecutionBindingSchema,
+  // Builder만 current parent와 raw source freshness를 전후로 다시 확인한다. Reviewer는
+  // 이미 Builder가 pin한 sealed candidate를 historical evidence로 재현한다.
+  requireCurrentParent: z.boolean()
+}).strict();
+
+export type RunnerCandidateReceiptRequest = z.infer<typeof runnerCandidateReceiptRequestSchema>;
+
+export const runnerCandidateReceiptSchema = z.object({
+  pin: candidateGenerationPinSchema
+}).strict().superRefine((value, context) => {
+  if (value.pin.executionId !== value.pin.generation.generationId) {
+    context.addIssue({ code: "custom", path: ["pin"], message: "candidate receipt execution ID와 generation ID가 일치하지 않습니다." });
+  }
+});
+
+export type RunnerCandidateReceipt = z.infer<typeof runnerCandidateReceiptSchema>;
 
 /** current pointer는 batch 시작 시 historical stage pin으로 해석해 response에 고정한다. */
 export const runnerResolvedVerificationTargetSchema = z.discriminatedUnion("kind", [
@@ -214,7 +238,10 @@ export const runnerVerificationBatchResultSchema = z.object({
     node: z.string().min(1).max(120),
     platform: z.string().min(1).max(120),
     arch: z.string().min(1).max(120),
-    registryDigest: sha256Schema
+    registryDigest: sha256Schema,
+    // Docker가 tag를 실제 job image ID로 해석한 값이다. local hash evidence이며 OCI
+    // 서명·attestation 또는 독립 evaluator provenance를 뜻하지 않는다.
+    verifierImageDigest: sha256Schema
   }).strict(),
   artifactManifest: z.array(artifactManifestEntrySchema).max(30),
   artifactManifestSha256: sha256Schema,

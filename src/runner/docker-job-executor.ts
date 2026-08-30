@@ -20,7 +20,8 @@ import {
   resolveTrustedVerifierWorkspace,
   type CommandVerifierExecutionOptions,
   type CommandVerifierExecutor,
-  type ResolvedVerifierWorkspace
+  type ResolvedVerifierWorkspace,
+  type VerifierImageDigestResolver
 } from "./verifier-executor.js";
 import { resolveWorkspaceReference } from "../worker/workspace-policy.js";
 
@@ -78,7 +79,8 @@ export interface DockerJobExecutorOptions {
 }
 
 export interface DockerJobSpec {
-  imageReference: string;
+  /** batch 시작 시 해석한 immutable Docker image ID (`sha256:<64 hex>`)다. */
+  imageId: string;
   command: readonly string[];
   inputVolumeName: string;
   sandboxScope: string;
@@ -99,6 +101,8 @@ export interface DockerJobSandboxResult {
 
 export interface DockerJobSandbox {
   assertAvailable(imageReference: string, inputVolumeNames: readonly string[]): Promise<void>;
+  /** mutable tag를 batch 시작 시 한 번만 Docker image ID로 해석한다. */
+  resolveImageId(imageReference: string): Promise<string>;
   execute(spec: DockerJobSpec): Promise<DockerJobSandboxResult>;
   recoverOrphans?(): Promise<void>;
   shutdown?(): Promise<void>;
@@ -108,7 +112,8 @@ export interface DockerJobSandbox {
  * Supervisor가 Docker API에 전달할 필드를 닫힌 집합으로 만든다. request payload가
  * command·env·mount·network를 지정할 수 없도록 이 함수 외에는 job config를 만들지 않는다.
  */
-export function dockerContainerCreatePayload(spec: DockerJobSpec, imageId: string): Record<string, unknown> {
+export function dockerContainerCreatePayload(spec: DockerJobSpec): Record<string, unknown> {
+  const imageId = assertDockerImageId(spec.imageId);
   assertDockerInputMountSpec(spec.inputVolumeName, spec.workspaceSubpath);
   return {
     Image: imageId,
@@ -167,7 +172,7 @@ export function dockerContainerCreatePayload(spec: DockerJobSpec, imageId: strin
  * command child를 persistent supervisor PID namespace에서 분리한다. Docker daemon 또는
  * image가 없으면 local process fallback이 아니라 runner readiness를 fail-closed 한다.
  */
-export class DockerCommandVerifierExecutor implements CommandVerifierExecutor {
+export class DockerCommandVerifierExecutor implements CommandVerifierExecutor, VerifierImageDigestResolver {
   private activeJobs = 0;
   private closing = false;
   private shutdownPromise: Promise<void> | undefined;
@@ -189,6 +194,16 @@ export class DockerCommandVerifierExecutor implements CommandVerifierExecutor {
 
   public async assertAvailable(): Promise<void> {
     await this.sandbox.assertAvailable(this.options.jobImage, [this.options.stageVolumeName, this.options.candidateVolumeName]);
+  }
+
+  /**
+   * 배치가 시작할 때 mutable image reference를 한 번만 Docker image ID로 해석한다.
+   * 이 값은 이후 모든 baseline/criterion container create에 그대로 전달된다.
+   */
+  public async resolveVerifierImageDigest(): Promise<string> {
+    if (this.closing) throw new RunnerRequestError(503, "Docker verifier supervisor가 종료 중입니다.");
+    const imageId = await this.sandbox.resolveImageId(this.options.jobImage);
+    return dockerImageDigest(imageId);
   }
 
   /**
@@ -250,9 +265,13 @@ export class DockerCommandVerifierExecutor implements CommandVerifierExecutor {
         ? resolvedDockerInputMount(resolvedTarget, this.options.stageVolumeName, this.options.candidateVolumeName)
         : await resolvedStageInputMount(stageRoot, generation, workspace.path, this.options.stageVolumeName);
       const mode = imageOwnedVerifierMode(definition);
+      // batch가 넘긴 digest는 기준 verifier 실행 전체에 공통이며, legacy direct 호출도
+      // create 전에 tag를 ID로 해석해 mutable tag를 container에 넘기지 않는다.
+      const imageId = `sha256:${executionOptions.verifierImageDigest ?? await this.resolveVerifierImageDigest()}`;
+      assertDockerImageId(imageId);
       if (this.closing) throw new RunnerRequestError(503, "Docker verifier supervisor가 종료 중입니다.");
       const result = await this.sandbox.execute({
-        imageReference: this.options.jobImage,
+        imageId,
         command: imageOwnedDockerVerifierCommand(mode, definition.timeoutMs),
         inputVolumeName: inputMount.inputVolumeName,
         sandboxScope: this.sandboxScope,
@@ -311,6 +330,12 @@ export class DockerEngineJobSandbox implements DockerJobSandbox {
     volumes.forEach((volume, index) => assertDockerVolume(volume, inputVolumeNames[index]!));
   }
 
+  public async resolveImageId(imageReference: string): Promise<string> {
+    this.assertOpen();
+    const image = await this.api.getJson("GET", `/images/${encodeURIComponent(imageReference)}/json`);
+    return assertDockerImage(image);
+  }
+
   public async recoverOrphans(): Promise<void> {
     this.assertOpen();
     const filters = encodeURIComponent(JSON.stringify({ label: ["com.r2studio.sandbox=verifier-v1", `${SANDBOX_SCOPE_VERSION_LABEL}=${SANDBOX_SCOPE_VERSION}`, `${SANDBOX_SCOPE_LABEL}=${this.sandboxScope}`] }));
@@ -344,18 +369,19 @@ export class DockerEngineJobSandbox implements DockerJobSandbox {
     let primaryError: unknown;
     let result: DockerJobSandboxResult | undefined;
     try {
-      const image = await this.api.getJson("GET", `/images/${encodeURIComponent(spec.imageReference)}/json`);
-      const imageId = assertDockerImage(image);
+      // `spec.imageId`는 batch 시작 시 해석된 local image ID다. 여기서 tag를 다시
+      // 조회하면 baseline과 criterion이 서로 다른 image를 실행할 수 있다.
+      const imageId = assertDockerImageId(spec.imageId);
       this.assertOpen();
       // create 응답이 유실돼도 deterministic name으로 force-remove를 시도할 수 있게 target을
       // 먼저 기록한다. job은 runner 요청으로 입력된 이름을 절대 쓰지 않는다.
       cleanupTarget = containerName;
       this.activeContainerNames.add(containerName);
-      const create = await this.api.getJson("POST", `/containers/create?name=${encodeURIComponent(containerName)}`, dockerContainerCreatePayload(spec, imageId));
+      const create = await this.api.getJson("POST", `/containers/create?name=${encodeURIComponent(containerName)}`, dockerContainerCreatePayload(spec));
       cleanupTarget = assertContainerId(create);
       this.assertOpen();
       const inspectBeforeStart = await this.api.getJson("GET", `/containers/${encodeURIComponent(cleanupTarget)}/json`);
-      assertDockerSandboxInspect(inspectBeforeStart, spec, imageId);
+      assertDockerSandboxInspect(inspectBeforeStart, spec);
       this.assertOpen();
       await this.api.getJson("POST", `/containers/${encodeURIComponent(cleanupTarget)}/start`);
       const waited = await this.waitForContainer(cleanupTarget, spec.timeoutMs);
@@ -759,9 +785,17 @@ function assertSeccompAvailable(value: unknown): void {
 }
 
 function assertDockerImage(value: unknown): string {
-  const id = record(value).Id;
+  return assertDockerImageId(record(value).Id);
+}
+
+function assertDockerImageId(value: unknown): string {
+  const id = value;
   if (typeof id !== "string" || !/^sha256:[a-f0-9]{64}$/u.test(id)) throw new Error("Docker verifier image digest를 확인할 수 없습니다.");
   return id;
+}
+
+function dockerImageDigest(imageId: string): string {
+  return assertDockerImageId(imageId).slice("sha256:".length);
 }
 
 /**
@@ -802,7 +836,8 @@ function assertWaitExitCode(value: unknown): number | null {
   return statusCode;
 }
 
-export function assertDockerSandboxInspect(value: unknown, spec: DockerJobSpec, imageId: string): void {
+export function assertDockerSandboxInspect(value: unknown, spec: DockerJobSpec): void {
+  const imageId = assertDockerImageId(spec.imageId);
   const inspected = record(value);
   const config = record(inspected.Config);
   const hostConfig = record(inspected.HostConfig);

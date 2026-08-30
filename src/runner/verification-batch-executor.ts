@@ -24,7 +24,7 @@ import { CONTROL_PLANE_VERIFIER_PROFILE_EVIDENCE } from "./control-plane-verifie
 import { RunnerRequestError } from "./contracts.js";
 import { resolveCurrentStageGeneration, resolvePinnedStageGeneration, type ResolvedStageGeneration } from "./stage-generation.js";
 import type { StageFreshnessValidator } from "./stage-freshness.js";
-import type { CommandVerifierExecutor, ResolvedVerifierWorkspace } from "./verifier-executor.js";
+import type { CommandVerifierExecutor, ResolvedVerifierWorkspace, VerifierImageDigestResolver } from "./verifier-executor.js";
 import type { WorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
 
 export interface VerificationBatchExecutor {
@@ -38,6 +38,7 @@ export interface FixedVerificationBatchExecutorOptions {
   /** stage-only test/legacy embedding은 candidate target을 422로 닫아 둔다. */
   candidateWorkspaceManager?: CandidateWorkspaceManager;
   commandVerifierExecutor: CommandVerifierExecutor;
+  verifierImageDigestResolver: VerifierImageDigestResolver;
   workspaceFileVerifierExecutor: WorkspaceFileVerifierExecutor;
   stageFreshnessValidator: StageFreshnessValidator;
 }
@@ -62,6 +63,7 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
     const startedAt = new Date();
     this.assertCriteria(input.criteria);
     const target = await this.resolveVerificationTarget(input.verificationTarget);
+    const verifierImageDigest = await this.resolveVerifierImageDigest();
     if (target.requiresCurrentStageFreshness) {
       await this.options.stageFreshnessValidator.assertFresh(target.workspace, {
         generation: target.generation,
@@ -69,7 +71,7 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
       });
     }
 
-    const controlProfileResult = await this.executeControlProfileBaseline(target);
+    const controlProfileResult = await this.executeControlProfileBaseline(target, verifierImageDigest);
     const results: RunnerVerificationBatchCriterionResult[] = [];
     for (const criterion of input.criteria) {
       if (criterion.verifierKey === "workspace.file.v1") {
@@ -97,7 +99,7 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
           timeoutMs: definition.timeoutMs,
           workspaceFingerprint: target.workspaceFingerprint,
           workspace: target.workspace
-        }, { resolvedWorkspace: target.verifierWorkspace });
+        }, { resolvedWorkspace: target.verifierWorkspace, verifierImageDigest });
       results.push({ criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, artifact: null, ...result });
     }
 
@@ -133,7 +135,8 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
         node: process.version,
         platform: process.platform,
         arch: process.arch,
-        registryDigest: VERIFIER_REGISTRY_DIGEST
+        registryDigest: VERIFIER_REGISTRY_DIGEST,
+        verifierImageDigest
       },
       artifactManifest,
       artifactManifestSha256: sha256(stableJson(artifactManifest)),
@@ -240,7 +243,7 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
   }
 
   /** Issue가 workspace.file만 요청해도 fixed typecheck/profile baseline은 항상 먼저 실행한다. */
-  private async executeControlProfileBaseline(target: ResolvedBatchVerificationTarget) {
+  private async executeControlProfileBaseline(target: ResolvedBatchVerificationTarget, verifierImageDigest: string) {
     const definition = getVerifierDefinition("npm.typecheck.v1");
     const definitionDigest = verifierDefinitionDigest("npm.typecheck.v1");
     if (!definition || definition.kind !== "command" || !definitionDigest) {
@@ -252,11 +255,19 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
       timeoutMs: definition.timeoutMs,
       workspaceFingerprint: target.workspaceFingerprint,
       workspace: target.workspace
-    }, { resolvedWorkspace: target.verifierWorkspace });
+    }, { resolvedWorkspace: target.verifierWorkspace, verifierImageDigest });
     if (result.outcome !== "pass" || result.exitCode !== 0) {
       throw new RunnerRequestError(422, "control-plane verifier profile baseline이 PASS가 아닙니다.");
     }
     return result;
+  }
+
+  private async resolveVerifierImageDigest(): Promise<string> {
+    const digest = await this.options.verifierImageDigestResolver.resolveVerifierImageDigest();
+    if (!/^[a-f0-9]{64}$/u.test(digest)) {
+      throw new RunnerRequestError(422, "runner verifier image digest가 SHA-256 hex가 아닙니다.");
+    }
+    return digest;
   }
 }
 

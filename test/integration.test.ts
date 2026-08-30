@@ -22,9 +22,10 @@ import {
   type RunnerWorkspaceFileVerifierResult
 } from "../src/worker/runner-client.js";
 import { DeterministicRuntime, type LlmRuntime, type RuntimeInvocation, type RuntimeResult } from "../src/worker/runtime.js";
-import { CompanyWorker } from "../src/worker/worker.js";
+import { CompanyWorker, type TrustedCandidateReceiptProvider, type TrustedCandidateReceiptRequest } from "../src/worker/worker.js";
 import { captureVerifierArtifact, VerifierArtifactError } from "../src/shared/verifier-artifact.js";
-import { runnerVerificationBatchResultSchema, type RunnerResolvedVerificationTarget } from "../src/shared/runner-contract.js";
+import { runnerVerificationBatchResultSchema, runnerVerificationTargetSchema, type RunnerResolvedVerificationTarget } from "../src/shared/runner-contract.js";
+import { candidateWorkspaceScopeSha256, type CandidateGenerationPin } from "../src/shared/candidate-generation.js";
 import { VERIFIER_REGISTRY_DIGEST, verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
 import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.js";
 import { resolveWorkspaceReference } from "../src/worker/workspace-policy.js";
@@ -149,7 +150,10 @@ function withExecutionContract(body: unknown): unknown {
  * DB/Worker 통합은 runner HTTP 경계가 아니라 상태 전이와 evidence persistence를
  * 검증한다. artifact 읽기는 Worker 구현이 아닌 runner contract double에 한정한다.
  */
-function integrationRunner(): RunnerClient {
+function integrationRunner(options: {
+  /** candidate writer를 열지 않고 Worker의 receipt 소비/persistence를 검증하는 test-only source다. */
+  resolveCandidateWorkspace?: (pin: CandidateGenerationPin) => string | undefined;
+} = {}): RunnerClient {
   const snapshots = new Map<string, {
     workspacePath: string;
     workspace: { rootKey: string; relativePath: string };
@@ -190,12 +194,15 @@ function integrationRunner(): RunnerClient {
     },
     async runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
       const startedAt = new Date();
+      // Reviewer가 DB persistence metadata를 target DTO에 섞으면 실제 runner HTTP의
+      // strict schema와 동일하게 이 fixture도 실패시킨다.
+      const verificationTarget = runnerVerificationTargetSchema.parse(input.verificationTarget);
       let workspacePath: string;
       let workspaceFingerprint: string;
       let generation: { generationId: string; contentSha256: string; stageFormatVersion: 1 };
       let resolvedVerificationTarget: RunnerResolvedVerificationTarget;
-      if (input.verificationTarget.kind === "stage_pin") {
-        const pin = input.verificationTarget.pin;
+      if (verificationTarget.kind === "stage_pin") {
+        const pin = verificationTarget.pin;
         const snapshot = snapshots.get(pin.generationId);
         if (
           !snapshot
@@ -214,10 +221,20 @@ function integrationRunner(): RunnerClient {
           stageFormatVersion: pin.stageFormatVersion
         };
         resolvedVerificationTarget = { kind: "stage_pin", pin };
-      } else if (input.verificationTarget.kind === "candidate") {
-        throw new Error("integration runner fixture는 candidate verification target을 DB workflow에 연결하지 않습니다.");
+      } else if (verificationTarget.kind === "candidate") {
+        const pin = verificationTarget.pin;
+        const candidateWorkspacePath = options.resolveCandidateWorkspace?.(pin);
+        if (!candidateWorkspacePath) throw new Error("integration runner fixture는 허용된 sealed candidate target만 검증할 수 있습니다.");
+        const observedWorkspaceFingerprint = await fingerprintVerifierWorkspace(candidateWorkspacePath);
+        if (observedWorkspaceFingerprint !== pin.workspaceFingerprint) {
+          throw new Error("integration runner fixture의 candidate workspace fingerprint가 sealed pin과 일치하지 않습니다.");
+        }
+        workspacePath = candidateWorkspacePath;
+        workspaceFingerprint = observedWorkspaceFingerprint;
+        generation = pin.generation;
+        resolvedVerificationTarget = { kind: "candidate", pin };
       } else {
-        const targetWorkspace = input.verificationTarget.workspace;
+        const targetWorkspace = verificationTarget.workspace;
         const workspace = await resolveWorkspaceReference(targetWorkspace);
         workspacePath = workspace.path;
         workspaceFingerprint = await fingerprintVerifierWorkspace(workspace.path);
@@ -260,7 +277,14 @@ function integrationRunner(): RunnerClient {
         generation,
         controlProfile: integrationControlProfile,
         controlProfileReceipt: integrationControlProfileReceipt(workspaceFingerprint, generation),
-        environmentFingerprint: { runner: "integration-runner", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
+        environmentFingerprint: {
+          runner: "integration-runner",
+          node: process.version,
+          platform: process.platform,
+          arch: process.arch,
+          registryDigest: VERIFIER_REGISTRY_DIGEST,
+          verifierImageDigest: "c".repeat(64)
+        },
         artifactManifest,
         artifactManifestSha256: sha256(stableJson(artifactManifest)),
         startedAt: startedAt.toISOString(),
@@ -271,8 +295,13 @@ function integrationRunner(): RunnerClient {
   };
 }
 
-function workerWithTestRunner(pool: pg.Pool, runtime?: LlmRuntime, runner: RunnerClient = integrationRunner()): CompanyWorker {
-  return new CompanyWorker(pool, runtime, runner);
+function workerWithTestRunner(
+  pool: pg.Pool,
+  runtime?: LlmRuntime,
+  runner: RunnerClient = integrationRunner(),
+  trustedCandidateReceiptProvider?: TrustedCandidateReceiptProvider
+): CompanyWorker {
+  return new CompanyWorker(pool, runtime, runner, trustedCandidateReceiptProvider);
 }
 
 function workspaceFileError(message: string, startedAt: number): RunnerWorkspaceFileVerifierResult {
@@ -315,6 +344,31 @@ test("verification generation pin migration은 nullable legacy 호환 열과 sou
       "issue_verification_runs_generation_stage_format_check",
       "issue_verification_runs_generation_workspace_reference_check",
       "issues_review_source_verification_run_fk"
+    ]);
+  } finally {
+    await pool.end();
+  }
+});
+
+test("candidate verification provenance migration은 target·full pin·image digest를 legacy row와 분리해 저장한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  try {
+    const [migration, columns, constraints] = await Promise.all([
+      pool.query<{ name: string }>("SELECT name FROM schema_migrations WHERE name = '014_candidate_verification_provenance.sql'"),
+      pool.query<{ columnName: string; isNullable: string }>("SELECT column_name AS \"columnName\", is_nullable AS \"isNullable\" FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'issue_verification_runs' AND column_name = ANY($1::text[]) ORDER BY column_name", [["candidate_provenance", "verification_target_kind", "verifier_image_digest"]]),
+      pool.query<{ conname: string }>("SELECT conname FROM pg_constraint WHERE conname = ANY($1::text[]) ORDER BY conname", [["issue_verification_runs_candidate_provenance_binding_check", "issue_verification_runs_candidate_provenance_shape_check", "issue_verification_runs_resolved_target_evidence_check", "issue_verification_runs_verification_target_kind_check"]])
+    ]);
+    assert.equal(migration.rowCount, 1);
+    assert.deepEqual(columns.rows, [
+      { columnName: "candidate_provenance", isNullable: "YES" },
+      { columnName: "verification_target_kind", isNullable: "YES" },
+      { columnName: "verifier_image_digest", isNullable: "YES" }
+    ]);
+    assert.deepEqual(constraints.rows.map((row) => row.conname), [
+      "issue_verification_runs_candidate_provenance_binding_check",
+      "issue_verification_runs_candidate_provenance_shape_check",
+      "issue_verification_runs_resolved_target_evidence_check",
+      "issue_verification_runs_verification_target_kind_check"
     ]);
   } finally {
     await pool.end();
@@ -1089,6 +1143,248 @@ test("만료된 Issue lease의 Runtime 오류는 현재 상태를 덮지 않고 
       await pool.query("DELETE FROM issues WHERE id = $1", [issueId]);
     }
     await restoreAgents(pool, priorAgents);
+    await pool.end();
+  }
+});
+
+test("trusted candidate receipt은 Builder·Reviewer의 exact full pin/image evidence로만 DB 상태 전이를 연다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const workspaceRoot = join(process.cwd(), "runtime", "agents");
+  await mkdir(workspaceRoot, { recursive: true });
+  const workspace = await mkdtemp(join(workspaceRoot, "r2studio-candidate-receipt-"));
+  const issueIds: string[] = [];
+  const priorAgents = await snapshotAgents(pool);
+  const candidateTargets: CandidateGenerationPin[] = [];
+  const receiptRequests: TrustedCandidateReceiptRequest[] = [];
+  const runner = integrationRunner({
+    resolveCandidateWorkspace(pin): string {
+      candidateTargets.push(pin);
+      return workspace;
+    }
+  });
+  const runtime: LlmRuntime = {
+    async run(): Promise<RuntimeResult> {
+      return {
+        summary: "candidate receipt integration",
+        taskPatch: { status: "done", nextAction: "Reviewer evidence를 요청합니다." },
+        checkpoint: { artifacts: ["report.md"], verification: [], blockers: [], nextAction: "sealed candidate verifier 결과를 기다립니다." }
+      };
+    }
+  };
+  const receiptForRequest = async (input: TrustedCandidateReceiptRequest, issueId = input.issueId) => {
+    const executionId = randomUUID();
+    const workspaceFingerprint = await fingerprintVerifierWorkspace(workspace);
+    const inputGeneration = {
+      generationId: randomUUID(),
+      contentSha256: sha256(`candidate-parent:${input.heartbeatRunId}`),
+      stageFormatVersion: 1 as const,
+      workspace: input.workspace,
+      workspaceFingerprint
+    };
+    return {
+      pin: {
+        executionId,
+        binding: {
+          issueId,
+          heartbeatRunId: input.heartbeatRunId,
+          executionContractRevision: input.executionContractRevision,
+          executionContractDigest: input.executionContractDigest
+        },
+        inputGeneration,
+        workspace: input.workspace,
+        scopeSha256: candidateWorkspaceScopeSha256(input.scope),
+        generation: {
+          generationId: executionId,
+          contentSha256: sha256(`candidate-generation:${executionId}`),
+          stageFormatVersion: 1 as const
+        },
+        workspaceFingerprint,
+        changeManifestSha256: sha256(`candidate-changes:${executionId}`),
+        manifestSha256: sha256(`candidate-manifest:${executionId}`)
+      }
+    };
+  };
+  const validProvider: TrustedCandidateReceiptProvider = {
+    async resolveBuilderCandidateReceipt(input) {
+      receiptRequests.push(input);
+      return receiptForRequest(input);
+    }
+  };
+
+  try {
+    await writeFile(join(workspace, "report.md"), "sealed candidate report", "utf8");
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, basename(workspace), JSON.stringify(["filesystem", "git", "test"])]);
+    const issue = await request<{ id: string }>("/api/issues", "POST", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: builderAgentId,
+      title: "Trusted candidate receipt evidence",
+      description: "Runtime 결과가 아닌 내부 provider receipt만 candidate verification target으로 사용한다.",
+      acceptanceCriteria: [workspaceCriterion("report", "report.md")],
+      executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 4, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 2, maxExternalActions: 0 } }),
+      priority: 1
+    });
+    issueIds.push(issue.id);
+
+    assert.equal(await workerWithTestRunner(pool, runtime, runner, validProvider).tick(), 1);
+    const builderState = await pool.query<{ status: string }>("SELECT status::text AS status FROM issues WHERE id = $1", [issue.id]);
+    const builderEvidence = await pool.query<{
+      heartbeatRunId: string | null;
+      targetKind: string | null;
+      candidateProvenance: { pin: CandidateGenerationPin; verifierImageDigest: string } | null;
+      verifierImageDigest: string | null;
+    }>("SELECT heartbeat_run_id AS \"heartbeatRunId\", verification_target_kind AS \"targetKind\", candidate_provenance AS \"candidateProvenance\", verifier_image_digest AS \"verifierImageDigest\" FROM issue_verification_runs WHERE issue_id = $1 AND source = 'worker'", [issue.id]);
+    assert.equal(builderState.rows[0]?.status, "in_review");
+    assert.equal(receiptRequests.length, 1);
+    assert.deepEqual(receiptRequests[0]?.scope, { includePaths: ["."], excludePaths: [] });
+    assert.equal(builderEvidence.rows[0]?.targetKind, "candidate");
+    assert.equal(builderEvidence.rows[0]?.verifierImageDigest, "c".repeat(64));
+    assert.equal(builderEvidence.rows[0]?.candidateProvenance?.verifierImageDigest, "c".repeat(64));
+    const builderTarget = candidateTargets[0];
+    assert.ok(builderTarget);
+    if (!builderTarget) throw new Error("Builder candidate target이 runner fixture에 전달되지 않았습니다.");
+    assert.deepEqual(builderEvidence.rows[0]?.candidateProvenance?.pin, builderTarget);
+    assert.equal(builderTarget.binding.issueId, issue.id);
+    assert.equal(builderTarget.binding.heartbeatRunId, builderEvidence.rows[0]?.heartbeatRunId);
+    await pool.query(
+      "INSERT INTO activity_events (company_id, issue_id, actor_type, event_type, payload) VALUES ($1, $2, 'system', 'candidate.legacy.payload', $3)",
+      [COMPANY_ID, issue.id, JSON.stringify({ verificationTargetKind: "candidate", executionId: builderTarget.executionId, generationId: builderTarget.executionId, generationContentSha256: builderTarget.generation.contentSha256, candidateProvenance: { pin: builderTarget } })]
+    );
+
+    const publicActivity = await request<{
+      events: Array<{ eventType: string; payload: Record<string, unknown> }>;
+      verificationRuns: Array<{
+        verificationTargetKind: string | null;
+        workspaceFingerprint: string | null;
+        generationId: string | null;
+        generationContentSha256: string | null;
+        generationStageFormatVersion: number | null;
+        generationWorkspaceRootKey: string | null;
+        generationWorkspaceRelativePath: string | null;
+        verifierImageDigest: string | null;
+        environmentFingerprint: Record<string, unknown>;
+        candidateProvenance?: unknown;
+      }>;
+    }>(`/api/issues/${issue.id}/activity`, "GET");
+    const publicCandidateRun = publicActivity.verificationRuns.find((run) => run.verificationTargetKind === "candidate");
+    assert.ok(publicCandidateRun);
+    assert.equal(publicCandidateRun?.workspaceFingerprint, null);
+    assert.equal(publicCandidateRun?.generationId, null);
+    assert.equal(publicCandidateRun?.generationContentSha256, null);
+    assert.equal(publicCandidateRun?.generationStageFormatVersion, null);
+    assert.equal(publicCandidateRun?.generationWorkspaceRootKey, null);
+    assert.equal(publicCandidateRun?.generationWorkspaceRelativePath, null);
+    assert.equal(publicCandidateRun?.verifierImageDigest, "c".repeat(64));
+    assert.equal(Object.hasOwn(publicCandidateRun?.environmentFingerprint ?? {}, "controlProfileReceipt"), false);
+    assert.equal(Object.hasOwn(publicCandidateRun ?? {}, "candidateProvenance"), false);
+    const publicLegacyCandidateEvent = publicActivity.events.find((event) => event.eventType === "candidate.legacy.payload");
+    assert.ok(publicLegacyCandidateEvent);
+    assert.equal(Object.hasOwn(publicLegacyCandidateEvent?.payload ?? {}, "executionId"), false);
+    assert.equal(Object.hasOwn(publicLegacyCandidateEvent?.payload ?? {}, "generationId"), false);
+    assert.equal(Object.hasOwn(publicLegacyCandidateEvent?.payload ?? {}, "candidateProvenance"), false);
+    assert.equal(JSON.stringify(publicActivity).includes(builderTarget.executionId), false);
+
+    await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [builderAgentId]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [reviewerAgentId, basename(workspace), JSON.stringify(["filesystem", "git", "test"])]);
+    assert.equal(await workerWithTestRunner(pool, undefined, runner).tick(), 1);
+    const reviewerEvidence = await pool.query<{
+      id: string;
+      targetKind: string | null;
+      candidateProvenance: { pin: CandidateGenerationPin; verifierImageDigest: string } | null;
+      verifierImageDigest: string | null;
+    }>("SELECT id, verification_target_kind AS \"targetKind\", candidate_provenance AS \"candidateProvenance\", verifier_image_digest AS \"verifierImageDigest\" FROM issue_verification_runs WHERE issue_id = $1 AND source = 'reviewer'", [issue.id]);
+    assert.equal(receiptRequests.length, 1);
+    assert.equal(candidateTargets.length, 2);
+    assert.deepEqual(candidateTargets[1], builderTarget);
+    assert.equal(reviewerEvidence.rows[0]?.targetKind, "candidate");
+    assert.equal(reviewerEvidence.rows[0]?.verifierImageDigest, "c".repeat(64));
+    assert.deepEqual(reviewerEvidence.rows[0]?.candidateProvenance?.pin, builderTarget);
+
+    const reviewState = await pool.query<{ status: string; statusVersion: number }>("SELECT status::text AS status, status_version AS \"statusVersion\" FROM issues WHERE id = $1", [issue.id]);
+    const reviewStatusVersion = reviewState.rows[0]?.statusVersion;
+    const reviewerEvidenceId = reviewerEvidence.rows[0]?.id;
+    assert.equal(reviewState.rows[0]?.status, "in_review");
+    assert.ok(reviewStatusVersion);
+    assert.ok(reviewerEvidenceId);
+    if (!reviewStatusVersion || !reviewerEvidenceId) throw new Error("candidate review source와 Reviewer evidence ID가 필요합니다.");
+
+    const tamperedImageDigest = "d".repeat(64);
+    await pool.query(
+      "UPDATE issue_verification_runs SET verifier_image_digest = $1, candidate_provenance = jsonb_set(candidate_provenance, '{verifierImageDigest}', to_jsonb($1::text), false), environment_fingerprint = jsonb_set(environment_fingerprint, '{verifierImageDigest}', to_jsonb($1::text), false) WHERE id = $2",
+      [tamperedImageDigest, reviewerEvidenceId]
+    );
+    const imageMismatchApproval = await fetch(`${apiBase}/api/issues/${issue.id}/review`, {
+      method: "POST",
+      headers: authenticatedHeaders(),
+      body: JSON.stringify({ decision: "approve", expectedStatusVersion: reviewStatusVersion, comment: "다른 verifier image candidate evidence는 승인할 수 없다." })
+    });
+    assert.equal(imageMismatchApproval.status, 409);
+    await pool.query(
+      "UPDATE issue_verification_runs SET verifier_image_digest = $1, candidate_provenance = jsonb_set(candidate_provenance, '{verifierImageDigest}', to_jsonb($1::text), false), environment_fingerprint = jsonb_set(environment_fingerprint, '{verifierImageDigest}', to_jsonb($1::text), false) WHERE id = $2",
+      ["c".repeat(64), reviewerEvidenceId]
+    );
+
+    const tamperedManifestSha256 = sha256("tampered-candidate-review-manifest");
+    await pool.query(
+      "UPDATE issue_verification_runs SET candidate_provenance = jsonb_set(candidate_provenance, '{pin,manifestSha256}', to_jsonb($1::text), false) WHERE id = $2",
+      [tamperedManifestSha256, reviewerEvidenceId]
+    );
+    const provenanceMismatchApproval = await fetch(`${apiBase}/api/issues/${issue.id}/review`, {
+      method: "POST",
+      headers: authenticatedHeaders(),
+      body: JSON.stringify({ decision: "approve", expectedStatusVersion: reviewStatusVersion, comment: "다른 full candidate pin은 승인할 수 없다." })
+    });
+    assert.equal(provenanceMismatchApproval.status, 409);
+    await pool.query(
+      "UPDATE issue_verification_runs SET candidate_provenance = jsonb_set(candidate_provenance, '{pin,manifestSha256}', to_jsonb($1::text), false) WHERE id = $2",
+      [builderTarget.manifestSha256, reviewerEvidenceId]
+    );
+    const approved = await request<{ status: string }>(`/api/issues/${issue.id}/review`, "POST", {
+      decision: "approve",
+      expectedStatusVersion: reviewStatusVersion,
+      comment: "Builder와 Reviewer의 exact candidate full pin/image evidence를 확인했다."
+    });
+    assert.equal(approved.status, "done");
+
+    await pool.query("UPDATE agents SET status = 'paused' WHERE id = $1", [reviewerAgentId]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, basename(workspace), JSON.stringify(["filesystem", "git", "test"])]);
+    const invalidIssue = await request<{ id: string }>("/api/issues", "POST", {
+      projectId: null,
+      goalId: null,
+      parentIssueId: null,
+      assigneeAgentId: builderAgentId,
+      title: "Mismatched candidate receipt binding",
+      description: "다른 Issue binding을 가진 receipt는 verifier 실행 전에 fail-closed 해야 한다.",
+      acceptanceCriteria: [workspaceCriterion("report", "report.md")],
+      executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 4, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 2, maxExternalActions: 0 } }),
+      priority: 1
+    });
+    issueIds.push(invalidIssue.id);
+    const mismatchedProvider: TrustedCandidateReceiptProvider = {
+      async resolveBuilderCandidateReceipt(input) {
+        return receiptForRequest(input, randomUUID());
+      }
+    };
+    assert.equal(await workerWithTestRunner(pool, runtime, runner, mismatchedProvider).tick(), 1);
+    const [invalidState, invalidEvidence, invalidHeartbeat] = await Promise.all([
+      pool.query<{ status: string }>("SELECT status::text AS status FROM issues WHERE id = $1", [invalidIssue.id]),
+      pool.query<{ count: number }>("SELECT count(*)::int AS count FROM issue_verification_runs WHERE issue_id = $1", [invalidIssue.id]),
+      pool.query<{ status: string }>("SELECT status FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 1", [invalidIssue.id])
+    ]);
+    assert.equal(invalidState.rows[0]?.status, "blocked");
+    assert.equal(invalidEvidence.rows[0]?.count, 0);
+    assert.equal(invalidHeartbeat.rows[0]?.status, "failed");
+    assert.equal(candidateTargets.length, 2);
+  } finally {
+    if (issueIds.length) {
+      await pool.query("DELETE FROM issue_verification_runs WHERE issue_id = ANY($1::uuid[])", [issueIds]);
+      await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = ANY($1::uuid[])", [issueIds]);
+      await pool.query("DELETE FROM issues WHERE id = ANY($1::uuid[])", [issueIds]);
+    }
+    await restoreAgents(pool, priorAgents);
+    await rm(workspace, { recursive: true, force: true });
     await pool.end();
   }
 });

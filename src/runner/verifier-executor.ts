@@ -23,10 +23,20 @@ export interface CommandVerifierExecutor {
   execute(input: RunnerCommandVerifierRequest, executionOptions?: CommandVerifierExecutionOptions): Promise<RunnerCommandVerifierResult>;
 }
 
+/**
+ * verification batch가 시작한 시점의 Docker image ID를 한 번만 해석한다. image tag를
+ * criterion마다 다시 해석하면 같은 batch의 evidence가 서로 다른 runtime을 가리킬 수 있다.
+ */
+export interface VerifierImageDigestResolver {
+  resolveVerifierImageDigest(): Promise<string>;
+}
+
 export interface CommandVerifierExecutionOptions {
   workspaceRoots?: WorkspaceRoots;
   /** runner target resolver가 만든 canonical workspace와 Docker exact volume mount다. */
   resolvedWorkspace?: ResolvedVerifierWorkspace;
+  /** batch가 해석한 Docker image ID의 SHA-256 hex다. command executor는 이를 다시 tag로 해석하지 않는다. */
+  verifierImageDigest?: string;
   // legacy direct executor 호환 경로다. verification_batch는 resolvedWorkspace만 사용한다.
   stageRoot?: string;
   stageGeneration?: RunnerGeneration;

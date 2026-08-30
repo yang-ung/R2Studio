@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import type express from "express";
 import { createRunnerApp } from "../src/runner/app.js";
-import { FixedCommandVerifierExecutor, type CommandVerifierExecutionOptions, type CommandVerifierExecutor } from "../src/runner/verifier-executor.js";
+import { FixedCommandVerifierExecutor, type CommandVerifierExecutionOptions, type CommandVerifierExecutor, type VerifierImageDigestResolver } from "../src/runner/verifier-executor.js";
 import { FixedVerificationBatchExecutor } from "../src/runner/verification-batch-executor.js";
 import { FixedWorkspaceFileVerifierExecutor } from "../src/runner/workspace-file-executor.js";
 import { CandidateWorkspaceManager } from "../src/runner/candidate-workspace.js";
@@ -23,9 +23,16 @@ import type { RunnerCommandVerifierRequest, RunnerCommandVerifierResult, RunnerV
 const token = "0123456789abcdef0123456789abcdef";
 const emptyHash = createHash("sha256").update("").digest("hex");
 
-class RecordingExecutor implements CommandVerifierExecutor {
+class RecordingExecutor implements CommandVerifierExecutor, VerifierImageDigestResolver {
   public readonly requests: RunnerCommandVerifierRequest[] = [];
   public readonly executionOptions: CommandVerifierExecutionOptions[] = [];
+  public verifierImageDigestCalls = 0;
+  public verifierImageDigest = "e".repeat(64);
+
+  public async resolveVerifierImageDigest(): Promise<string> {
+    this.verifierImageDigestCalls += 1;
+    return this.verifierImageDigest;
+  }
 
   public async execute(input: RunnerCommandVerifierRequest, executionOptions: CommandVerifierExecutionOptions = {}): Promise<RunnerCommandVerifierResult> {
     this.requests.push(input);
@@ -34,8 +41,14 @@ class RecordingExecutor implements CommandVerifierExecutor {
   }
 }
 
-class FailingControlProfileExecutor implements CommandVerifierExecutor {
+class FailingControlProfileExecutor implements CommandVerifierExecutor, VerifierImageDigestResolver {
   public readonly requests: RunnerCommandVerifierRequest[] = [];
+  public verifierImageDigestCalls = 0;
+
+  public async resolveVerifierImageDigest(): Promise<string> {
+    this.verifierImageDigestCalls += 1;
+    return "f".repeat(64);
+  }
 
   public async execute(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult> {
     this.requests.push(input);
@@ -222,6 +235,7 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
     stageVolumeName: "r2studio-test-stage",
     candidateVolumeName: "r2studio-test-candidate",
     commandVerifierExecutor: commandExecutor,
+    verifierImageDigestResolver: commandExecutor,
     workspaceFileVerifierExecutor,
     stageFreshnessValidator
   });
@@ -249,6 +263,9 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
     assert.equal(response.status, 200);
     assert.match(body.result.workspaceFingerprint, /^[a-f0-9]{64}$/);
     assert.equal(body.result.registryDigest, VERIFIER_REGISTRY_DIGEST);
+    assert.equal(body.result.environmentFingerprint.verifierImageDigest, commandExecutor.verifierImageDigest);
+    assert.equal(commandExecutor.verifierImageDigestCalls, 1);
+    assert.deepEqual(commandExecutor.executionOptions.map((options) => options.verifierImageDigest), [commandExecutor.verifierImageDigest]);
     assert.deepEqual(body.result.generation, staged.generation);
     assert.deepEqual(body.result.resolvedVerificationTarget, {
       kind: "stage_pin",
@@ -288,13 +305,32 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
     assert.equal(artifactOnly.status, 200);
     assert.deepEqual(commandExecutor.requests.map((request) => request.verifierKey), ["npm.typecheck.v1", "npm.typecheck.v1"]);
 
+    const commandBatch = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify(verificationBatchRequest({
+        requestId: "00000000-0000-4000-8000-000000000003",
+        criteria: [{
+          criterionId: "test",
+          verifierKey: "npm.test.v1",
+          verifierDefinitionDigest: verifierDefinitionDigest("npm.test.v1")!
+        }]
+      }))
+    });
+    const commandBatchBody = await commandBatch.json() as { result: RunnerVerificationBatchResult };
+    assert.equal(commandBatch.status, 200);
+    assert.equal(commandBatchBody.result.environmentFingerprint.verifierImageDigest, commandExecutor.verifierImageDigest);
+    assert.equal(commandExecutor.verifierImageDigestCalls, 3);
+    assert.deepEqual(commandExecutor.executionOptions.slice(2).map((options) => options.verifierImageDigest), [commandExecutor.verifierImageDigest, commandExecutor.verifierImageDigest]);
+    assert.deepEqual(commandExecutor.requests.map((request) => request.verifierKey), ["npm.typecheck.v1", "npm.typecheck.v1", "npm.typecheck.v1", "npm.test.v1"]);
+
     const rawPath = await fetch(`${runner.baseUrl}/v1/jobs`, {
       method: "POST",
       headers: authorizationHeaders(),
       body: JSON.stringify({ ...verificationBatchRequest(), payload: { ...verificationBatchRequest().payload, workspaceFingerprint: "0".repeat(64) } })
     });
     assert.equal(rawPath.status, 400);
-    assert.equal(commandExecutor.requests.length, 2);
+    assert.equal(commandExecutor.requests.length, 4);
 
     const duplicateCriterion = await fetch(`${runner.baseUrl}/v1/jobs`, {
       method: "POST",
@@ -302,7 +338,7 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
       body: JSON.stringify({ ...verificationBatchRequest(), payload: { ...verificationBatchRequest().payload, criteria: [verificationBatchRequest().payload.criteria[0], { ...verificationBatchRequest().payload.criteria[0], verifierKey: "workspace.file.v1", artifactPath: "report.md" }] } })
     });
     assert.equal(duplicateCriterion.status, 400);
-    assert.equal(commandExecutor.requests.length, 2);
+    assert.equal(commandExecutor.requests.length, 4);
 
     const definitionMismatch = await fetch(`${runner.baseUrl}/v1/jobs`, {
       method: "POST",
@@ -310,7 +346,7 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
       body: JSON.stringify(verificationBatchRequest({ criteria: [{ criterionId: "typecheck", verifierKey: "npm.typecheck.v1", verifierDefinitionDigest: "f".repeat(64) }] }))
     });
     assert.equal(definitionMismatch.status, 422);
-    assert.equal(commandExecutor.requests.length, 2);
+    assert.equal(commandExecutor.requests.length, 4);
   } finally {
     await runner.close();
     await rm(root, { recursive: true, force: true });
@@ -343,6 +379,7 @@ test("Reviewer batch는 G2 current pointer와 무관하게 pin된 G1만 실행�
     stageVolumeName: "r2studio-test-stage",
     candidateVolumeName: "r2studio-test-candidate",
     commandVerifierExecutor: commandExecutor,
+    verifierImageDigestResolver: commandExecutor,
     workspaceFileVerifierExecutor,
     stageFreshnessValidator
   });
@@ -457,6 +494,7 @@ test("sealed candidate batch는 G2 current pointer와 무관하게 candidate vol
     candidateVolumeName: "r2studio-test-candidate",
     candidateWorkspaceManager,
     commandVerifierExecutor: commandExecutor,
+    verifierImageDigestResolver: commandExecutor,
     workspaceFileVerifierExecutor: new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: {} }),
     stageFreshnessValidator
   });
@@ -532,6 +570,7 @@ test("control-plane profile baseline 실패는 workspace.file-only batch도 PASS
     stageVolumeName: "r2studio-test-stage",
     candidateVolumeName: "r2studio-test-candidate",
     commandVerifierExecutor: commandExecutor,
+    verifierImageDigestResolver: commandExecutor,
     workspaceFileVerifierExecutor: new FixedWorkspaceFileVerifierExecutor({ workspaceRoots: {} }),
     stageFreshnessValidator: new RecordingStageFreshnessValidator()
   });
@@ -580,6 +619,7 @@ test("runner verification batch는 trusted stager freshness가 없거나 batch �
     stageVolumeName: "r2studio-test-stage",
     candidateVolumeName: "r2studio-test-candidate",
     commandVerifierExecutor: commandExecutor,
+    verifierImageDigestResolver: commandExecutor,
     workspaceFileVerifierExecutor,
     stageFreshnessValidator
   });

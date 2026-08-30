@@ -229,7 +229,7 @@ function workspaceFileRunner(workspacePath: string): RunnerClient {
         generation,
         controlProfile: testControlProfile,
         controlProfileReceipt: controlProfileReceipt(workspaceFingerprint, generation),
-        environmentFingerprint: { runner: "evidence-gate-test", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST },
+        environmentFingerprint: { runner: "evidence-gate-test", node: process.version, platform: process.platform, arch: process.arch, registryDigest: VERIFIER_REGISTRY_DIGEST, verifierImageDigest: "c".repeat(64) },
         artifactManifest,
         artifactManifestSha256: sha256(stableJson(artifactManifest)),
         startedAt: startedAt.toISOString(),

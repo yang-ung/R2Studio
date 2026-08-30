@@ -327,11 +327,13 @@ export function createApp(pool: pg.Pool): express.Express {
       pool.query("SELECT id, kind, title, reference, verification, created_at AS \"createdAt\" FROM work_products WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
       pool.query("SELECT id, summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
       pool.query("SELECT id, status, summary, error_message AS \"errorMessage\", execution_contract_revision AS \"executionContractRevision\", execution_contract_sha256 AS \"executionContractDigest\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 20", [request.params.id]),
-      pool.query("SELECT id, source, outcome, criteria_revision AS \"criteriaRevision\", execution_contract_revision AS \"executionContractRevision\", execution_contract_sha256 AS \"executionContractDigest\", registry_fingerprint_sha256 AS \"registryDigest\", criteria_fingerprint_sha256 AS \"contractDigest\", workspace_fingerprint_sha256 AS \"workspaceFingerprint\", workspace_generation_id AS \"generationId\", workspace_generation_content_sha256 AS \"generationContentSha256\", workspace_generation_stage_format_version AS \"generationStageFormatVersion\", workspace_generation_root_key AS \"generationWorkspaceRootKey\", workspace_generation_relative_path AS \"generationWorkspaceRelativePath\", environment_fingerprint AS \"environmentFingerprint\", artifact_manifest AS \"artifactManifest\", artifact_manifest_sha256 AS \"artifactManifestSha256\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM issue_verification_runs WHERE issue_id = $1 ORDER BY finished_at DESC LIMIT 20", [request.params.id]),
+      // CandidateGenerationPin은 Worker 내부의 capability이므로 activity API에 그 일부를
+      // 조합해 재생할 수 있는 execution/generation/workspace 값을 노출하지 않는다.
+      pool.query("SELECT id, source, outcome, criteria_revision AS \"criteriaRevision\", execution_contract_revision AS \"executionContractRevision\", execution_contract_sha256 AS \"executionContractDigest\", registry_fingerprint_sha256 AS \"registryDigest\", criteria_fingerprint_sha256 AS \"contractDigest\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_fingerprint_sha256 END AS \"workspaceFingerprint\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_id END AS \"generationId\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_content_sha256 END AS \"generationContentSha256\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_stage_format_version END AS \"generationStageFormatVersion\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_root_key END AS \"generationWorkspaceRootKey\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_relative_path END AS \"generationWorkspaceRelativePath\", verification_target_kind AS \"verificationTargetKind\", verifier_image_digest AS \"verifierImageDigest\", CASE WHEN verification_target_kind = 'candidate' THEN environment_fingerprint - 'controlProfileReceipt' ELSE environment_fingerprint END AS \"environmentFingerprint\", artifact_manifest AS \"artifactManifest\", artifact_manifest_sha256 AS \"artifactManifestSha256\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM issue_verification_runs WHERE issue_id = $1 ORDER BY finished_at DESC LIMIT 20", [request.params.id]),
       pool.query("SELECT verification_run_id AS \"verificationRunId\", criterion_id AS \"criterionId\", verifier_key AS \"verifierKey\", outcome, exit_code AS \"exitCode\", duration_ms AS \"durationMs\", output_excerpt AS \"outputExcerpt\", artifact_relative_path AS \"artifactRelativePath\", artifact_sha256 AS \"artifactSha256\", artifact_byte_size AS \"artifactByteSize\" FROM issue_verification_results WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
       pool.query("SELECT execution_contract_revision AS \"executionContractRevision\", scope, allowed_tools AS \"allowedTools\", risk_class AS \"riskClass\", max_iterations AS \"maxIterations\", max_runtime_seconds AS \"maxRuntimeSeconds\", max_cost_cents AS \"maxCostCents\", max_failures AS \"maxFailures\", max_external_actions AS \"maxExternalActions\", stop_conditions AS \"stopConditions\", rollback_strategy AS \"rollbackStrategy\", rollback_instructions AS \"rollbackInstructions\", escalation_owner AS \"escalationOwner\", contract_sha256 AS \"executionContractDigest\", created_at AS \"createdAt\" FROM issue_execution_contracts WHERE issue_id = $1 ORDER BY execution_contract_revision DESC", [request.params.id]),
       pool.query("SELECT review_source_verification_run_id AS \"reviewSourceVerificationRunId\" FROM issues WHERE id = $1", [request.params.id])
-    ]); response.json({ comments: comments.rows, events: events.rows, workProducts: products.rows, checkpoints: checkpoints.rows, runs: runs.rows, verificationRuns: verificationRuns.rows, verificationResults: verificationResults.rows, executionContracts: executionContracts.rows, reviewSourceVerificationRunId: reviewSource.rows[0]?.reviewSourceVerificationRunId ?? null });
+    ]); response.json({ comments: comments.rows, events: events.rows.map((event) => ({ ...event, payload: publicActivityEventPayload(event.payload) })), workProducts: products.rows, checkpoints: checkpoints.rows, runs: runs.rows, verificationRuns: verificationRuns.rows, verificationResults: verificationResults.rows, executionContracts: executionContracts.rows, reviewSourceVerificationRunId: reviewSource.rows[0]?.reviewSourceVerificationRunId ?? null });
   });
 
   app.get("/api/agents", async (_request, response) => {
@@ -672,6 +674,26 @@ async function audit(client: pg.PoolClient, actorType: "human" | "agent" | "syst
 async function activity(client: pg.PoolClient, issueId: string | null, actorType: "human" | "agent" | "system", actorId: string | null, eventType: string, payload: object): Promise<void> {
   const actorPrincipalId = actorType === "human" ? currentAuth().principalId : null;
   await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, actor_principal_id, event_type, payload) VALUES ($1, $2, $3, $4, $5, $6, $7)", [currentCompanyId(), issueId, actorType, actorId, actorPrincipalId, eventType, JSON.stringify(redactValue(payload))]);
+}
+
+/** 이전 Worker가 기록한 event라도 candidate pin 일부를 public activity 응답으로 재노출하지 않는다. */
+function publicActivityEventPayload(payload: unknown): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+  const value = payload as Record<string, unknown>;
+  if (value.verificationTargetKind !== "candidate") return payload;
+  const {
+    candidateProvenance: _candidateProvenance,
+    candidatePin: _candidatePin,
+    executionId: _executionId,
+    generationId: _generationId,
+    generationContentSha256: _generationContentSha256,
+    generationStageFormatVersion: _generationStageFormatVersion,
+    generationWorkspaceRootKey: _generationWorkspaceRootKey,
+    generationWorkspaceRelativePath: _generationWorkspaceRelativePath,
+    workspaceFingerprint: _workspaceFingerprint,
+    ...publicPayload
+  } = value;
+  return publicPayload;
 }
 
 function hasActiveExecutionLock(lockId: string | null, expiresAt: Date | null): boolean {

@@ -6,12 +6,26 @@ import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
 import { compilePrompt, selectWiki, type CheckpointContext, type WikiContext } from "./prompt.js";
 import { createRunnerClientFromEnvironment, type IsolatedRunnerOperation, type RunnerClient } from "./runner-client.js";
 import { runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
-import { VERIFIER_REGISTRY_DIGEST, evaluateVerificationBatch, getVerifierDefinition, hasVerificationGeneration, isCompletePassingBatch, type IssueCriterionContract } from "./verifiers.js";
+import { VERIFIER_REGISTRY_DIGEST, evaluateVerificationBatch, getVerifierDefinition, hasResolvedVerificationTarget, hasVerificationGeneration, isCompletePassingBatch, sameResolvedVerificationTarget, type IssueCriterionContract, type VerificationBatch } from "./verifiers.js";
 import { validateWorkspaceReference, WorkspacePolicyError } from "./workspace-policy.js";
 import { redactText, redactValue } from "../shared/redaction.js";
+import { candidateWorkspaceScopeSha256, sameCandidateGenerationPin } from "../shared/candidate-generation.js";
+import { sameRunnerWorkspaceReference } from "../shared/runner-generation.js";
+import { runnerCandidateReceiptSchema, type RunnerCandidateReceipt, type RunnerWorkspaceReference } from "../shared/runner-contract.js";
 
 const VERIFIER_MAX_SECONDS = 120;
 const LEASE_GRACE_SECONDS = 90;
+
+/** public activity는 candidate pin의 execution ID와 동일한 generation ID를 보존하지 않는다. */
+function publicActivityGeneration(batch: VerificationBatch | undefined): { generationId: string | null; generationContentSha256: string | null } {
+  if (!batch?.generation || batch.resolvedVerificationTarget?.kind === "candidate") {
+    return { generationId: null, generationContentSha256: null };
+  }
+  return {
+    generationId: batch.generation.generationId,
+    generationContentSha256: batch.generation.contentSha256
+  };
+}
 
 const issueSelectColumns = `i.id, i.title, i.description, i.status::text AS status, i.status_version AS "statusVersion",
   i.criteria_revision AS "criteriaRevision", i.execution_contract_revision AS "executionContractRevision", i.priority,
@@ -99,6 +113,26 @@ interface ReviewExecutionClaim {
   reviewSource: PinnedReviewSource;
 }
 
+/**
+ * 이 provider는 Worker process에 직접 주입하는 trusted 내부 adapter다. Runtime 결과,
+ * checkpoint, HTTP/API 입력은 candidate execution ID나 pin을 전달할 수 없다.
+ */
+export interface TrustedCandidateReceiptProvider {
+  resolveBuilderCandidateReceipt(input: TrustedCandidateReceiptRequest): Promise<RunnerCandidateReceipt | null>;
+}
+
+export interface TrustedCandidateReceiptRequest {
+  issueId: string;
+  heartbeatRunId: string;
+  executionContractRevision: number;
+  executionContractDigest: string;
+  scope: {
+    includePaths: string[];
+    excludePaths: string[];
+  };
+  workspace: RunnerWorkspaceReference;
+}
+
 class IssueLeaseLostError extends Error {
   public constructor(message: string) {
     super(message);
@@ -110,7 +144,8 @@ export class CompanyWorker {
   public constructor(
     private readonly pool: pg.Pool,
     private readonly fallbackRuntime?: LlmRuntime,
-    private readonly runnerClient: RunnerClient = createRunnerClientFromEnvironment()
+    private readonly runnerClient: RunnerClient = createRunnerClientFromEnvironment(),
+    private readonly trustedCandidateReceiptProvider?: TrustedCandidateReceiptProvider
   ) {}
 
   public async tick(): Promise<number> {
@@ -228,8 +263,28 @@ export class CompanyWorker {
       const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
       const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
       const workspace = canEvaluate ? this.logicalWorkspaceReference(executionAgent) : null;
-      const verificationBatch = canEvaluate ? await evaluateVerificationBatch({ criteria, workspace, runnerClient: this.runnerClient }) : undefined;
-      const evidenceComplete = Boolean(verificationBatch && hasVerificationGeneration(verificationBatch) && isCompletePassingBatch(criteria, verificationBatch, verificationBatch.results));
+      const candidateReceipt = canEvaluate && workspace
+        ? await this.resolveTrustedCandidateReceipt({ issue, runId, contract, workspace })
+        : null;
+      const verificationBatch = canEvaluate
+        ? candidateReceipt
+          ? await evaluateVerificationBatch({
+            criteria,
+            workspace,
+            verificationTarget: { kind: "candidate", pin: candidateReceipt.pin },
+            runnerClient: this.runnerClient
+          })
+          : await evaluateVerificationBatch({ criteria, workspace, runnerClient: this.runnerClient })
+        : undefined;
+      const evidenceComplete = Boolean(
+        verificationBatch
+        && hasVerificationGeneration(verificationBatch)
+        && hasResolvedVerificationTarget(verificationBatch)
+        && (!candidateReceipt
+          || (verificationBatch.resolvedVerificationTarget.kind === "candidate"
+            && sameCandidateGenerationPin(verificationBatch.resolvedVerificationTarget.pin, candidateReceipt.pin)))
+        && isCompletePassingBatch(criteria, verificationBatch, verificationBatch.results)
+      );
 
       await withTransaction(this.pool, async (client) => {
         await this.assertIssueLease(client, claim);
@@ -263,8 +318,8 @@ export class CompanyWorker {
             persistedStatus = transition.status;
             persistedStatusVersion = transition.statusVersion;
             if (transition.status === "in_review") {
-              if (!verificationRunId || !verificationBatch || !hasVerificationGeneration(verificationBatch)) {
-                throw new Error("in_review 전환에는 generation이 저장된 Builder verification run이 필요합니다.");
+              if (!verificationRunId || !verificationBatch || !hasVerificationGeneration(verificationBatch) || !hasResolvedVerificationTarget(verificationBatch)) {
+                throw new Error("in_review 전환에는 exact resolved target과 generation이 저장된 Builder verification run이 필요합니다.");
               }
               await pinIssueReviewSource(client, {
                 companyId: COMPANY_ID,
@@ -275,7 +330,7 @@ export class CompanyWorker {
             }
           }
         }
-        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: persistedStatus, statusVersion: persistedStatusVersion, evidenceComplete, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationRunId, verificationOutcome: verificationBatch?.outcome ?? null, generationId: verificationBatch?.generation?.generationId ?? null, generationContentSha256: verificationBatch?.generation?.contentSha256 ?? null, nextAction })]);
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: persistedStatus, statusVersion: persistedStatusVersion, evidenceComplete, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationRunId, verificationOutcome: verificationBatch?.outcome ?? null, verificationTargetKind: verificationBatch?.resolvedVerificationTarget?.kind ?? null, ...publicActivityGeneration(verificationBatch), nextAction })]);
         if (result.checkpoint) {
           await client.query("INSERT INTO issue_checkpoints (issue_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [issue.id, agent.id, runId, result.summary, JSON.stringify(result.checkpoint.artifacts), JSON.stringify(result.checkpoint.verification), JSON.stringify(result.checkpoint.blockers), nextAction]);
           for (const reference of result.checkpoint.artifacts) {
@@ -308,15 +363,16 @@ export class CompanyWorker {
     try {
       const batch = await evaluateVerificationBatch({
         criteria,
-        workspace: claim.reviewSource.generation.workspace,
-        pinnedGeneration: claim.reviewSource.generation,
+        workspace: claim.reviewSource.target.pin.workspace,
+        verificationTarget: claim.reviewSource.target,
         pinnedControlProfile: claim.reviewSource.controlProfile,
+        expectedVerifierImageDigest: claim.reviewSource.verifierImageDigest,
         runnerClient: this.runnerClient
       });
       const evidenceComplete = hasVerificationGeneration(batch)
-        && batch.generation.generationId === claim.reviewSource.generation.generationId
-        && batch.generation.contentSha256 === claim.reviewSource.generation.contentSha256
-        && batch.workspaceFingerprint === claim.reviewSource.generation.workspaceFingerprint
+        && hasResolvedVerificationTarget(batch)
+        && sameResolvedVerificationTarget(batch.resolvedVerificationTarget, claim.reviewSource.target)
+        && batch.environmentFingerprint.verifierImageDigest === claim.reviewSource.verifierImageDigest
         && batch.controlProfile !== null
         && batch.controlProfile.id === claim.reviewSource.controlProfile.id
         && batch.controlProfile.digest === claim.reviewSource.controlProfile.digest
@@ -345,7 +401,7 @@ export class CompanyWorker {
           persistedStatusVersion = transition.statusVersion;
           await clearIssueReviewSource(client, { companyId: COMPANY_ID, issueId: issue.id });
         }
-        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.review.verification.completed', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, verificationRunId, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationOutcome: batch.outcome, evidenceComplete, generationId: batch.generation?.generationId ?? null, generationContentSha256: batch.generation?.contentSha256 ?? null, reviewSourceVerificationRunId: claim.reviewSource.verificationRunId, status: persistedStatus, statusVersion: persistedStatusVersion })]);
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.review.verification.completed', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, verificationRunId, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationOutcome: batch.outcome, evidenceComplete, verificationTargetKind: batch.resolvedVerificationTarget?.kind ?? null, ...publicActivityGeneration(batch), reviewSourceVerificationRunId: claim.reviewSource.verificationRunId, status: persistedStatus, statusVersion: persistedStatusVersion })]);
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
         await client.query("UPDATE heartbeat_runs SET status = 'succeeded', summary = $1, finished_at = now() WHERE id = $2", [evidenceComplete ? "Reviewer verifier batch가 모든 criterion을 통과했습니다. 신뢰된 내부 운영자의 최종 결정을 기다립니다." : "Reviewer verifier batch가 실패하여 Issue를 blocked로 전환했습니다.", runId]);
         await this.releaseIssueLease(client, issue.id, runId);
@@ -771,6 +827,55 @@ export class CompanyWorker {
 
   private logicalWorkspaceReference(agent: Pick<RuntimeAgent, "slug" | "workspacePath" | "workspaceRootKey" | "workspaceRelativePath">): { rootKey: string; relativePath: string } {
     return validateWorkspaceReference(workspaceReferenceForAgent(agent));
+  }
+
+  /**
+   * Runtime이 주장한 값이 아니라 Worker가 방금 claim한 Issue/run/계약으로만 receipt를
+   * 조회하고, sealed pin의 모든 Worker-visible binding을 다시 확인한다. provider가
+   * 없거나 receipt를 제공하지 않으면 기존 current-stage 검증만 계속 허용한다.
+   */
+  private async resolveTrustedCandidateReceipt(input: {
+    issue: IssueRow;
+    runId: string;
+    contract: StoredExecutionContract;
+    workspace: RunnerWorkspaceReference;
+  }): Promise<RunnerCandidateReceipt | null> {
+    const provider = this.trustedCandidateReceiptProvider;
+    if (!provider) return null;
+    const request: TrustedCandidateReceiptRequest = {
+      issueId: input.issue.id,
+      heartbeatRunId: input.runId,
+      executionContractRevision: input.contract.revision,
+      executionContractDigest: input.contract.digest,
+      scope: {
+        includePaths: [...input.contract.contract.scope.includePaths],
+        excludePaths: [...input.contract.contract.scope.excludePaths]
+      },
+      workspace: { ...input.workspace }
+    };
+    const rawReceipt = await provider.resolveBuilderCandidateReceipt(request);
+    if (rawReceipt === null) return null;
+    const receipt = runnerCandidateReceiptSchema.parse(rawReceipt);
+    const pin = receipt.pin;
+    if (
+      pin.binding.issueId !== request.issueId
+      || pin.binding.heartbeatRunId !== request.heartbeatRunId
+      || pin.binding.executionContractRevision !== request.executionContractRevision
+      || pin.binding.executionContractDigest !== request.executionContractDigest
+    ) {
+      throw new Error("trusted candidate receipt의 Issue·heartbeat·execution contract binding이 현재 Builder claim과 일치하지 않습니다.");
+    }
+    if (
+      !sameRunnerWorkspaceReference(pin.workspace, request.workspace)
+      || !sameRunnerWorkspaceReference(pin.inputGeneration.workspace, request.workspace)
+    ) {
+      throw new Error("trusted candidate receipt의 logical workspace 또는 parent generation workspace가 현재 Builder claim과 일치하지 않습니다.");
+    }
+    const expectedScopeSha256 = candidateWorkspaceScopeSha256(request.scope);
+    if (pin.scopeSha256 !== expectedScopeSha256) {
+      throw new Error("trusted candidate receipt의 canonical scope hash가 현재 execution contract와 일치하지 않습니다.");
+    }
+    return receipt;
   }
 
   private workspacePolicyBlocker(error: unknown): CheckoutBlocker {

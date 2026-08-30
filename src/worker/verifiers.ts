@@ -4,6 +4,7 @@ import { createRunnerClientFromEnvironment, parseRunnerVerificationBatchResult, 
 import { redactText } from "../shared/redaction.js";
 import { relativeArtifactPathSchema, type ArtifactManifestEntry as SharedArtifactManifestEntry } from "../shared/verifier-artifact.js";
 import { sameRunnerGeneration, sameRunnerWorkspaceReference, type RunnerGeneration, type RunnerGenerationPin } from "../shared/runner-generation.js";
+import { sameCandidateGenerationPin } from "../shared/candidate-generation.js";
 import type { RunnerControlProfile, RunnerControlProfileReceipt, RunnerResolvedVerificationTarget, RunnerVerificationBatchCriterion, RunnerVerificationBatchCriterionResult, RunnerVerificationTarget, RunnerWorkspaceReference } from "../shared/runner-contract.js";
 import {
   VERIFIER_REGISTRY_DIGEST,
@@ -71,10 +72,11 @@ export type VerificationOutcome = "pass" | "fail" | "timeout" | "error" | "confi
 export type VerificationBatchOutcome = "passed" | "failed" | "timed_out" | "error" | "configuration_error";
 
 /**
- * Worker의 기존 API는 source stage만 평가한다. candidate target은 P0-4b.2에서
- * DB producer binding을 검증한 뒤에만 이 경로로 연결할 수 있으므로 여기서는 만들지 않는다.
+ * candidate target은 Runtime·checkpoint·공개 API가 아니라 Worker 내부의 trusted
+ * receipt provider만 전달한다. 이 타입은 Runner DTO의 strict target union을 그대로
+ * 사용해 response target과 full pin까지 비교할 수 있게 한다.
  */
-type WorkerVerificationTarget = Extract<RunnerVerificationTarget, { kind: "current_stage" | "stage_pin" }>;
+type WorkerVerificationTarget = RunnerVerificationTarget;
 
 export interface VerificationResult {
   criterionId: string;
@@ -94,6 +96,7 @@ export interface VerificationBatch {
   registryDigest: string;
   contractDigest: string;
   workspace: RunnerWorkspaceReference | null;
+  resolvedVerificationTarget: RunnerResolvedVerificationTarget | null;
   workspaceFingerprint: string;
   generation: RunnerGeneration | null;
   controlProfile: RunnerControlProfile | null;
@@ -104,6 +107,19 @@ export interface VerificationBatch {
   startedAt: Date;
   finishedAt: Date;
   results: VerificationResult[];
+}
+
+export interface VerificationBatchRequest {
+  criteria: readonly IssueCriterionContract[];
+  workspace: RunnerWorkspaceReference | null;
+  /** Worker 내부 caller가 이미 receipt/source에서 고정한 exact target이다. */
+  verificationTarget?: WorkerVerificationTarget;
+  /** 기존 stage-only Reviewer caller와의 호환을 위한 legacy internal input이다. */
+  pinnedGeneration?: RunnerGenerationPin;
+  pinnedControlProfile?: RunnerControlProfile;
+  /** Reviewer가 Builder evidence와 동일한 verifier image를 재현하도록 강제한다. */
+  expectedVerifierImageDigest?: string;
+  runnerClient?: RunnerClient;
 }
 
 export function criteriaFromInput(input: readonly IssueAcceptanceCriterionInput[]): IssueCriterionContract[] {
@@ -121,7 +137,7 @@ export function criteriaContractDigest(criteria: readonly IssueCriterionContract
  * verification batch의 source 접근·fingerprint·artifact capture는 Runner만 한다.
  * Worker는 source-controlled criterion 계약과 Runner 응답의 상호 결속만 검증한다.
  */
-export async function evaluateVerificationBatch(input: { criteria: readonly IssueCriterionContract[]; workspace: RunnerWorkspaceReference | null; pinnedGeneration?: RunnerGenerationPin; pinnedControlProfile?: RunnerControlProfile; runnerClient?: RunnerClient }): Promise<VerificationBatch> {
+export async function evaluateVerificationBatch(input: VerificationBatchRequest): Promise<VerificationBatch> {
   const localStartedAt = new Date();
   const startedAtMs = localStartedAt.getTime();
   const contractDigest = criteriaContractDigest(input.criteria);
@@ -129,9 +145,10 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
   // test/runtime callers가 확장된 workspace 객체를 넘겨도 root/path 같은 raw metadata가
   // runner transport에 섞이지 않게 계약 필드만 새 DTO로 축소한다.
   const workspace = input.workspace ? { rootKey: input.workspace.rootKey, relativePath: input.workspace.relativePath } : null;
-  const verificationTarget = workspace && isPinnedGenerationWorkspaceCompatible(workspace, input.pinnedGeneration)
-    ? workerVerificationTarget(workspace, input.pinnedGeneration)
-    : null;
+  const targetResolution = workspace
+    ? resolveWorkerVerificationTarget(workspace, input)
+    : { target: null, error: null };
+  const verificationTarget = targetResolution.target;
   const resultsByCriterionId = new Map<string, VerificationResult>();
   const prepared: Extract<PreparedRunnerCriterion, { kind: "runner" }>[] = [];
   for (const criterion of input.criteria) {
@@ -148,6 +165,7 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
   }
 
   let workspaceFingerprint = sha256(workspace ? "unavailable:runner-verification-batch" : "unavailable:workspace");
+  let resolvedVerificationTarget: RunnerResolvedVerificationTarget | null = null;
   let generation: RunnerGeneration | null = null;
   let controlProfile: RunnerControlProfile | null = null;
   let controlProfileReceipt: RunnerControlProfileReceipt | null = null;
@@ -166,8 +184,9 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
         verificationTarget,
         criteria: prepared.map((item) => item.request)
       }));
-      validateRunnerBatchResponse(response, requestId, contractDigest, prepared, verificationTarget, input.pinnedControlProfile);
+      validateRunnerBatchResponse(response, requestId, contractDigest, prepared, verificationTarget, input.pinnedControlProfile, input.expectedVerifierImageDigest);
       workspaceFingerprint = response.workspaceFingerprint;
+      resolvedVerificationTarget = response.resolvedVerificationTarget;
       generation = response.generation;
       controlProfile = response.controlProfile;
       controlProfileReceipt = response.controlProfileReceipt;
@@ -183,13 +202,23 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
       }
     } catch (error: unknown) {
       const message = redactText(error instanceof Error ? error.message : String(error));
+      // partial Runner response는 immutable provenance로 남기지 않는다. criteria 결과가
+      // 완전하게 소비되기 전의 target/generation은 이후 DB pinning에 사용할 수 없다.
+      workspaceFingerprint = sha256("unavailable:runner-verification-batch");
+      resolvedVerificationTarget = null;
+      generation = null;
+      controlProfile = null;
+      controlProfileReceipt = null;
+      environmentFingerprint = { runner: "unavailable", registryDigest: VERIFIER_REGISTRY_DIGEST };
+      artifactManifest = [];
+      artifactManifestSha256 = sha256(stableJson(artifactManifest));
       for (const criterion of prepared) {
         resultsByCriterionId.set(criterion.criterion.id, resultFromMessage(criterion.criterion.id, criterion.definition.key, criterion.definitionDigest, "error", null, startedAtMs, message));
       }
       finishedAt = new Date();
     }
   } else if (prepared.length > 0 && workspace && !verificationTarget) {
-    const message = "Reviewer가 pin한 generation의 logical workspace가 현재 평가 요청과 일치하지 않습니다.";
+    const message = targetResolution.error ?? "Reviewer가 pin한 generation의 logical workspace가 현재 평가 요청과 일치하지 않습니다.";
     for (const criterion of prepared) {
       resultsByCriterionId.set(criterion.criterion.id, resultFromMessage(criterion.criterion.id, criterion.definition.key, criterion.definitionDigest, "error", null, startedAtMs, message));
     }
@@ -205,6 +234,7 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
     registryDigest: VERIFIER_REGISTRY_DIGEST,
     contractDigest,
     workspace,
+    resolvedVerificationTarget,
     workspaceFingerprint,
     generation,
     controlProfile,
@@ -220,6 +250,10 @@ export async function evaluateVerificationBatch(input: { criteria: readonly Issu
 
 export function hasVerificationGeneration(batch: Pick<VerificationBatch, "generation">): batch is Pick<VerificationBatch, "generation"> & { generation: RunnerGeneration } {
   return batch.generation !== null;
+}
+
+export function hasResolvedVerificationTarget(batch: Pick<VerificationBatch, "resolvedVerificationTarget">): batch is Pick<VerificationBatch, "resolvedVerificationTarget"> & { resolvedVerificationTarget: RunnerResolvedVerificationTarget } {
+  return batch.resolvedVerificationTarget !== null;
 }
 
 export function isCompletePassingBatch(criteria: readonly IssueCriterionContract[], batch: Pick<VerificationBatch, "outcome" | "registryDigest" | "contractDigest" | "controlProfile" | "controlProfileReceipt" | "artifactManifest" | "artifactManifestSha256">, results: readonly VerificationResult[]): boolean {
@@ -300,7 +334,8 @@ function validateRunnerBatchResponse(
   contractDigest: string,
   prepared: readonly Extract<PreparedRunnerCriterion, { kind: "runner" }>[],
   verificationTarget: WorkerVerificationTarget,
-  pinnedControlProfile: RunnerControlProfile | undefined
+  pinnedControlProfile: RunnerControlProfile | undefined,
+  expectedVerifierImageDigest: string | undefined
 ): void {
   if (response.requestId !== requestId) throw new Error("runner verification batch requestId가 요청과 일치하지 않습니다.");
   if (response.registryDigest !== VERIFIER_REGISTRY_DIGEST || response.environmentFingerprint.registryDigest !== VERIFIER_REGISTRY_DIGEST) {
@@ -308,6 +343,9 @@ function validateRunnerBatchResponse(
   }
   if (response.criteriaContractDigest !== contractDigest) throw new Error("runner verification batch criteria contract digest가 요청과 일치하지 않습니다.");
   validateResolvedVerificationTarget(response.resolvedVerificationTarget, response.generation, response.workspaceFingerprint, verificationTarget);
+  if (expectedVerifierImageDigest !== undefined && response.environmentFingerprint.verifierImageDigest !== expectedVerifierImageDigest) {
+    throw new Error("runner verification batch verifier image digest가 Builder evidence와 일치하지 않습니다.");
+  }
   if (pinnedControlProfile && !sameControlProfile(response.controlProfile, pinnedControlProfile)) {
     throw new Error("runner verification batch control-plane profile이 Builder evidence와 일치하지 않습니다.");
   }
@@ -345,13 +383,34 @@ function validateRunnerBatchResponse(
   if (response.artifactManifestSha256 !== sha256(stableJson(response.artifactManifest))) throw new Error("runner verification batch artifact manifest digest가 일치하지 않습니다.");
 }
 
-function workerVerificationTarget(workspace: RunnerWorkspaceReference, pinnedGeneration: RunnerGenerationPin | undefined): WorkerVerificationTarget {
+function workerVerificationTarget(workspace: RunnerWorkspaceReference, pinnedGeneration: RunnerGenerationPin | undefined): Extract<WorkerVerificationTarget, { kind: "current_stage" | "stage_pin" }> {
   if (pinnedGeneration) return { kind: "stage_pin", pin: pinnedGeneration };
   return { kind: "current_stage", workspace };
 }
 
-function isPinnedGenerationWorkspaceCompatible(workspace: RunnerWorkspaceReference, pinnedGeneration: RunnerGenerationPin | undefined): boolean {
-  return !pinnedGeneration || sameRunnerWorkspaceReference(workspace, pinnedGeneration.workspace);
+function resolveWorkerVerificationTarget(
+  workspace: RunnerWorkspaceReference,
+  input: Pick<VerificationBatchRequest, "verificationTarget" | "pinnedGeneration">
+): { target: WorkerVerificationTarget | null; error: string | null } {
+  if (input.verificationTarget && input.pinnedGeneration) {
+    return {
+      target: null,
+      error: "verification batch는 explicit target과 legacy stage pin을 동시에 받을 수 없습니다."
+    };
+  }
+  const target = input.verificationTarget ?? workerVerificationTarget(workspace, input.pinnedGeneration);
+  const targetWorkspace = workspaceForVerificationTarget(target);
+  if (!sameRunnerWorkspaceReference(workspace, targetWorkspace)) {
+    return {
+      target: null,
+      error: "verification target의 logical workspace가 현재 평가 요청과 일치하지 않습니다."
+    };
+  }
+  return { target, error: null };
+}
+
+function workspaceForVerificationTarget(target: WorkerVerificationTarget): RunnerWorkspaceReference {
+  return target.kind === "current_stage" ? target.workspace : target.pin.workspace;
 }
 
 /**
@@ -384,12 +443,34 @@ function validateResolvedVerificationTarget(
     return;
   }
 
+  if (requestedTarget.kind === "candidate") {
+    if (
+      resolvedTarget.kind !== "candidate"
+      || !sameCandidateGenerationPin(resolvedTarget.pin, requestedTarget.pin)
+    ) {
+      throw new Error("runner verification batch resolved target이 Worker가 receipt에서 받은 candidate full pin과 일치하지 않습니다.");
+    }
+    return;
+  }
+
   if (
     resolvedTarget.kind !== "stage_pin"
     || !sameRunnerGenerationPin(resolvedTarget.pin, requestedTarget.pin)
   ) {
     throw new Error("runner verification batch resolved target이 Reviewer가 pin한 Builder stage generation과 일치하지 않습니다.");
   }
+}
+
+/** Builder/Reviewer DB provenance가 source 종류를 바꾸거나 pin 일부만 대체하지 못하게 한다. */
+export function sameResolvedVerificationTarget(left: RunnerResolvedVerificationTarget, right: RunnerResolvedVerificationTarget): boolean {
+  if (left.kind !== right.kind) return false;
+  if (left.kind === "candidate" && right.kind === "candidate") {
+    return sameCandidateGenerationPin(left.pin, right.pin);
+  }
+  if (left.kind === "stage_pin" && right.kind === "stage_pin") {
+    return sameRunnerGenerationPin(left.pin, right.pin);
+  }
+  return false;
 }
 
 function sameRunnerGenerationPin(left: RunnerGenerationPin, right: RunnerGenerationPin): boolean {

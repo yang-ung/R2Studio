@@ -55,11 +55,11 @@ Issue는 실행 전에 다음 정보를 가져야 한다.
 
 Builder checkout은 Runtime 전에 계약 누락·무결성 실패, Agent 허용 도구와의 불일치, 고위험 등급, `web` 도구와 0 외부 action 예산의 조합, `maxExternalActions > 0`, 현재 계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산, Codex 또는 등록 verifier가 필요할 때 runner URL/token과 인증된 health의 `ready`/`codex`·`verification_batch` capability를 검사한다. 하나라도 실패하면 Runtime과 비용 예약 없이 `blocked` checkpoint/activity를 남긴다. 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 실제 승인 record와 외부 action accounting이 없으므로 그러한 계약은 자동 실행할 수 없다.
 
-command criterion은 sanitized runner generation 또는 P0-4b.1 full sealed candidate target에서만 실행할 수 있다. `verificationTarget`은 current stage, stage pin, candidate full pin의 strict union이며 current stage만 batch 전후 raw source/current pointer freshness를 확인한다. candidate는 sealed manifest/binding/parent/scope/change/fingerprint를 재검사해 `candidates/<executionId>/workspace` 하나만 `/input:ro`로 mount하며 stage target으로 fallback하거나 두 volume을 함께 mount하지 않는다. Docker job은 `network=none`, read-only root filesystem, capability 없음, private tmpfs와 resource limit을 가지고 inspect invariant가 맞을 때만 시작한다. startup orphan recovery는 stage volume·candidate volume·stable deployment supervisor ID에서 파생한 v3 scope가 같은 job만 회수하며 v2 또는 scope-version 없는 legacy container는 자동 회수하지 않는다. Worker의 Builder/Reviewer loop는 현재 current stage와 stage pin만 evidence로 소비한다. candidate batch는 P0-4b.2 DB binding 전까지 `in_review` 또는 `done`을 열지 않는다. 안전한 재publish 절차는 [운영 가이드](OPERATIONS.md#command-verifier-runner)를 따른다.
+command criterion은 sanitized runner generation 또는 P0-4b.1 full sealed candidate target에서만 실행할 수 있다. `verificationTarget`은 current stage, stage pin, candidate full pin의 strict union이며 current stage만 batch 전후 raw source/current pointer freshness를 확인한다. candidate는 sealed manifest/binding/parent/scope/change/fingerprint를 재검사해 `candidates/<executionId>/workspace` 하나만 `/input:ro`로 mount하며 stage target으로 fallback하거나 두 volume을 함께 mount하지 않는다. Docker job은 `network=none`, read-only root filesystem, capability 없음, private tmpfs와 resource limit을 가지고 inspect invariant가 맞을 때만 시작한다. runner는 batch 시작에 mutable job image tag를 local image ID 하나로 고정해 baseline과 모든 command criterion에 사용한다. startup orphan recovery는 stage volume·candidate volume·stable deployment supervisor ID에서 파생한 v3 scope가 같은 job만 회수하며 v2 또는 scope-version 없는 legacy container는 자동 회수하지 않는다. Worker의 Builder loop는 생성자에 직접 주입된 trusted receipt provider가 full receipt를 준 경우에만 candidate evidence를 소비한다. Runtime/checkpoint/일반 API는 candidate pin을 줄 수 없고 Worker는 Issue·heartbeat·계약·workspace·normalized scope binding을 다시 확인한다. Reviewer는 Builder가 pin한 exact stage/candidate target과 local image ID만 재현한다. 안전한 재publish 절차는 [운영 가이드](OPERATIONS.md#command-verifier-runner)를 따른다.
 
-P0-4a/4b.0 candidate primitive는 이 snapshot 흐름과 분리된 준비 단계다. 입력 generation을 새 candidate volume으로 복사해 hash·diff manifest와 Issue·heartbeat·실행 계약 digest binding을 `candidate.v2.json`으로 seal하고, exact pin은 manifest SHA-256까지 대조한다. P0-4b.1 candidate-only verifier는 구현됐지만 runner 내부의 strict read-only target 해석만 제공한다. candidate의 변경 경로 후검사는 Runtime의 read/write syscall·network를 격리하지 않고, candidate result도 P0-4b.2 Worker/Reviewer binding 전에는 DB 권위 evidence가 아니다. v1 candidate는 재해석하지 않으며 candidate batch PASS는 Builder/Reviewer 상태를 `in_review` 또는 `done`으로 바꾸지 않는다.
+P0-4a/4b.0 candidate primitive는 이 snapshot 흐름과 분리된 준비 단계다. 입력 generation을 새 candidate volume으로 복사해 hash·diff manifest와 Issue·heartbeat·실행 계약 digest binding을 `candidate.v2.json`으로 seal하고, exact pin은 manifest SHA-256까지 대조한다. P0-4b.1 candidate-only verifier는 runner 내부의 strict read-only target 해석을 제공한다. P0-4b.2는 trusted internal receipt consumer와 DB evidence binding만 제공한다. full receipt를 current Builder claim과 재검증한 경우에만 target kind·candidate full pin·local verifier image ID를 Builder/Reviewer evidence에 저장하고, foreign replay·tamper·partial provenance·target/image mismatch·timeout은 fail-closed한다. candidate의 변경 경로 후검사는 Runtime의 read/write syscall·network를 격리하지 않으며, live candidate writer/provider, source apply, Codex credential·egress는 P0-4c 승인 전까지 없다. v1 candidate는 재해석하지 않는다.
 
-모든 `verification_batch`는 `r2studio.project.v1`의 `npm.typecheck.v1` baseline을 먼저 실행한다. typecheck는 candidate `tsconfig` 없이 생성 compiler config와 baked suite를, build는 candidate Vite config 없이 고정 entry와 suite를 사용한다. test는 suite 뒤 candidate test corpus를 실행하므로 후보 assertion 약화는 기능 signal을 약하게 만들 수 있지만 profile receipt의 독립 근거는 아니다. Builder와 Reviewer는 profile 네 필드가 같고 각 receipt가 자기 generation/workspace fingerprint에 결속될 때만 gate를 통과한다. local Compose build의 trust level은 `self_hosted_untrusted`이며 signed external evaluator가 아니다.
+모든 `verification_batch`는 `r2studio.project.v1`의 `npm.typecheck.v1` baseline을 먼저 실행한다. typecheck는 candidate `tsconfig` 없이 생성 compiler config와 baked suite를, build는 candidate Vite config 없이 고정 entry와 suite를 사용한다. test는 suite 뒤 candidate test corpus를 실행하므로 후보 assertion 약화는 기능 signal을 약하게 만들 수 있지만 profile receipt의 독립 근거는 아니다. Builder와 Reviewer는 profile 네 필드, exact target, local verifier image ID가 같고 각 receipt가 자기 generation/workspace fingerprint에 결속될 때만 gate를 통과한다. local Compose build의 trust level과 image ID는 `self_hosted_untrusted`이며 signed external evaluator가 아니다.
 
 모호한 “개선한다”, “완벽하게 만든다”를 그대로 종료 조건으로 사용하지 않는다. 예: “API를 개선한다” 대신 “OpenAPI lint 0건, 계약 테스트 통과, 기존 endpoint 호환성 유지”로 쓴다.
 
@@ -101,19 +101,19 @@ summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact�
 
 | 관찰 결과 | 상태 | 다음 처리 |
 |---|---|---|
-| 현재 revision의 모든 등록 verifier·control-profile baseline PASS, blocker 없음, Builder generation·logical workspace·fingerprint·profile receipt를 pin 가능 | `in_review` | exact pinned generation과 profile에서 Reviewer verifier 재실행 후 사람에게 인계 |
+| 현재 revision의 모든 등록 verifier·control-profile baseline PASS, blocker 없음, Builder exact target·logical workspace·generation/fingerprint·profile receipt·local image ID를 pin 가능 | `in_review` | exact pinned target·image·profile에서 Reviewer verifier 재실행 후 사람에게 인계 |
 | 미충족 조건이 있고 다음 행동이 명확하며 예산 잔여 | `in_progress` | 다음 heartbeat |
 | 사람 입력, credential, 외부 시스템을 기다림 | `blocked` | blocker와 해제 조건 기록 |
 | Builder checkout의 고위험·`web` 계약 또는 `maxExternalActions > 0` | `blocked` | Issue Approval·action accounting 구현 전에는 자동 실행하지 않음 |
-| Runtime·Reviewer 오류 또는 legacy/무효 review-source pin | Issue는 `blocked` | 원인과 rollback/escalation을 기록한 뒤 운영자가 `todo`로 재개; 자동 backoff는 P1 |
+| Runtime·Reviewer 오류, legacy/partial review-source, candidate binding/target/image mismatch | Issue는 `blocked` | 원인과 rollback/escalation을 기록한 뒤 운영자가 `todo`로 재개; 자동 backoff는 P1 |
 | 반복 불가능한 계약/데이터/환경 오류 | `failed` | 오류 분류와 재현 절차 기록 |
 | Reviewer batch PASS 뒤 인증된 `owner` 또는 `reviewer`가 모든 근거를 수락 | `done` | Goal 집계 및 지식 후보 검토 |
 
 ### 현재 Issue 상태 경계
 
-Builder가 `in_review`로 올리려면 non-null control profile과 현재 `npm.typecheck.v1` digest·동일 generation/workspace fingerprint·`pass/exitCode 0`을 가진 receipt가 필요하다. Reviewer는 Builder profile 네 필드와 정확히 같고 자신의 receipt도 자기 run과 결속될 때만 승인 가능한 PASS evidence를 만든다.
+Builder가 `in_review`로 올리려면 non-null control profile과 현재 `npm.typecheck.v1` digest·동일 generation/workspace fingerprint·exact resolved target·local verifier image ID·`pass/exitCode 0`을 가진 receipt가 필요하다. candidate branch는 internal provider receipt의 Issue/run/contract/workspace/scope binding도 필요하다. Reviewer는 Builder profile 네 필드·target·image ID와 정확히 같고 자신의 receipt도 자기 run과 결속될 때만 승인 가능한 PASS evidence를 만든다.
 
-R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 현재 criterion revision과 실행 계약 revision/digest 전체의 등록 verifier PASS batch와 Builder generation provenance가 있는 완료 후보만 `in_review`로 올리고 source run ID를 pin한다. Reviewer Worker는 자신의 현재 logical workspace가 아니라 Builder가 저장한 original logical workspace·generation·workspace fingerprint에서 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 batch를 별도 heartbeat로 다시 실행한다. 최종 `done`은 그 exact Reviewer PASS batch와 review comment를 가진 전용 review action만 수행한다. pin 없는 legacy `in_review` 또는 source run의 criterion/contract/generation 값이 더 이상 유효하지 않은 Issue는 `review_generation_pin_missing`으로 `blocked`다. API caller는 동일 company의 `owner` 또는 `reviewer`여야 하며 human actor principal이 기록된다. 이 application-level RBAC는 PostgreSQL RLS/service role이나 Worker identity를 대체하지 않는다.
+R2Studio의 Issue는 일반 상태 PATCH, Worker, Reviewer가 같은 전이표와 `status_version` compare-and-swap을 사용한다. 일반 PATCH는 운영 상태(`todo`, `in_progress`, `blocked`, `failed`)만 바꾸며 `in_review`, `done`, `needs_approval`을 직접 요청할 수 없다. Worker는 현재 criterion revision과 실행 계약 revision/digest 전체의 등록 verifier PASS batch, Builder exact target/image provenance가 있는 완료 후보만 `in_review`로 올리고 source run ID를 pin한다. candidate target은 Runtime/API/checkpoint가 아니라 Worker의 internal trusted receipt provider에서만 오며 Worker가 binding을 다시 확인한다. Reviewer Worker는 자신의 현재 logical workspace가 아니라 Builder가 저장한 exact target·local image ID·original logical workspace·generation·workspace fingerprint에서 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 batch를 별도 heartbeat로 다시 실행한다. 최종 `done`은 그 exact Reviewer PASS batch와 review comment를 가진 전용 review action만 수행한다. pin 없는 legacy `in_review` 또는 source run의 criterion/contract/target/image/generation 값이 더 이상 유효하지 않은 Issue는 `review_generation_pin_missing`으로 `blocked`다. API caller는 동일 company의 `owner` 또는 `reviewer`여야 하며 human actor principal이 기록된다. 이 application-level RBAC는 PostgreSQL RLS/service role이나 Worker identity를 대체하지 않는다.
 
 Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Agent lease와 Issue lease를 heartbeat run ID에 묶어 claim한다. 결과 저장 직전에 status/version·계약 revision·lease를 재확인하며, lease가 만료되거나 다른 실행으로 바뀌면 결과를 저장하지 않고 run을 `superseded`로 남긴다. Issue별 Approval 모델은 아직 없어 Runtime의 `needs_approval` 요청도 `blocked`로 바뀐다. 실제 승인 대기 상태에는 approval record, 승인자 identity, action accounting, resume/rollback 계약과 통합 검증이 필요하다.
 
@@ -188,7 +188,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 - [ ] workspace `{ rootKey, relativePath }`가 `R2STUDIO_WORKSPACE_ROOTS_JSON` allowlist 안에 있고 허용 도구가 최소 범위다.
 - [ ] verifier와 artifact 위치가 정해져 있다.
 - [ ] command criterion이면 Builder current generation이 포함된 sanitized tree와 일치하고, 재publish 필요 여부를 확인했다.
-- [ ] `in_review` 검토라면 Builder run의 original logical workspace·generation·workspace fingerprint pin이 있고, Reviewer 설정 변경이 이를 대체하지 않음을 확인했다.
+- [ ] `in_review` 검토라면 Builder run의 exact target·local verifier image ID·original logical workspace·generation·workspace fingerprint pin이 있고, Reviewer 설정 변경이 이를 대체하지 않음을 확인했다.
 - [ ] 반복·시간·비용 상한과 이관 담당자가 있다.
 - [ ] 위험 action과 승인 지점이 표시되어 있다.
 
@@ -197,7 +197,8 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 - [ ] 직전 checkpoint 이후 실제 상태를 다시 관찰했다.
 - [ ] 하나의 미충족 조건에 집중했다.
 - [ ] 검증 명령의 실제 결과를 저장했다.
-- [ ] runner/job image·Compose wiring을 바꿨다면 `npm run test:e2e:runner`의 actual Engine 결과와 test-only cleanup을 확인했다.
+- [ ] runner/job image·Compose wiring을 바꿨다면 `npm run test:e2e:runner`의 actual Engine 결과, batch-stable image ID, test-only cleanup을 확인했다.
+- [ ] DB/API/Worker provenance를 바꿨다면 isolated PostgreSQL/API `npm run test:integration`을 skip 0으로 확인했다.
 - [ ] 상태, blocker, 다음 행동이 서로 모순되지 않는다.
 - [ ] 동일 오류나 무진전 횟수를 갱신했다.
 
@@ -213,7 +214,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 
 현재 local control profile은 candidate configuration 우회를 줄이는 self-hosted control이며 image provenance, 제품 기능 coverage, candidate test assertion의 독립 평가는 다음 P0 범위다.
 
-현재 R2Studio에는 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, 실행 계약 revision/digest, 계약별 반복·실패·시간·비용 preflight가 있다. Codex·등록 verifier는 `RunnerClient`를 통해서만 요청하며 endpoint/token 부재 또는 authenticated health의 `ready`/capability 부재는 checkout 전 차단한다. bundled runner는 Worker 경로용 `verification_batch`만 제공하므로 Codex와 legacy direct verifier는 정상적으로 blocked된다. Worker에는 source workspace mount가 없고 logical reference와 runner response binding만 처리한다. stager는 atomic current generation pointer를 publish하며 Builder는 batch 전후 raw source/current pointer freshness를, Reviewer는 Builder source run의 logical workspace·generation·fingerprint pin을 검증한다. lease를 잃은 결과는 상태를 덮어쓰지 않고 `superseded` run으로 보존한다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
+현재 R2Studio에는 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, 실행 계약 revision/digest, 계약별 반복·실패·시간·비용 preflight가 있다. Codex·등록 verifier는 `RunnerClient`를 통해서만 요청하며 endpoint/token 부재 또는 authenticated health의 `ready`/capability 부재는 checkout 전 차단한다. bundled runner는 Worker 경로용 `verification_batch`만 제공하므로 Codex와 legacy direct verifier는 정상적으로 blocked된다. Worker에는 source workspace mount가 없고 logical reference와 runner response binding만 처리한다. candidate는 internal trusted receipt provider가 주입한 full pin만 Worker가 재검증해 소비하며 default Worker/live runner health는 producer/writer capability를 제공하지 않는다. stager는 atomic current generation pointer를 publish하며 Builder는 current-stage batch 전후 raw source/current pointer freshness를, Reviewer는 Builder source run의 exact target·image·logical workspace·generation·fingerprint pin을 검증한다. lease를 잃은 결과는 상태를 덮어쓰지 않고 `superseded` run으로 보존한다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
 
 - 반복 번호, 오류 fingerprint, progress score, stop reason 저장
 - transient 오류의 exponential backoff와 dead-letter 상태

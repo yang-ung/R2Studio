@@ -13,6 +13,20 @@ jobs:
     name: quality-and-runner-e2e
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: r2studio
+          POSTGRES_PASSWORD: r2studio
+          POSTGRES_DB: r2studio
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U r2studio -d r2studio"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,10 +57,46 @@ jobs:
       - name: Actual Docker runner E2E
         run: npm run test:e2e:runner
 
+      - name: PostgreSQL/API integration
+        env:
+          DATABASE_URL: postgresql://r2studio:r2studio@127.0.0.1:5432/r2studio
+          R2STUDIO_API_URL: http://127.0.0.1:3001
+          PORT: "3001"
+        run: |
+          set -euo pipefail
+          npm run db:migrate
+          npm run db:seed
+          npm run api > "$RUNNER_TEMP/r2studio-api.log" 2>&1 &
+          api_pid=$!
+          cleanup() {
+            kill "$api_pid" 2>/dev/null || true
+            wait "$api_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --show-error http://127.0.0.1:3001/api/health >/dev/null; then
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              cat "$RUNNER_TEMP/r2studio-api.log"
+              exit 1
+            fi
+            sleep 1
+          done
+          npm run test:integration
+
       - name: Upload runner E2E diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: runner-e2e-diagnostics
           path: .r2studio/runner-e2e
+          if-no-files-found: ignore
+
+      - name: Upload API integration diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-integration-diagnostics
+          path: ${{ runner.temp }}/r2studio-api.log
           if-no-files-found: ignore

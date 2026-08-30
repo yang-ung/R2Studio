@@ -29,7 +29,9 @@ const candidateVolumeName = "r2studio_runner_candidate_workspace";
 
 class RecordingSandbox implements DockerJobSandbox {
   public readonly availability: Array<{ imageReference: string; inputVolumeNames: string[] }> = [];
+  public readonly imageResolutionRequests: string[] = [];
   public readonly jobs: DockerJobSpec[] = [];
+  public imageId = `sha256:${"d".repeat(64)}`;
   public result: DockerJobSandboxResult = {
     exitCode: 0,
     timedOut: false,
@@ -43,6 +45,11 @@ class RecordingSandbox implements DockerJobSandbox {
 
   public async assertAvailable(imageReference: string, inputVolumeNames: readonly string[]): Promise<void> {
     this.availability.push({ imageReference, inputVolumeNames: [...inputVolumeNames] });
+  }
+
+  public async resolveImageId(imageReference: string): Promise<string> {
+    this.imageResolutionRequests.push(imageReference);
+    return this.imageId;
   }
 
   public async execute(spec: DockerJobSpec): Promise<DockerJobSandboxResult> {
@@ -79,7 +86,8 @@ test("Docker supervisor는 selected generation workspace만 read-only job spec�
         generationId,
         contentSha256,
         stageFormatVersion: 1
-      }
+      },
+      verifierImageDigest: "c".repeat(64)
     });
     assert.equal(result.outcome, "pass");
     assert.equal(result.exitCode, 0);
@@ -89,6 +97,8 @@ test("Docker supervisor는 selected generation workspace만 read-only job spec�
     assert.equal(job?.workspaceSubpath, `generations/${generationId}/projects/default`);
     assert.deepEqual(job?.command, ["/app/src/runner/verifier-watchdog.sh", "125", "5", "/usr/local/bin/node", "--import", "/app/node_modules/tsx/dist/loader.mjs", "/app/src/runner/verifier-harness.ts", "typecheck"]);
     assert.equal(job?.inputVolumeName, stageVolumeName);
+    assert.equal(job?.imageId, `sha256:${"c".repeat(64)}`);
+    assert.deepEqual(sandbox.imageResolutionRequests, []);
     assert.equal(job?.sandboxScope, dockerSandboxScope(stageVolumeName, candidateVolumeName, supervisorId));
   } finally {
     await fixture.cleanup();
@@ -124,6 +134,8 @@ test("Docker supervisor는 sealed candidate workspace만 candidate volume subpat
     assert.equal(job?.inputVolumeName, candidateVolumeName);
     assert.equal(job?.workspaceSubpath, `candidates/${candidateExecutionId}/workspace`);
     assert.equal(job?.sandboxScope, dockerSandboxScope(stageVolumeName, candidateVolumeName, supervisorId));
+    assert.equal(job?.imageId, `sha256:${"d".repeat(64)}`);
+    assert.deepEqual(sandbox.imageResolutionRequests, ["r2studio-runner-job:latest"]);
   } finally {
     await fixture.cleanup();
   }
@@ -244,7 +256,7 @@ test("Docker supervisor는 종료 중 새 job을 거부하고 이미 시작한 e
 
 test("Docker create payload와 inspect verifier는 network, privilege, mount drift를 fail-closed 한다", () => {
   const spec: DockerJobSpec = {
-    imageReference: "r2studio-runner-job:latest",
+    imageId: `sha256:${"b".repeat(64)}`,
     command: ["/usr/local/bin/node", "--import", "/app/node_modules/tsx/dist/loader.mjs", "/app/src/runner/verifier-harness.ts", "typecheck"],
     inputVolumeName: stageVolumeName,
     sandboxScope: dockerSandboxScope(stageVolumeName, candidateVolumeName, supervisorId),
@@ -254,12 +266,14 @@ test("Docker create payload와 inspect verifier는 network, privilege, mount dri
     verifierKey: "npm.typecheck.v1"
   };
   const imageId = `sha256:${"b".repeat(64)}`;
-  const payload = dockerContainerCreatePayload(spec, imageId) as {
+  const payload = dockerContainerCreatePayload(spec) as {
+    Image: string;
     HostConfig: { NetworkMode: string; ReadonlyRootfs: boolean; CapDrop: string[]; SecurityOpt: string[]; Mounts: Array<{ ReadOnly: boolean; Source: string; Target: string; VolumeOptions: { Subpath: string } }> };
     Env: string[];
     User: string;
     Entrypoint: string[];
   };
+  assert.equal(payload.Image, imageId);
   assert.equal(payload.User, "10002:10002");
   assert.deepEqual(payload.Entrypoint, []);
   assert.equal(payload.HostConfig.NetworkMode, "none");
@@ -274,32 +288,33 @@ test("Docker create payload와 inspect verifier는 network, privilege, mount dri
     VolumeOptions: { NoCopy: true, Subpath: `generations/${generationId}/projects/default` }
   }]);
   assert.equal(payload.Env.some((value) => /(?:TOKEN|DATABASE_URL|OPENAI_API_KEY|DOCKER)/u.test(value)), false);
+  assert.throws(() => dockerContainerCreatePayload({ ...spec, imageId: "r2studio-runner-job:latest" }));
 
   const inspect = safeInspect(spec, imageId);
-  assert.doesNotThrow(() => assertDockerSandboxInspect(inspect, spec, imageId));
+  assert.doesNotThrow(() => assertDockerSandboxInspect(inspect, spec));
   const networkDrift = structuredClone(inspect) as Record<string, unknown>;
   (networkDrift.HostConfig as Record<string, unknown>).NetworkMode = "bridge";
-  assert.throws(() => assertDockerSandboxInspect(networkDrift, spec, imageId));
+  assert.throws(() => assertDockerSandboxInspect(networkDrift, spec));
   const mountDrift = structuredClone(inspect) as Record<string, unknown>;
   ((mountDrift.Mounts as Array<Record<string, unknown>>)[0] as Record<string, unknown>).RW = true;
-  assert.throws(() => assertDockerSandboxInspect(mountDrift, spec, imageId));
+  assert.throws(() => assertDockerSandboxInspect(mountDrift, spec));
   const scopeVersionDrift = structuredClone(inspect) as Record<string, unknown>;
   const scopeVersionLabels = (scopeVersionDrift.Config as Record<string, unknown>).Labels as Record<string, unknown>;
   scopeVersionLabels["com.r2studio.supervisor-scope-version"] = "v1";
-  assert.throws(() => assertDockerSandboxInspect(scopeVersionDrift, spec, imageId));
+  assert.throws(() => assertDockerSandboxInspect(scopeVersionDrift, spec));
   const subpathDrift = structuredClone(inspect) as Record<string, unknown>;
   const declaredMount = ((subpathDrift.HostConfig as Record<string, unknown>).Mounts as Array<Record<string, unknown>>)[0]!;
   (declaredMount.VolumeOptions as Record<string, unknown>).Subpath = `generations/${generationId}/projects/other`;
-  assert.throws(() => assertDockerSandboxInspect(subpathDrift, spec, imageId));
+  assert.throws(() => assertDockerSandboxInspect(subpathDrift, spec));
   const environmentDrift = structuredClone(inspect) as Record<string, unknown>;
   ((environmentDrift.Config as Record<string, unknown>).Env as string[]).push("R2STUDIO_RUNNER_TOKEN=must-not-reach-job");
-  assert.throws(() => assertDockerSandboxInspect(environmentDrift, spec, imageId));
+  assert.throws(() => assertDockerSandboxInspect(environmentDrift, spec));
   const scopeDrift = structuredClone(inspect) as Record<string, unknown>;
   ((scopeDrift.Config as Record<string, unknown>).Labels as Record<string, unknown>)["com.r2studio.supervisor-scope"] = "f".repeat(64);
-  assert.throws(() => assertDockerSandboxInspect(scopeDrift, spec, imageId));
+  assert.throws(() => assertDockerSandboxInspect(scopeDrift, spec));
   const entrypointDrift = structuredClone(inspect) as Record<string, unknown>;
   (entrypointDrift.Config as Record<string, unknown>).Entrypoint = ["/bin/true"];
-  assert.throws(() => assertDockerSandboxInspect(entrypointDrift, spec, imageId));
+  assert.throws(() => assertDockerSandboxInspect(entrypointDrift, spec));
 });
 
 function commandRequest(workspaceFingerprint: string): RunnerCommandVerifierRequest {
