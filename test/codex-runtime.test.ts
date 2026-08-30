@@ -36,6 +36,19 @@ async function killRecordedProcess(path: string): Promise<void> {
   }
 }
 
+async function waitForFile(path: string, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      await stat(path);
+      return;
+    } catch {
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  throw new Error(`테스트 프로세스가 ${timeoutMs}ms 안에 ${path} 파일을 만들지 않았습니다.`);
+}
+
 function restoreEnvironment(name: string, value: string | undefined): void {
   if (value === undefined) delete process.env[name];
   else process.env[name] = value;
@@ -156,6 +169,35 @@ test("Codex timeout은 process group에 SIGTERM 뒤 SIGKILL을 보내고 유한 
     assert.equal(await readFile(join(workspace, "timeout-sigterm.txt"), "utf8"), "SIGTERM");
   } finally {
     await killRecordedProcess(join(workspace, "timeout-main.pid"));
+    restoreEnvironment("R2STUDIO_WORKSPACE_ROOTS_JSON", priorWorkspaceRoots);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex runtime은 Worker 취소 신호에서 process group을 종료한다", { skip: process.platform === "win32" }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-codex-cancel-test-"));
+  const executable = join(root, "cancel-codex.mjs");
+  await writeFile(executable, `#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync("cancel-main.pid", String(process.pid));\nprocess.on("SIGTERM", () => writeFileSync("cancel-sigterm.txt", "SIGTERM"));\nsetInterval(() => {}, 1_000);\n`, "utf8");
+  await chmod(executable, 0o755);
+  const priorWorkspaceRoots = process.env.R2STUDIO_WORKSPACE_ROOTS_JSON;
+  process.env.R2STUDIO_WORKSPACE_ROOTS_JSON = JSON.stringify({ test: root });
+  const agent: RuntimeAgent = { id: "agent-1", slug: "builder", name: "Builder", role: "Builder", runtimeType: "codex_cli", model: null, workspacePath: null, workspaceRootKey: "test", workspaceRelativePath: "workspace", codexHomePath: null, maxRuntimeSeconds: 30, maxMonthlyCents: 100, monthlySpendCents: 0, estimatedRunCents: 1, allowedTools: [] };
+  const workspace = join(root, "workspace");
+  const controller = new AbortController();
+  try {
+    const running = new CodexCliRuntime(executable).run({ prompt: "do work", agent, task: null, wiki: [], skills: [], signal: controller.signal });
+    await waitForFile(join(workspace, "cancel-main.pid"));
+    controller.abort(new Error("operator_cancelled"));
+    const outcome = await settleWithin(running, 4_000);
+    if (outcome.kind === "timeout") {
+      await killRecordedProcess(join(workspace, "cancel-main.pid"));
+      assert.fail("Codex 취소가 4초 안에 종료되지 않았습니다.");
+    }
+    assert.equal(outcome.kind, "rejected");
+    assert.match(String(outcome.reason), /Worker 취소 신호/);
+    assert.equal(await readFile(join(workspace, "cancel-sigterm.txt"), "utf8"), "SIGTERM");
+  } finally {
+    await killRecordedProcess(join(workspace, "cancel-main.pid"));
     restoreEnvironment("R2STUDIO_WORKSPACE_ROOTS_JSON", priorWorkspaceRoots);
     await rm(root, { recursive: true, force: true });
   }

@@ -16,6 +16,7 @@ import { runnerCandidateReceiptSchema, type RunnerCandidateReceipt, type RunnerW
 
 const VERIFIER_MAX_SECONDS = 120;
 const LEASE_GRACE_SECONDS = 90;
+const ISSUE_CANCELLATION_POLL_MS = 250;
 
 /** public activity는 candidate pin의 execution ID와 동일한 generation ID를 보존하지 않는다. */
 function publicActivityGeneration(batch: VerificationBatch | undefined): { generationId: string | null; generationContentSha256: string | null } {
@@ -312,7 +313,7 @@ export class CompanyWorker {
     try {
       const work = this.issueWork(issue, criteria, contract.contract);
       const context = await this.loadRuntimeContext(agent, executionAgent, work, "issue", issue.id);
-      const result = redactRuntimeResult(await context.runtime.run({ prompt: context.prompt, agent: executionAgent, task: work, wiki: context.wiki, skills: context.skills }));
+      const result = redactRuntimeResult(await this.runIssueRuntimeWithCancellationWatch(claim, context.runtime, { prompt: context.prompt, agent: executionAgent, task: work, wiki: context.wiki, skills: context.skills }));
       const requestedStatus = result.taskPatch?.status;
       const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
       const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
@@ -428,6 +429,56 @@ export class CompanyWorker {
     } finally {
       await this.pool.query("DELETE FROM agent_execution_locks WHERE agent_id = $1 AND run_id = $2", [agent.id, runId]);
     }
+  }
+
+  private async runIssueRuntimeWithCancellationWatch(claim: IssueExecutionClaim, runtime: LlmRuntime, input: Omit<Parameters<LlmRuntime["run"]>[0], "signal">): Promise<RuntimeResult> {
+    const controller = new AbortController();
+    const watch = this.watchIssueCancellation(claim, controller);
+    try {
+      return await runtime.run({ ...input, signal: controller.signal });
+    } finally {
+      watch.stop();
+      await watch.done;
+    }
+  }
+
+  private watchIssueCancellation(claim: IssueExecutionClaim, controller: AbortController): { stop: () => void; done: Promise<void> } {
+    let stopped = false;
+    const stopController = new AbortController();
+    const wait = (milliseconds: number): Promise<void> => new Promise((resolve) => {
+      const onStop = (): void => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        stopController.signal.removeEventListener("abort", onStop);
+        resolve();
+      }, milliseconds);
+      stopController.signal.addEventListener("abort", onStop, { once: true });
+    });
+    const done = (async (): Promise<void> => {
+      while (!stopped && !controller.signal.aborted) {
+        await wait(ISSUE_CANCELLATION_POLL_MS);
+        if (stopped || controller.signal.aborted) break;
+        try {
+          const observed = await this.pool.query<{ heartbeatStatus: string; issueStatus: IssueStatus; executionLockId: string | null }>(
+            `SELECT h.status AS "heartbeatStatus", i.status::text AS "issueStatus", i.execution_lock_id AS "executionLockId"
+               FROM heartbeat_runs h
+               JOIN issues i ON i.id = h.issue_id
+              WHERE h.id = $1 AND i.company_id = $2`,
+            [claim.runId, COMPANY_ID]
+          );
+          const state = observed.rows[0];
+          if (!state || state.heartbeatStatus !== "started" || state.issueStatus === "cancelled" || state.executionLockId !== claim.runId) {
+            controller.abort(new Error("Issue 실행이 운영자 취소 또는 lease 대체로 중단되었습니다."));
+          }
+        } catch (error: unknown) {
+          // 관측 인프라의 일시 오류는 실행 취소 근거가 아니다. 결과 저장 직전 lease 재검증이 최종 fail-closed gate다.
+          console.error("worker issue cancellation watch failed", redactValue({ issueId: claim.issue.id, runId: claim.runId, error }));
+        }
+      }
+    })();
+    return { stop: () => { stopped = true; stopController.abort(); }, done };
   }
 
   private async verifyIssueForReview(agent: AgentRow, claim: ReviewExecutionClaim): Promise<void> {

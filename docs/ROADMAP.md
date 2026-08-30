@@ -68,7 +68,7 @@
 - 전체 deadline, 변경 파일 수·diff 크기, 외부 action 수의 실제 계수
 - pause/resume과 lease 갱신·crash recovery
 - scope include/exclude의 OS 수준 filesystem/network containment
-- Runtime abort, durable Worker instance recovery, error fingerprint 기반 backoff·명시적 재개
+- runner 원격 job·외부 action 취소 protocol, durable Worker instance recovery, error fingerprint 기반 backoff·명시적 재개
 
 완료 기준:
 
@@ -80,7 +80,7 @@
 ### Issue 상태 전이 경계 — 부분 구현
 
 - 일반 상태 PATCH에서 `in_review`, `done`, `needs_approval` 직접 전환을 제거했다.
-- operator `cancelled`는 실행 중 Issue lease·review source를 무효화하고 started heartbeat를 `superseded`로 기록한다. 물리 Runtime abort는 별도 범위다.
+- operator `cancelled`는 실행 중 Issue lease·review source를 무효화하고 started heartbeat를 `superseded`로 기록한다. Worker는 signal-aware Runtime을 abort하지만 runner 원격 job·외부 action 취소는 별도 범위다.
 - `status_version` CAS로 stale API 요청과 오래된 Worker 결과의 상태 덮어쓰기를 거부한다.
 - 인증된 `owner` 또는 `reviewer`의 comment를 받는 전용 review action이 `in_review → done | blocked`와 human actor principal을 기록한다.
 - Worker/Reviewer checkout은 Issue lease를 claim하고 결과 저장 전에 lease·계약 revision·status version을 재검증한다. 충돌·만료 결과는 `superseded`로 보존한다.
@@ -250,7 +250,7 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 - Goal/Issue dependency와 loop progress
 - 비용·성공률·정체·승인 SLA
 - run trace와 verifier artifact
-- pause/resume/cancel 및 안전한 operator override
+- pause/resume, runner 원격 job·외부 action 취소 protocol 및 안전한 operator override
 
 ## P3 — 프로덕션 신뢰성
 

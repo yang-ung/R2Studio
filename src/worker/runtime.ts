@@ -17,7 +17,7 @@ export const runtimeResultSchema = z.object({
 });
 export type RuntimeResult = z.infer<typeof runtimeResultSchema>;
 export interface RuntimeAgent { id: string; slug: string; name: string; role: string; runtimeType: "deterministic" | "openai_responses" | "codex_cli" | "http"; model: string | null; workspacePath: string | null; workspaceRootKey?: string | null; workspaceRelativePath?: string | null; codexHomePath: string | null; maxRuntimeSeconds: number; maxMonthlyCents: number; monthlySpendCents: number; estimatedRunCents: number; allowedTools: string[]; }
-export interface RuntimeInvocation { prompt: string; agent: RuntimeAgent; task: unknown; wiki: unknown[]; skills: unknown[]; }
+export interface RuntimeInvocation { prompt: string; agent: RuntimeAgent; task: unknown; wiki: unknown[]; skills: unknown[]; signal?: AbortSignal; }
 export interface LlmRuntime { run(input: RuntimeInvocation): Promise<RuntimeResult>; }
 
 const CODEX_TERMINATION_GRACE_MS = 250;
@@ -89,7 +89,7 @@ export class OpenAIResponsesRuntime implements LlmRuntime {
   public constructor(apiKey = process.env.OPENAI_API_KEY, client?: Pick<OpenAI, "responses">) { if (!apiKey && !client) throw new Error("OPENAI_API_KEY가 필요합니다."); this.client = client ?? new OpenAI({ apiKey: apiKey!, baseURL: "https://api.openai.com/v1" }); }
   public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
     if (!input.agent.model) throw new Error(`${input.agent.slug}에 OpenAI model 설정이 필요합니다.`);
-    const response = await this.client.responses.create({ model: input.agent.model, instructions: "반드시 지정된 JSON 객체만 반환한다. Markdown fence나 부가 설명을 쓰지 않는다.", input: input.prompt, max_output_tokens: 8_000 }, { signal: AbortSignal.timeout(input.agent.maxRuntimeSeconds * 1_000) });
+    const response = await this.client.responses.create({ model: input.agent.model, instructions: "반드시 지정된 JSON 객체만 반환한다. Markdown fence나 부가 설명을 쓰지 않는다.", input: input.prompt, max_output_tokens: 8_000 }, { signal: runtimeAbortSignal(input) });
     return runtimeResultSchema.parse(JSON.parse(response.output_text));
   }
 }
@@ -112,7 +112,7 @@ export class CodexCliRuntime implements LlmRuntime {
       if (input.agent.model) args.push("--model", input.agent.model);
       args.push(input.prompt);
       let stdout = "";
-      try { stdout = await runCodex(this.executable, args, workspace, codexHome, input.agent.maxRuntimeSeconds); }
+      try { stdout = await runCodex(this.executable, args, workspace, codexHome, input.agent.maxRuntimeSeconds, input.signal); }
       catch (error: unknown) { throw new Error(`Codex CLI 실행 실패: ${formatProcessError(error)}`); }
       try { return completeCodexResult(runtimeResultSchema.parse(JSON.parse(await readFile(outputPath, "utf8"))), input); }
       catch (error: unknown) {
@@ -170,7 +170,7 @@ export class HttpLlmRuntime implements LlmRuntime {
   }
 
   public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
-    const response = await fetch(this.endpoint.endpoint, httpRuntimeFetchOptions({ method: "POST", headers: { "content-type": "application/json", ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) }, body: JSON.stringify(redactValue(httpRuntimePayload(input))), signal: AbortSignal.timeout(input.agent.maxRuntimeSeconds * 1_000) }));
+    const response = await fetch(this.endpoint.endpoint, httpRuntimeFetchOptions({ method: "POST", headers: { "content-type": "application/json", ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) }, body: JSON.stringify(redactValue(httpRuntimePayload(input))), signal: runtimeAbortSignal(input) }));
     if (!response.ok) throw new Error(`LLM runtime HTTP ${response.status}`);
     return runtimeResultSchema.parse(redactValue(await response.json()));
   }
@@ -216,10 +216,16 @@ function sandboxFor(tools: readonly string[]): "read-only" | "workspace-write" {
   // Runtime 계약은 컨테이너 설정과 무관하게 허용 workspace 밖의 쓰기를 요구하지 않는다.
   return "workspace-write";
 }
-async function runCodex(executable: string, args: string[], cwd: string, codexHome: string, timeoutSeconds: number): Promise<string> {
+function runtimeAbortSignal(input: RuntimeInvocation): AbortSignal {
+  const timeout = AbortSignal.timeout(input.agent.maxRuntimeSeconds * 1_000);
+  return input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
+}
+
+async function runCodex(executable: string, args: string[], cwd: string, codexHome: string, timeoutSeconds: number, signal?: AbortSignal): Promise<string> {
   if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
     throw new Error("Codex CLI timeout은 0보다 큰 유한한 초 단위 값이어야 합니다.");
   }
+  if (signal?.aborted) throw new Error("Codex CLI 실행이 Worker 취소 신호로 시작 전에 중단되었습니다.");
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, {
       cwd,
@@ -230,7 +236,7 @@ async function runCodex(executable: string, args: string[], cwd: string, codexHo
     });
     let stdout = "";
     let stderr = "";
-    let timedOut = false;
+    let terminationReason: "timeout" | "cancelled" | undefined;
     let terminationTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     let closeTimer: NodeJS.Timeout | undefined;
@@ -240,6 +246,7 @@ async function runCodex(executable: string, args: string[], cwd: string, codexHo
       if (terminationTimer) clearTimeout(terminationTimer);
       if (killTimer) clearTimeout(killTimer);
       if (closeTimer) clearTimeout(closeTimer);
+      signal?.removeEventListener("abort", abort);
     };
     const settle = (callback: () => void): void => {
       if (settled) return;
@@ -255,28 +262,37 @@ async function runCodex(executable: string, args: string[], cwd: string, codexHo
       settle(() => reject(error));
     });
     child.on("close", (code, signal) => {
-      if (timedOut) {
-        settle(() => reject(timeoutError(`Codex CLI 시간 제한(${timeoutSeconds}초)을 초과해 프로세스 그룹 종료 절차를 실행했습니다.`, signal)));
+      if (terminationReason) {
+        const message = terminationReason === "timeout"
+          ? `Codex CLI 시간 제한(${timeoutSeconds}초)을 초과해 프로세스 그룹 종료 절차를 실행했습니다.`
+          : "Codex CLI 실행이 Worker 취소 신호로 프로세스 그룹 종료 절차를 실행했습니다.";
+        settle(() => reject(timeoutError(message, signal)));
       } else if (code === 0) {
         settle(() => resolve(stdout));
       } else {
         settle(() => reject(Object.assign(new Error(`exit=${code ?? "null"} signal=${signal ?? "none"}`), { stdout, stderr, killed: signal !== null, signal })));
       }
     });
-    terminationTimer = setTimeout(() => {
+    const terminate = (reason: "timeout" | "cancelled"): void => {
       if (settled) return;
-      timedOut = true;
+      terminationReason = reason;
       signalCodexProcessGroup(child, "SIGTERM");
       killTimer = setTimeout(() => {
         if (settled) return;
         signalCodexProcessGroup(child, "SIGKILL");
         closeTimer = setTimeout(() => {
           if (settled) return;
-          settle(() => reject(timeoutError(`Codex CLI 시간 제한(${timeoutSeconds}초) 뒤 SIGKILL을 보냈지만 ${CODEX_CLOSE_GRACE_MS}ms 안에 close 이벤트가 도착하지 않았습니다.`)));
+          const message = reason === "timeout"
+            ? `Codex CLI 시간 제한(${timeoutSeconds}초) 뒤 SIGKILL을 보냈지만 ${CODEX_CLOSE_GRACE_MS}ms 안에 close 이벤트가 도착하지 않았습니다.`
+            : `Codex CLI 취소 뒤 SIGKILL을 보냈지만 ${CODEX_CLOSE_GRACE_MS}ms 안에 close 이벤트가 도착하지 않았습니다.`;
+          settle(() => reject(timeoutError(message)));
           releaseCodexChildStreams(child);
         }, CODEX_CLOSE_GRACE_MS);
       }, CODEX_TERMINATION_GRACE_MS);
-    }, Math.ceil(timeoutSeconds * 1_000));
+    };
+    const abort = (): void => terminate("cancelled");
+    terminationTimer = setTimeout(() => terminate("timeout"), Math.ceil(timeoutSeconds * 1_000));
+    signal?.addEventListener("abort", abort, { once: true });
     child.stdin?.end();
   });
 }
