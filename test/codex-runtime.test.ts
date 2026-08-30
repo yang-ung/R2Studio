@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import test from "node:test";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { CodexCliRuntime, codexRunDirectoryPrefix, runtimeResultSchema, workspaceReferenceForAgent, type RuntimeAgent } from "../src/worker/runtime.js";
+import { CodexCliRuntime, LocalCodexOauthReadOnlyRuntime, codexRunDirectoryPrefix, localCodexOauthExperimentalEnabled, runtimeResultSchema, workspaceReferenceForAgent, type RuntimeAgent } from "../src/worker/runtime.js";
 import { WorkspacePolicyError } from "../src/worker/workspace-policy.js";
 
 type SettledResult<T> =
@@ -122,6 +122,42 @@ test("Codex runtime은 직원별 workspace와 CODEX_HOME으로 구조화된 결�
     restoreEnvironment("CODEX_USE_CONTAINER_SANDBOX", priorContainerSandbox);
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("로컬 OAuth Codex runtime은 host OAuth 위치를 바꾸지 않고 read-only ephemeral 옵션을 고정한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-local-oauth-test-"));
+  const workspace = join(root, "workspace");
+  const executable = join(root, "fake-codex.sh");
+  await mkdir(workspace);
+  await writeFile(executable, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PWD/local-oauth-args.txt\"\nout=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output-last-message\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf '%s|%s' \"${CODEX_HOME:-}\" \"${OPENAI_API_KEY:-}\" > \"$PWD/local-oauth-env.txt\"\nprintf '%s' '{\"summary\":\"readonly research completed\",\"checkpoint\":{\"artifacts\":[],\"verification\":[],\"blockers\":[],\"nextAction\":\"review\"}}' > \"$out\"\n", "utf8");
+  await chmod(executable, 0o755);
+  const priorRoots = process.env.R2STUDIO_WORKSPACE_ROOTS_JSON;
+  const priorCodexHome = process.env.CODEX_HOME;
+  const priorApiKey = process.env.OPENAI_API_KEY;
+  process.env.R2STUDIO_WORKSPACE_ROOTS_JSON = JSON.stringify({ test: root });
+  process.env.CODEX_HOME = join(root, "must-not-reach-child");
+  process.env.OPENAI_API_KEY = "must-not-reach-child";
+  const agent: RuntimeAgent = { id: "agent-1", slug: "researcher", name: "Researcher", role: "Researcher", runtimeType: "codex_cli", model: null, workspacePath: null, workspaceRootKey: "test", workspaceRelativePath: "workspace", codexHomePath: null, maxRuntimeSeconds: 30, maxMonthlyCents: 100, monthlySpendCents: 0, estimatedRunCents: 1, allowedTools: ["filesystem"] };
+  try {
+    const result = await new LocalCodexOauthReadOnlyRuntime(executable).run({ prompt: "research", agent, task: null, wiki: [], skills: [] });
+    assert.equal(result.summary, "readonly research completed");
+    assert.equal(await readFile(join(workspace, "local-oauth-env.txt"), "utf8"), "|");
+    const args = await readFile(join(workspace, "local-oauth-args.txt"), "utf8");
+    assert.match(args, /--ephemeral/);
+    assert.match(args, /--ignore-user-config/);
+    assert.match(args, /--sandbox\nread-only/);
+    assert.match(args, /--model\ngpt-5\.3-codex-spark/);
+  } finally {
+    restoreEnvironment("R2STUDIO_WORKSPACE_ROOTS_JSON", priorRoots);
+    restoreEnvironment("CODEX_HOME", priorCodexHome);
+    restoreEnvironment("OPENAI_API_KEY", priorApiKey);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("로컬 OAuth 실험 플래그는 정확히 1일 때만 켜진다", () => {
+  assert.equal(localCodexOauthExperimentalEnabled({ R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL: "1" }), true);
+  assert.equal(localCodexOauthExperimentalEnabled({ R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL: "true" }), false);
 });
 
 test("Codex 실패 run도 schema와 result 임시 디렉터리를 정리한다", async () => {

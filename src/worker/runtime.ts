@@ -22,6 +22,8 @@ export interface LlmRuntime { run(input: RuntimeInvocation): Promise<RuntimeResu
 
 const CODEX_TERMINATION_GRACE_MS = 250;
 const CODEX_CLOSE_GRACE_MS = 1_000;
+const LOCAL_CODEX_OAUTH_FLAG = "R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL";
+const LOCAL_CODEX_OAUTH_DEFAULT_MODEL = "gpt-5.3-codex-spark";
 
 export function codexRunDirectoryPrefix(slug: string): string {
   // DB 외부 입력이 임시 디렉터리의 부모를 바꾸지 못하게 ASCII basename으로 축소한다.
@@ -137,6 +139,55 @@ export class CodexCliRuntime implements LlmRuntime {
 }
 
 /**
+ * 이 경로는 host의 로그인 세션을 container/runner로 복사하지 않고, 명시적으로 켠
+ * 개발 workstation에서만 조사 업무를 수행한다. 쓰기와 네트워크는 어떤 Agent 정책도
+ * 이 경로에서 확장할 수 없게 고정한다.
+ */
+export class LocalCodexOauthReadOnlyRuntime implements LlmRuntime {
+  public constructor(private readonly executable = process.env.CODEX_EXECUTABLE ?? "codex") {}
+
+  public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
+    const workspace = (await resolveRuntimeWorkspace(input.agent)).path;
+    const runDirectory = await mkdtemp(codexRunDirectoryPrefix(input.agent.slug));
+    let executionFailure: unknown;
+    try {
+      const schemaPath = join(runDirectory, "heartbeat.schema.json");
+      const outputPath = join(runDirectory, "result.json");
+      await writeFile(schemaPath, JSON.stringify(toJsonSchema()), "utf8");
+      const args = [
+        "exec", "--ephemeral", "--ignore-user-config", "--json", "--cd", workspace,
+        "--sandbox", "read-only", "--output-schema", schemaPath, "--output-last-message", outputPath,
+        "--skip-git-repo-check", "--model", input.agent.model ?? LOCAL_CODEX_OAUTH_DEFAULT_MODEL, input.prompt
+      ];
+      let stdout = "";
+      try {
+        // CODEX_HOME을 넘기지 않아 host login의 location을 바꾸지 않는다. --ephemeral은 run state를 남기지 않는다.
+        stdout = await runCodex(this.executable, args, workspace, undefined, input.agent.maxRuntimeSeconds, input.signal);
+      } catch (error: unknown) {
+        throw new Error(`로컬 Codex OAuth 읽기 전용 실행 실패: ${formatProcessError(error)}`);
+      }
+      try {
+        return completeCodexResult(runtimeResultSchema.parse(JSON.parse(await readFile(outputPath, "utf8"))), input);
+      } catch (error: unknown) {
+        const candidate = extractJsonObject(stdout);
+        if (candidate) return completeCodexResult(runtimeResultSchema.parse(candidate), input);
+        throw new Error(redactText(`로컬 Codex OAuth가 구조화된 결과를 남기지 않았습니다: ${error instanceof Error ? error.message : String(error)} | stdout=${stdout.trim().slice(-2_000) || "(비어 있음)"}`));
+      }
+    } catch (error: unknown) {
+      executionFailure = error;
+      throw error;
+    } finally {
+      try {
+        await rm(runDirectory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch (cleanupError: unknown) {
+        if (executionFailure !== undefined) throw new AggregateError([executionFailure, cleanupError], "로컬 Codex OAuth 실행과 임시 실행 디렉터리 정리에 모두 실패했습니다.");
+        throw new Error(`로컬 Codex OAuth 임시 실행 디렉터리를 정리하지 못했습니다: ${formatProcessError(cleanupError)}`);
+      }
+    }
+  }
+}
+
+/**
  * Worker는 Codex binary를 직접 실행하지 않는다. 이 adapter는 logical workspace
  * reference만 trusted runner에 전달하고, 반환 결과만 local contract로 검증한다.
  */
@@ -206,9 +257,17 @@ export class DeterministicRuntime implements LlmRuntime {
 
 export function selectRuntime(agent: RuntimeAgent, runnerClient: RunnerClient = createRunnerClientFromEnvironment()): LlmRuntime {
   if (agent.runtimeType === "openai_responses") return new OpenAIResponsesRuntime();
-  if (agent.runtimeType === "codex_cli") return new RunnerCodexRuntime(runnerClient);
+  if (agent.runtimeType === "codex_cli") return localCodexOauthExperimentalEnabled() ? new LocalCodexOauthReadOnlyRuntime() : new RunnerCodexRuntime(runnerClient);
   if (agent.runtimeType === "http") { if (!process.env.LLM_RUNTIME_URL) throw new Error("LLM_RUNTIME_URL이 필요합니다."); return new HttpLlmRuntime(validateHttpRuntimeEndpoint(process.env.LLM_RUNTIME_URL), process.env.LLM_RUNTIME_TOKEN); }
   return new DeterministicRuntime();
+}
+export function localCodexOauthExperimentalEnabled(environment: NodeJS.ProcessEnv = process.env): boolean {
+  return environment[LOCAL_CODEX_OAUTH_FLAG] === "1";
+}
+export function localCodexOauthReadOnlyPolicyError(allowedTools: readonly string[]): string | undefined {
+  const forbidden = allowedTools.filter((tool) => tool !== "filesystem");
+  if (forbidden.length > 0) return `로컬 Codex OAuth 실험 모드는 읽기 전용 조사에만 사용하므로 filesystem 외 도구(${forbidden.join(", ")})를 허용하지 않습니다.`;
+  return undefined;
 }
 function sandboxFor(tools: readonly string[]): "read-only" | "workspace-write" {
   const mayWrite = tools.some((tool) => ["filesystem", "git", "test"].includes(tool));
@@ -221,7 +280,7 @@ function runtimeAbortSignal(input: RuntimeInvocation): AbortSignal {
   return input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
 }
 
-async function runCodex(executable: string, args: string[], cwd: string, codexHome: string, timeoutSeconds: number, signal?: AbortSignal): Promise<string> {
+async function runCodex(executable: string, args: string[], cwd: string, codexHome: string | undefined, timeoutSeconds: number, signal?: AbortSignal): Promise<string> {
   if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
     throw new Error("Codex CLI timeout은 0보다 큰 유한한 초 단위 값이어야 합니다.");
   }
@@ -315,8 +374,10 @@ function releaseCodexChildStreams(child: ChildProcess): void {
   child.stderr?.destroy();
   child.unref();
 }
-function codexChildEnvironment(codexHome: string): NodeJS.ProcessEnv {
-  const environment: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: codexHome };
+function codexChildEnvironment(codexHome: string | undefined): NodeJS.ProcessEnv {
+  const environment: NodeJS.ProcessEnv = { ...process.env };
+  if (codexHome) environment.CODEX_HOME = codexHome;
+  else delete environment.CODEX_HOME;
   // Codex child는 Worker 제어 평면의 credential과 proxy를 상속할 이유가 없다.
   for (const name of Object.keys(environment)) {
     if (/(?:^|_)(?:token|secret|password|pass|api_key|private_key|database_url|connection_string)(?:$|_)/i.test(name) || /^(?:PG|POSTGRES_|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|OPENAI_BASE_URL)/i.test(name)) delete environment[name];

@@ -5,7 +5,7 @@ import { clearIssueReviewSource, loadIssueCriteria, loadPinnedReviewSource, pers
 import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
 import { compilePrompt, selectWiki, type CheckpointContext, type SkillContext, type WikiContext } from "./prompt.js";
 import { createRunnerClientFromEnvironment, type IsolatedRunnerOperation, type RunnerClient } from "./runner-client.js";
-import { runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
+import { localCodexOauthExperimentalEnabled, localCodexOauthReadOnlyPolicyError, runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
 import { VERIFIER_REGISTRY_DIGEST, evaluateVerificationBatch, getVerifierDefinition, hasResolvedVerificationTarget, hasVerificationGeneration, isCompletePassingBatch, sameResolvedVerificationTarget, type IssueCriterionContract, type VerificationBatch } from "./verifiers.js";
 import { validateWorkspaceReference, WorkspacePolicyError } from "./workspace-policy.js";
 import { classifyWorkerFailure } from "./failure-classification.js";
@@ -292,6 +292,11 @@ export class CompanyWorker {
   }
 
   private async executeTask(agent: AgentRow, task: TaskRow): Promise<void> {
+    const localOauthPolicyError = this.localCodexOauthPolicyError(agent, agent.allowedTools);
+    if (localOauthPolicyError) {
+      await this.blockTaskForPreflight(agent, task, localOauthPolicyError, "heartbeat.task.local_codex_oauth_blocked");
+      return;
+    }
     const runnerBlocker = await this.runnerPreflightBlocker(agent, [], this.fallbackRuntime === undefined);
     if (runnerBlocker) {
       await this.blockTaskForPreflight(agent, task, runnerBlocker, "heartbeat.task.runner_blocked");
@@ -793,6 +798,15 @@ export class CompanyWorker {
     }
     const unavailableTools = contract.contract.allowedTools.filter((tool) => !policy.allowedTools.includes(tool));
     if (unavailableTools.length > 0) return { code: "tool_policy_mismatch", message: `실행 계약이 요구한 도구(${unavailableTools.join(", ")})가 담당 Agent 정책에 없습니다.`, nextAction: "Agent 정책을 확장하거나 실행 계약의 allowedTools를 담당 Agent 권한의 부분집합으로 수정하십시오." };
+    if (localCodexOauthExperimentalEnabled() && agent.runtimeType === "codex_cli" && contract.contract.deliveryMode !== "evidence_only") {
+      return {
+        code: "local_codex_oauth_evidence_only_required",
+        message: "로컬 Codex OAuth 실험 모드는 source 변경과 candidate receipt를 만들지 않으므로 evidence_only 실행 계약만 수행할 수 있습니다.",
+        nextAction: "조사·분석·검증 Issue로 execution contract의 deliveryMode를 evidence_only로 설정하거나, 코드 변경 업무는 승인된 candidate writer/provider 경로를 사용하십시오."
+      };
+    }
+    const localOauthPolicyError = this.localCodexOauthPolicyError(agent, contract.contract.allowedTools);
+    if (localOauthPolicyError) return localOauthPolicyError;
     const runnerBlocker = await this.runnerPreflightBlocker(agent, criteria, this.fallbackRuntime === undefined);
     if (runnerBlocker) return runnerBlocker;
     if (policy.monthlySpendCents + policy.estimatedRunCents > policy.maxMonthlyCents) return { code: "agent_monthly_budget_exhausted", message: "담당 Agent의 월 실행 예산이 다음 실행 예약 비용을 감당하지 못합니다.", nextAction: "Agent 월 예산 또는 예약 비용을 조정한 뒤 Issue를 todo로 재개하십시오." };
@@ -823,7 +837,7 @@ export class CompanyWorker {
     requireCodexRunner: boolean
   ): Promise<CheckoutBlocker | undefined> {
     const operations = new Set<IsolatedRunnerOperation>();
-    if (requireCodexRunner && agent.runtimeType === "codex_cli") operations.add("codex");
+    if (requireCodexRunner && agent.runtimeType === "codex_cli" && !localCodexOauthExperimentalEnabled()) operations.add("codex");
     if (criteria.some((criterion) => criterion.verifierKey !== null && getVerifierDefinition(criterion.verifierKey) !== undefined)) operations.add("verification_batch");
     for (const operation of operations) {
       try {
@@ -839,6 +853,17 @@ export class CompanyWorker {
       }
     }
     return undefined;
+  }
+
+  private localCodexOauthPolicyError(agent: Pick<AgentRow, "runtimeType">, allowedTools: readonly string[]): CheckoutBlocker | undefined {
+    if (!localCodexOauthExperimentalEnabled() || agent.runtimeType !== "codex_cli") return undefined;
+    const detail = localCodexOauthReadOnlyPolicyError(allowedTools);
+    if (!detail) return undefined;
+    return {
+      code: "local_codex_oauth_read_only_policy",
+      message: detail,
+      nextAction: "이 실험 경로의 Agent 정책과 evidence_only 실행 계약에서 allowedTools를 filesystem만 포함하도록 수정하거나, 쓰기 업무는 승인된 candidate writer/provider 경로를 사용하십시오."
+    };
   }
 
   private async recordPreflightBlock(client: pg.PoolClient, agent: AgentRow, issue: IssueRow, contract: StoredExecutionContract | undefined, blocker: CheckoutBlocker): Promise<void> {
