@@ -46,7 +46,7 @@ services:
       R2STUDIO_RUNNER_URL: ${R2STUDIO_RUNNER_URL:-}
       R2STUDIO_RUNNER_TOKEN: ${R2STUDIO_RUNNER_TOKEN:-}
       R2STUDIO_RUNNER_TOKEN_FILE: ${R2STUDIO_RUNNER_TOKEN_FILE:-}
-      R2STUDIO_RUNNER_STARTUP_WAIT_MS: ${R2STUDIO_RUNNER_STARTUP_WAIT_MS:-30000}
+      R2STUDIO_RUNNER_STARTUP_WAIT_MS: ${R2STUDIO_RUNNER_STARTUP_WAIT_MS:-60000}
       WORKER_SHUTDOWN_TIMEOUT_MS: ${WORKER_SHUTDOWN_TIMEOUT_MS:-90000}
     networks:
       - default
@@ -120,6 +120,9 @@ services:
       R2STUDIO_RUNNER_STAGE_PROJECT_SOURCE: /source/project
       R2STUDIO_RUNNER_STAGE_ROOT: /runner-stage
       R2STUDIO_RUNNER_STAGE_FRESHNESS_SOCKET: /runner-control/stage-freshness.sock
+      R2STUDIO_RUNNER_STAGE_MAX_ENTRIES: ${R2STUDIO_RUNNER_STAGE_MAX_ENTRIES:-50000}
+      R2STUDIO_RUNNER_STAGE_MAX_BYTES: ${R2STUDIO_RUNNER_STAGE_MAX_BYTES:-536870912}
+      R2STUDIO_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS: ${R2STUDIO_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS:-30000}
     volumes:
       - ./runtime/agents:/source/agents:ro
       - ${R2STUDIO_PROJECT_WORKSPACE_HOST_PATH:-.}:/source/project:ro
@@ -145,7 +148,7 @@ services:
       interval: 2s
       timeout: 5s
       retries: 15
-      start_period: 5s
+      start_period: 40s
     # static stage는 operator가 명시적으로 재publish한다. crash restart가 live runner 옆에서
     # in-place stage를 교체하지 않도록 자동 재시작을 금지한다.
     restart: "no"

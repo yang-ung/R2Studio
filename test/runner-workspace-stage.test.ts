@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,6 +47,8 @@ test("runner staging은 verifier source에서 알려진 credential·생성물 �
     assert.equal(await readFile(join(generationRoot, "projects", "default", "src", "index.ts"), "utf8"), "export const value = 1;");
     assert.equal(result.stagedAgents, 1);
     assert.equal(result.stagedProjectFiles, 2);
+    assert.ok(result.snapshotEntries > 0);
+    assert.ok(result.snapshotBytes > 0);
     assert.ok(result.excludedEntries >= 8);
     assert.equal(
       await fingerprintVerifierWorkspace(projectSource),
@@ -60,6 +62,76 @@ test("runner staging은 verifier source에서 알려진 credential·생성물 �
     await assert.rejects(access(join(generationRoot, "projects", "default", "node_modules", "ignored", "index.js")));
     await assert.rejects(access(join(generationRoot, "projects", "default", "coverage", "report.json")));
     await assert.rejects(access(join(generationRoot, "projects", "default", "runtime.log")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runner staging은 snapshot 항목·바이트 상한을 넘기면 이전 current pointer와 publish 임시 경로를 보존한다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-stage-limits-"));
+  const agentSource = join(root, "agents");
+  const projectSource = join(root, "project");
+  const targetRoot = join(root, "stage");
+  try {
+    await Promise.all([mkdir(agentSource, { recursive: true }), mkdir(projectSource, { recursive: true })]);
+    await writeFile(join(projectSource, "baseline.md"), "baseline", "utf8");
+    const baseline = await stageRunnerWorkspaces({ agentSource, projectSource, targetRoot });
+    const currentBefore = await readFile(join(targetRoot, "current.v1.json"), "utf8");
+
+    await writeFile(join(projectSource, "second.md"), "second", "utf8");
+    await assert.rejects(
+      stageRunnerWorkspaces({
+        agentSource,
+        projectSource,
+        targetRoot,
+        limits: { maxEntries: 1, maxBytes: 1_024 }
+      }),
+      (error: unknown) => error instanceof Error && error.message.includes("항목 수")
+    );
+    assert.equal(await readFile(join(targetRoot, "current.v1.json"), "utf8"), currentBefore);
+    assert.deepEqual(await readdir(join(targetRoot, ".publishing")), []);
+    assert.deepEqual((await resolveCurrentStageGeneration(targetRoot)).generation, baseline.generation);
+
+    await assert.rejects(
+      stageRunnerWorkspaces({
+        agentSource,
+        projectSource,
+        targetRoot,
+        limits: { maxEntries: 10, maxBytes: 3 }
+      }),
+      (error: unknown) => error instanceof Error && error.message.includes("바이트 수")
+    );
+    assert.equal(await readFile(join(targetRoot, "current.v1.json"), "utf8"), currentBefore);
+    assert.deepEqual(await readdir(join(targetRoot, ".publishing")), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runner staging은 snapshot deadline 또는 취소에서 새 current pointer를 publish하지 않는다", async () => {
+  const root = await mkdtemp(join(tmpdir(), "r2studio-runner-stage-deadline-"));
+  const agentSource = join(root, "agents");
+  const projectSource = join(root, "project");
+  const targetRoot = join(root, "stage");
+  try {
+    await Promise.all([mkdir(agentSource, { recursive: true }), mkdir(projectSource, { recursive: true })]);
+    await Promise.all(Array.from({ length: 128 }, async (_value, index) => {
+      await writeFile(join(projectSource, `source-${String(index).padStart(3, "0")}.txt`), "snapshot payload", "utf8");
+    }));
+    await assert.rejects(
+      stageRunnerWorkspaces({ agentSource, projectSource, targetRoot, deadlineMs: 1 }),
+      (error: unknown) => error instanceof Error && error.message.includes("제한 시간")
+    );
+    await assert.rejects(access(join(targetRoot, "current.v1.json")));
+    assert.deepEqual(await readdir(join(targetRoot, ".publishing")).catch(() => []), []);
+
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      stageRunnerWorkspaces({ agentSource, projectSource, targetRoot, signal: controller.signal }),
+      (error: unknown) => error instanceof Error && error.message.includes("취소")
+    );
+    await assert.rejects(access(join(targetRoot, "current.v1.json")));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

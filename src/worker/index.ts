@@ -8,7 +8,9 @@ const pool = createPool();
 const worker = new CompanyWorker(pool);
 const intervalMs = workerDurationFromEnvironment(process.env.WORKER_TICK_MS, 30_000, "WORKER_TICK_MS");
 const shutdownTimeoutMs = workerDurationFromEnvironment(process.env.WORKER_SHUTDOWN_TIMEOUT_MS, 90_000, "WORKER_SHUTDOWN_TIMEOUT_MS");
-const runnerStartupWaitMs = workerDurationFromEnvironment(process.env[RUNNER_STARTUP_WAIT_MS_ENV], 30_000, RUNNER_STARTUP_WAIT_MS_ENV);
+// stage snapshot의 30초 upper bound와 runner 기동 시간을 포함해야 profile 동시 기동이
+// 정상적인 fail-closed snapshot을 runner 부재로 오인하지 않는다.
+const runnerStartupWaitMs = workerDurationFromEnvironment(process.env[RUNNER_STARTUP_WAIT_MS_ENV], 60_000, RUNNER_STARTUP_WAIT_MS_ENV);
 const scheduler = new WorkerScheduler(worker, {
   intervalMs,
   onTickCompleted: (count) => {
