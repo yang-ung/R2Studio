@@ -8,6 +8,7 @@ import pg from "pg";
 import test, { after, before } from "node:test";
 import { hashAccessToken, type CompanyMembershipRole } from "../src/server/auth.js";
 import { createApp } from "../src/server/app.js";
+import { revokeBootstrapAccessTokens, rotateBootstrapAccessToken } from "../src/server/bootstrap-binding.js";
 import { assertRuntimeDatabaseRole, COMPANY_ID } from "../src/server/db.js";
 import { loadIssueExecutionContract } from "../src/server/issue-execution-contract.js";
 import { applyMigrations, listMigrationManifest } from "../src/server/migrate.js";
@@ -1017,6 +1018,42 @@ test("020 migration checksum manifest와 021 bootstrap binding은 과거 SQL 변
       [sha256(`bootstrap-${suffix}`), COMPANY_ID, "local-owner", "Local Owner", "human", "owner", "bootstrap"]
     );
     assert.deepEqual(allowed.rows, [{ companyId: COMPANY_ID }]);
+
+    const replacementToken = `replacement-bootstrap-${suffix}`;
+    assert.deepEqual(await rotateBootstrapAccessToken(adminPool, replacementToken), { revokedTokenCount: 1 });
+    const tokenStatuses = await adminPool.query<{ status: string; tokenHash: string }>(
+      `SELECT token_hash AS "tokenHash", status
+         FROM api_access_tokens
+        WHERE label = 'bootstrap'
+        ORDER BY token_hash`
+    );
+    assert.deepEqual(tokenStatuses.rows, [
+      { tokenHash: sha256(`bootstrap-${suffix}`), status: "revoked" },
+      { tokenHash: sha256(replacementToken), status: "active" }
+    ].sort((left, right) => left.tokenHash.localeCompare(right.tokenHash)));
+    await assert.rejects(
+      bootstrapPool.query(
+        `SELECT *
+           FROM r2studio_ensure_bootstrap_access_token($1, $2, $3, $4, $5, $6, $7)`,
+        [sha256(`bootstrap-${suffix}`), COMPANY_ID, "local-owner", "Local Owner", "human", "owner", "bootstrap"]
+      ),
+      /revoked 또는 만료된 bootstrap token/u
+    );
+    const replacement = await bootstrapPool.query<{ companyId: string }>(
+      `SELECT company_id AS "companyId"
+         FROM r2studio_ensure_bootstrap_access_token($1, $2, $3, $4, $5, $6, $7)`,
+      [sha256(replacementToken), COMPANY_ID, "local-owner", "Local Owner", "human", "owner", "bootstrap"]
+    );
+    assert.deepEqual(replacement.rows, [{ companyId: COMPANY_ID }]);
+    assert.deepEqual(await revokeBootstrapAccessTokens(adminPool), { revokedTokenCount: 1 });
+    await assert.rejects(
+      bootstrapPool.query(
+        `SELECT *
+           FROM r2studio_ensure_bootstrap_access_token($1, $2, $3, $4, $5, $6, $7)`,
+        [sha256(replacementToken), COMPANY_ID, "local-owner", "Local Owner", "human", "owner", "bootstrap"]
+      ),
+      /revoked 또는 만료된 bootstrap token/u
+    );
     await assert.rejects(
       bootstrapPool.query(
         `SELECT *

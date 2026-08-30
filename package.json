@@ -12,6 +12,7 @@
     "db:migrate": "DATABASE_URL=${R2STUDIO_MIGRATOR_DATABASE_URL:-${DATABASE_URL:-}} tsx src/server/migrate.ts",
     "db:bootstrap-roles": "tsx scripts/bootstrap-db-roles.ts",
     "db:configure-bootstrap-binding": "tsx scripts/configure-bootstrap-binding.ts",
+    "db:manage-bootstrap-token": "tsx scripts/manage-bootstrap-token.ts",
     "db:initialize": "DATABASE_URL=${R2STUDIO_MIGRATOR_DATABASE_URL:-${DATABASE_URL:-}} tsx scripts/initialize-db.ts",
     "db:seed": "DATABASE_URL=${R2STUDIO_MIGRATOR_DATABASE_URL:-${DATABASE_URL:-}} tsx scripts/seed-db.ts",
     "auth:bootstrap": "DATABASE_URL=${R2STUDIO_BOOTSTRAP_DATABASE_URL:-${DATABASE_URL:-}} tsx src/server/bootstrap.ts",

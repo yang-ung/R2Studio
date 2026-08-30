@@ -77,6 +77,7 @@ Docker build의 `R2STUDIO_BUILD_REVISION`은 API·Worker·Web·trusted runner/ru
 | `R2STUDIO_BOOTSTRAP_PRINCIPAL_KIND` | `db:configure-bootstrap-binding` | 필수 | binding 변경용 `human | service`. API bootstrap은 현재 `human`만 사용한다. |
 | `R2STUDIO_BOOTSTRAP_ROLE` | `db:configure-bootstrap-binding` | 필수 | binding 변경용 membership role. API bootstrap은 현재 `owner`만 사용한다. |
 | `R2STUDIO_BOOTSTRAP_TOKEN_LABEL` | `db:configure-bootstrap-binding` | 필수 | binding 변경용 token label. API bootstrap은 현재 `bootstrap`만 사용한다. |
+| `R2STUDIO_BOOTSTRAP_TOKEN_ACTION` | `db:manage-bootstrap-token` | 필수 | `rotate | revoke`. rotate는 아래 token을 요구하고 revoke는 token을 읽지 않는다. |
 | `R2STUDIO_WORKSPACE_ROOTS_JSON` | API | 개발 기본 `{"agents":"<cwd>/runtime/agents"}` | API가 Project/Agent logical `rootKey`를 입력 단계에서 allowlist로 검사하는 절대 root JSON map. Worker는 source root를 mount하거나 이 값을 읽지 않는다. |
 | `R2STUDIO_PROJECT_WORKSPACE_HOST_PATH` | `runner-stage` Compose | `.` | trusted host source를 network 없는 stager의 `/source/project`로 read-only mount한다. 기본 root `projects`에서는 `relativePath: "default"`를 사용한다. Worker에는 이 mount가 없다. home directory나 여러 프로젝트를 한 번에 mount하지 않는다. |
 | `R2STUDIO_RUNNER_STAGE_AGENT_SOURCE_HOST_PATH` | `runner-stage` Compose | `./runtime/agents` | trusted Agent source를 network 없는 stager의 `/source/agents`로 read-only mount한다. Project source와 별도로 하나의 전용 root만 지정하며 Worker/runner/job에는 mount하지 않는다. |
@@ -235,7 +236,24 @@ export R2STUDIO_BOOTSTRAP_TOKEN_LABEL='bootstrap'
 npm run db:configure-bootstrap-binding
 ```
 
-명령은 singleton을 transaction으로 갱신하며 superuser가 아니면 거부된다. 먼저 `R2STUDIO_AUTH_MODE=preprovisioned`로 API/Worker를 안전하게 유지하고, binding·bootstrap token을 변경한 뒤 `/api/ready`와 인증 session을 확인한다. 이 명령은 token을 발급하거나 기존 token을 revoke하지 않으며 one-shot credential 회전·폐기를 대체하지 않는다.
+명령은 singleton을 transaction으로 갱신하며 superuser가 아니면 거부된다. 먼저 `R2STUDIO_AUTH_MODE=preprovisioned`로 API/Worker를 안전하게 유지하고, binding·bootstrap token을 변경한 뒤 `/api/ready`와 인증 session을 확인한다.
+
+bootstrap token의 계획 회전 또는 긴급 폐기도 같은 break-glass DSN으로만 수행한다. token 원문은 출력·DB 저장·checkpoint 기록을 하지 않는다. `rotate`는 새 hash를 먼저 active로 저장한 뒤 binding의 같은 principal/label에서 기존 active token만 revoke한다. `revoke`는 그 active token 전부를 revoke해 bootstrap mode를 fail-closed로 만든다.
+
+```bash
+# 계획 회전: API/Worker를 preprovisioned로 유지한 상태에서 새 token을 안전한 secret store에서 주입한다.
+export R2STUDIO_BOOTSTRAP_TOKEN_ACTION='rotate'
+export R2STUDIO_BOOTSTRAP_TOKEN='<new-opaque-token>'
+npm run db:manage-bootstrap-token
+
+# 긴급 폐기: 이후 bootstrap mode를 재개하려면 관리자 rotate가 필요하다.
+export R2STUDIO_BOOTSTRAP_TOKEN_ACTION='revoke'
+unset R2STUDIO_BOOTSTRAP_TOKEN
+
+npm run db:manage-bootstrap-token
+```
+
+두 명령 모두 binding과 활성 principal/membership을 transaction으로 잠그며, runtime/migrator/bootstrap credential은 실행할 수 없다. LOGIN role 자체의 `NOLOGIN` 전환·credential 폐기는 별도 승인된 maintenance 절차다.
 
 `018`은 unique/FK 검증과 기존 FK 교체 동안 관련 table lock을 취한다. 기존 volume에는 API/Worker를 멈추고 backup 복구를 확인한 maintenance window에서 적용한다. preflight 오류가 나면 오류에 나온 child/parent reference를 운영자가 명시적으로 같은 company로 수리하거나 관계를 제거한 뒤 다시 실행한다. `company_id`는 migration 뒤 일반 update로 이동할 수 없으며, tenant 이동은 승인된 export/import 또는 break-glass 데이터 수리 절차로 별도 설계해야 한다. 실제 PostgreSQL regression은 admin/API DSN을 명시한 아래 명령으로 실행한다.
 
