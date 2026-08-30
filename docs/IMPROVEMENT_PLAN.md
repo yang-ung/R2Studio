@@ -70,7 +70,7 @@ rollback:
 
 ### P0-1 — criterion-ID 기반 verifier와 완료 gate
 
-상태: `planned`
+상태: `in_progress`
 
 범위:
 
@@ -78,6 +78,22 @@ rollback:
 2. criterion별 verifier 결과, exit code, duration, artifact hash, environment fingerprint를 저장한다.
 3. 모든 criterion이 독립 verifier에서 PASS하지 않으면 Worker와 API 모두 `in_review`·`done` 전환을 거부한다.
 4. completion evidence로 사용할 로컬 artifact는 workspace의 `realpath`와 SHA-256을 확인한다. HTTPS URL은 P0 완료 근거에서 제외한다.
+
+현재 구현한 선행 경계:
+
+- API와 DB는 빈 `acceptanceCriteria` Issue를 거부한다.
+- Runtime의 `done`과 `in_review` 요청 모두 동일 evidence gate를 통과한다.
+- 자동 review 근거는 workspace 내부의 realpath 검증을 통과한 절대 로컬 파일만 허용한다. HTTPS URL과 symlink escape는 거부한다.
+
+남은 범위:
+
+- criterion ID, 독립 verifier registry, exit code/duration/environment fingerprint, artifact hash, Reviewer 전용 완료 경로는 아직 구현하지 않았다.
+
+검증 checkpoint (2026-08-30):
+
+- `npm run typecheck`과 `npm test` 통과. evidence gate unit test는 local file, HTTPS URL, 누락 파일, symlink escape, 빈 수락 조건을 확인한다.
+- `docker compose up -d --build api`가 `008_issue_acceptance_criteria.sql`을 적용하고 `/api/health`가 200을 반환했다.
+- `npm run test:integration` 통과: 8개 통과, skip 0. API와 DB의 빈 수락 조건 거부, local `done`, local `in_review`, HTTPS URL, 증거 누락의 Worker 상태 전이를 확인했다.
 
 수락 조건과 verifier:
 

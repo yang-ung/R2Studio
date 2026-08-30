@@ -66,15 +66,16 @@ Codex CLI adapter는 모든 top-level 필드를 요구한다. Zod parser는 `tas
 
 ## Evidence gate
 
-Runtime이 `done`을 요청해도 Worker는 직접 완료 처리하지 않는다.
+Runtime이 `done` 또는 `in_review`를 요청해도 Worker는 직접 완료 처리하지 않는다.
 
-1. blocker가 없어야 한다.
-2. artifact가 하나 이상이어야 한다.
-3. verification 수가 수락 조건 수 이상이어야 한다.
-4. artifact는 HTTPS URL 또는 절대 파일 경로여야 한다.
-5. 로컬 파일은 Project workspace 내부에 실제로 존재해야 한다.
+1. Issue는 하나 이상의 수락 조건을 가져야 한다.
+2. blocker가 없어야 한다.
+3. artifact가 하나 이상이어야 한다.
+4. verification 수가 수락 조건 수 이상이어야 한다.
+5. 자동 review artifact는 절대 로컬 파일 경로여야 한다.
+6. 로컬 파일은 Project workspace 내부의 `realpath`에 실제 파일로 존재해야 한다. workspace 안의 symlink가 밖을 가리키면 거부한다.
 
-모두 만족하면 Issue는 `in_review`, 하나라도 실패하면 `blocked`가 된다. 최종 `done`은 사람/Reviewer의 독립 검증 후 API로 전환한다.
+모두 만족하면 Issue는 `in_review`, 하나라도 실패하면 `blocked`가 된다. HTTPS URL은 checkpoint에 기록할 수 있지만 존재·내용·불변성을 현재 독립 검증하지 못하므로 자동 review 근거로 사용할 수 없다. 최종 `done`은 사람/Reviewer의 독립 검증 후 API로 전환한다.
 
 현재 gate는 verification 문장과 개별 수락 조건의 의미적 대응을 검증하지 않는다. TaskContract v1에서는 criterion ID 기반 연결로 강화한다.
 

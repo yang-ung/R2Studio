@@ -53,7 +53,7 @@ npm run test:integration
 - `test/runtime.test.ts`: Runtime 결과 Zod 검증
 - `test/migrate.test.ts`: migration session lock·transaction·rollback 경로
 - `test/prompt.test.ts`: Wiki 선택 정책
-- `test/evidence-gate.test.ts`: 산출물과 수락 조건 gate
+- `test/evidence-gate.test.ts`: 수락 조건, local artifact realpath, symlink escape, evidence gate
 - `test/openai-runtime.test.ts`: OpenAI adapter
 - `test/codex-runtime.test.ts`: Codex CLI 격리와 schema 호출
 - `test/integration.test.ts`: 실제 PostgreSQL/API/Worker 흐름

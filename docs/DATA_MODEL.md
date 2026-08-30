@@ -29,7 +29,7 @@ Company
 | `agents` | 역할·Runtime·예산·실행 정책 | 회사 내 slug 고유, wake ≥ 60초, runtime ≤ 7200초 |
 | `goals` | 수락 조건을 가진 성과 목표 | 상태는 draft부터 achieved/cancelled까지 |
 | `projects` | workspace와 Goal 연결 | 회사 내 slug 고유 |
-| `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, priority 1–5 |
+| `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, 비어 있지 않은 수락 조건 배열, priority 1–5 |
 | `issue_dependencies` | Issue blocker 그래프 | 자기 참조 금지, pair 고유; cycle은 아직 DB에서 차단하지 않음 |
 | `heartbeat_runs` | Runtime 호출 단위 | started/succeeded/failed, 예약 비용과 대상 기록 |
 | `issue_checkpoints` | 반복 간 구조화 상태 | summary, artifacts, verification, blockers, next action |

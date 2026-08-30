@@ -67,10 +67,11 @@ export class CompanyWorker {
       await withTransaction(this.pool, async (client) => {
         if (issue && result.taskPatch) {
           const evidenceComplete = hasVerifiableEvidence(result.checkpoint, issue.acceptance_criteria.length) && await artifactsExistWithinWorkspace(result.checkpoint?.artifacts ?? [], executionAgent.workspacePath);
-          // 에이전트의 완료 주장은 사람 검토 이전에 확정하지 않는다. 증거가 없으면 완료 검토에도 올리지 않는다.
+          // Runtime이 done 또는 in_review를 직접 요청해도 동일한 evidence gate를 지나야 한다.
           const requestedStatus = result.taskPatch.status;
-          const issueStatus = requestedStatus === "done" ? evidenceComplete ? "in_review" : "blocked" : requestedStatus;
-          const nextAction = requestedStatus === "done" && !evidenceComplete ? "완료 주장에 산출물과 검증 근거를 보강한 뒤 재시도한다." : result.taskPatch.nextAction;
+          const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
+          const issueStatus = completionRequested ? evidenceComplete ? "in_review" : "blocked" : requestedStatus;
+          const nextAction = completionRequested && !evidenceComplete ? "완료 주장에 workspace 내부 산출물과 수락 조건별 검증 근거를 보강한 뒤 재시도한다." : result.taskPatch.nextAction;
           await client.query("UPDATE issues SET status = COALESCE($1::task_status, status), status_version = status_version + 1, closed_at = CASE WHEN $1::task_status = 'done' THEN now() ELSE NULL END WHERE id = $2", [issueStatus ?? null, issue.id]);
           await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.heartbeat.updated', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, requestedStatus, status: issueStatus, evidenceComplete, nextAction })]);
         }

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import pg from "pg";
 import test from "node:test";
 import { COMPANY_ID } from "../src/server/db.js";
@@ -89,6 +92,9 @@ test("Goal→Project→Issue 계층과 blocker 상태 전환 정책이 API에서
   try {
     const goal = await request<{ id: string }>("/api/goals", "POST", { title: `통합 목표 ${suffix}`, description: "목표에서 이슈까지의 실행 계층을 검증합니다.", acceptanceCriteria: ["연결 Issue 상태 전환이 검증된다"], ownerAgentId: null, parentGoalId: null, targetAt: null }); goalId = goal.id;
     const project = await request<{ id: string }>("/api/projects", "POST", { goalId, slug: `e2e-${suffix}`, name: "통합 프로젝트", description: "이슈와 의존성을 검증합니다.", workspacePath: null }); projectId = project.id;
+    const invalidCriteria = await fetch(`${apiBase}/api/issues`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "빈 기준 이슈", description: "수락 조건이 없는 이슈는 API에서 거부되어야 합니다.", acceptanceCriteria: [], priority: 3 }) });
+    assert.equal(invalidCriteria.status, 400);
+    await assert.rejects(pool.query("INSERT INTO issues (company_id, project_id, goal_id, identifier, title, description, acceptance_criteria, priority) VALUES ($1, $2, $3, $4, $5, $6, $7, 3)", [COMPANY_ID, projectId, goalId, `R2-EMPTY-${suffix}`, "빈 기준 DB 이슈", "DB 우회 입력도 수락 조건 없이 저장되면 안 됩니다.", JSON.stringify([])]), /issues_acceptance_criteria_nonempty/);
     const blocker = await request<{ id: string }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "차단 이슈", description: "후속 이슈가 시작되기 전에 완료되어야 합니다.", acceptanceCriteria: ["완료 상태"], priority: 1 });
     const blocked = await request<{ id: string }>("/api/issues", "POST", { goalId, projectId, parentIssueId: null, assigneeAgentId: null, title: "후속 이슈", description: "차단 이슈 완료 후 실행되어야 합니다.", acceptanceCriteria: ["in_progress 전환"], priority: 2 }); issueIds.push(blocker.id, blocked.id);
     const dependency = await fetch(`${apiBase}/api/issues/${blocked.id}/dependencies`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ blockerIssueId: blocker.id }) }); assert.equal(dependency.status, 204);
@@ -163,20 +169,51 @@ test("Worker는 Paperclip식 Issue를 우선 checkout하고 checkpoint와 activi
   }
 });
 
-test("Worker evidence gate는 완료 주장을 in_review 또는 blocked로 강제한다", { skip: !databaseUrl }, async () => {
-  const pool = new pg.Pool({ connectionString: databaseUrl }); const builderId = "00000000-0000-4000-8000-000000000012";
-  const prior = await pool.query<{ id: string; status: string; last_heartbeat_at: Date | null }>("SELECT id, status, last_heartbeat_at FROM agents WHERE company_id = $1", [COMPANY_ID]); const issueIds: string[] = [];
-  class FixedRuntime implements LlmRuntime { public constructor(private readonly checkpoint: RuntimeResult["checkpoint"]) {} public async run(_input: RuntimeInvocation): Promise<RuntimeResult> { return { summary: "evidence gate integration", taskPatch: { status: "done", nextAction: "review" }, checkpoint: this.checkpoint }; } }
-  try {
-    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]); await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL WHERE id = $1", [builderId]);
-    for (const [suffix, checkpoint, expected] of [["review", { artifacts: ["https://example.com/report"], verification: ["criterion one", "criterion two"], blockers: [], nextAction: "review" }, "in_review"], ["blocked", { artifacts: [], verification: [], blockers: [], nextAction: "add evidence" }, "blocked"]] as const) {
-      const created = await pool.query<{ id: string }>("INSERT INTO issues (company_id, project_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority) VALUES ($1, $2, $3, $4, $5, $6, $7, 1) RETURNING id", [COMPANY_ID, "00000000-0000-4000-8000-000000000301", builderId, `R2-EVIDENCE-${suffix}-${Date.now()}`, "Evidence gate", "Worker 완료 상태 전이를 검증한다.", JSON.stringify(["criterion one", "criterion two"])]);
-      const issueId = created.rows[0]?.id; assert.ok(issueId); issueIds.push(issueId);
-      await pool.query("UPDATE agents SET last_heartbeat_at = NULL WHERE id = $1", [builderId]);
-      await new CompanyWorker(pool, new FixedRuntime({ artifacts: [...checkpoint.artifacts], verification: [...checkpoint.verification], blockers: [...checkpoint.blockers], nextAction: checkpoint.nextAction })).tick();
-      const status = await pool.query<{ status: string }>("SELECT status FROM issues WHERE id = $1", [issueId]); assert.equal(status.rows[0]?.status, expected);
+test("Worker evidence gate는 local artifact가 있는 done과 in_review 요청만 review로 전환한다", { skip: !databaseUrl }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const builderId = "00000000-0000-4000-8000-000000000012";
+  const workspace = await mkdtemp(join(tmpdir(), "r2studio-worker-evidence-"));
+  const report = join(workspace, "report.md");
+  const prior = await pool.query<{ id: string; status: string; lastHeartbeatAt: Date | null; workspacePath: string | null }>("SELECT id, status, last_heartbeat_at AS \"lastHeartbeatAt\", workspace_path AS \"workspacePath\" FROM agents WHERE company_id = $1", [COMPANY_ID]);
+  const issueIds: string[] = [];
+
+  class FixedRuntime implements LlmRuntime {
+    public constructor(private readonly requestedStatus: "done" | "in_review", private readonly checkpoint: RuntimeResult["checkpoint"]) {}
+
+    public async run(_input: RuntimeInvocation): Promise<RuntimeResult> {
+      return { summary: "evidence gate integration", taskPatch: { status: this.requestedStatus, nextAction: "review" }, checkpoint: this.checkpoint };
     }
-  } finally { if (issueIds.length) { await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = ANY($1::uuid[])", [issueIds]); await pool.query("DELETE FROM issues WHERE id = ANY($1::uuid[])", [issueIds]); } for (const agent of prior.rows) await pool.query("UPDATE agents SET status = $1, last_heartbeat_at = $2 WHERE id = $3", [agent.status, agent.last_heartbeat_at, agent.id]); await pool.end(); }
+  }
+
+  try {
+    await writeFile(report, "verified report", "utf8");
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = $2 WHERE id = $1", [builderId, workspace]);
+
+    for (const [suffix, requestedStatus, artifacts, verification, expected] of [
+      ["done-local", "done", [report], ["criterion one", "criterion two"], "in_review"],
+      ["review-local", "in_review", [report], ["criterion one", "criterion two"], "in_review"],
+      ["remote-url", "done", ["https://example.com/report"], ["criterion one", "criterion two"], "blocked"],
+      ["missing-evidence", "done", [], [], "blocked"]
+    ] as const) {
+      const created = await pool.query<{ id: string }>("INSERT INTO issues (company_id, project_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority) VALUES ($1, $2, $3, $4, $5, $6, $7, 1) RETURNING id", [COMPANY_ID, "00000000-0000-4000-8000-000000000301", builderId, `R2-EVIDENCE-${suffix}-${Date.now()}`, "Evidence gate", "Worker 완료 상태 전이를 검증한다.", JSON.stringify(["criterion one", "criterion two"])]);
+      const issueId = created.rows[0]?.id;
+      assert.ok(issueId);
+      issueIds.push(issueId);
+      await pool.query("UPDATE agents SET last_heartbeat_at = NULL WHERE id = $1", [builderId]);
+      await new CompanyWorker(pool, new FixedRuntime(requestedStatus, { artifacts: [...artifacts], verification: [...verification], blockers: [], nextAction: "review" })).tick();
+      const status = await pool.query<{ status: string }>("SELECT status FROM issues WHERE id = $1", [issueId]);
+      assert.equal(status.rows[0]?.status, expected);
+    }
+  } finally {
+    if (issueIds.length) {
+      await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = ANY($1::uuid[])", [issueIds]);
+      await pool.query("DELETE FROM issues WHERE id = ANY($1::uuid[])", [issueIds]);
+    }
+    for (const agent of prior.rows) await pool.query("UPDATE agents SET status = $1, last_heartbeat_at = $2, workspace_path = $3 WHERE id = $4", [agent.status, agent.lastHeartbeatAt, agent.workspacePath, agent.id]);
+    await rm(workspace, { recursive: true, force: true });
+    await pool.end();
+  }
 });
 
 test("할당 업무가 없는 직원은 LLM 실행을 만들지 않고 idle heartbeat만 남긴다", { skip: !databaseUrl }, async () => {

@@ -64,8 +64,8 @@ todo → in_progress ─┬→ blocked → in_progress
 ```
 
 - 미완료 dependency가 있으면 진행·리뷰·완료·승인대기 상태로 전환할 수 없다.
-- `done`을 요청한 Runtime 결과에 수락 조건 수 이상의 검증과 유효 artifact가 있으면 `in_review`가 된다.
-- artifact가 없거나 blocker가 있거나 workspace 밖 로컬 경로이면 `blocked`가 된다.
+- `done` 또는 `in_review`를 요청한 Runtime 결과에 하나 이상의 수락 조건, 수락 조건 수 이상의 검증, 유효 artifact가 있으면 `in_review`가 된다.
+- artifact가 없거나 blocker가 있거나 HTTPS URL·workspace 밖·symlink escape 로컬 경로이면 `blocked`가 된다.
 - Goal의 `achieved`는 연결 Issue가 하나 이상이고 모두 `done`이며 work product가 있을 때만 허용된다.
 
 세부 반복 계약은 [루프 엔지니어링](LOOP_ENGINEERING.md), API 상태 규칙은 [API 문서](API.md)를 따른다.
