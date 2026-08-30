@@ -6,6 +6,8 @@
 
 개발 Compose는 `R2STUDIO_POSTGRES_PORT`, `R2STUDIO_API_PORT`, `R2STUDIO_WEB_PORT`가 unset이면 PostgreSQL과 API를 각각 `127.0.0.1:5432`, `127.0.0.1:3001`에, Web을 `127.0.0.1:5174`에만 바인딩한다. 이 변수를 명시적으로 빈 값으로 설정하면 Docker가 해당 service의 임시 loopback host port를 배정한다. 이는 병렬 E2E/일회성 stack에 유용하지만 고정 URL을 잃으므로 `docker compose port <service> <container-port>`로 실제 endpoint를 확인해야 한다. `postgres` admin DSN은 Compose 내부 API/Worker에 전달하지 않는다. host의 admin 접속은 RLS를 우회할 수 있으므로 role provisioning·backup·복구에만 사용한다.
 
+`studio.rsquared.kr`을 Cloudflare Tunnel로 개발 Web 서비스에 연결할 때는 Tunnel ingress를 loopback Web port로 향하게 하고, Vite의 `server.allowedHosts`에 정확한 hostname을 추가한다. 이 설정은 개발 preview 공개용이며 API 인증과 bootstrap token 관리 정책을 완화하지 않는다.
+
 ## 최초 기동
 
 ```bash
