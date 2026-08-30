@@ -34,8 +34,8 @@
 ### API deployment readiness — 부분 구현
 
 - 공개 `/api/health`는 최소 DB 연결을, 공개 `/api/ready`는 API migration 집합·usable 인증 주체·expected/build revision 일치를 구분해 판정한다. `bootstrap`과 `preprovisioned` startup mode는 명시적으로 분리되며 Docker target image에는 build revision OCI label이 기록된다.
-- Compose API healthcheck는 `/api/ready`를 사용하고, `npm run test:e2e:compose-ready` 및 GitHub Actions는 고유 Compose stack에서 API/Web readiness, revision label, Worker process smoke를 검증한다.
-- API ready는 Worker scheduler/lease recovery, Runtime credential·egress, runner health/profile, candidate provider/writer를 포함하지 않는다. Worker durable readiness/healthcheck는 여전히 미구현이다.
+- Compose API healthcheck는 `/api/ready`를 사용하고, Worker Compose healthcheck는 loopback `/ready`를 사용한다. `npm run test:e2e:compose-ready` 및 GitHub Actions는 고유 Compose stack에서 API/Web readiness, revision label, Worker scheduler-aware readiness를 검증한다.
+- API ready는 Worker scheduler/lease recovery, Runtime credential·egress, runner health/profile, candidate provider/writer를 포함하지 않는다. Worker `/ready`는 runner preflight·scheduler 시작·마지막 tick 성공만 판정하며 durable instance/lease recovery는 여전히 미구현이다.
 
 추가 구현:
 
@@ -68,7 +68,7 @@
 - 전체 deadline, 변경 파일 수·diff 크기, 외부 action 수의 실제 계수
 - pause/resume/cancel과 lease 갱신·crash recovery
 - scope include/exclude의 OS 수준 filesystem/network containment
-- Runtime abort, stale lease 회수, durable Worker readiness/healthcheck
+- Runtime abort, stale lease 회수, durable Worker instance/lease recovery
 
 완료 기준:
 

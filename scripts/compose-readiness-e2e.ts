@@ -55,7 +55,7 @@ async function main(): Promise<void> {
     await assertAuthenticatedApi(stack);
     await assertWebProxy(stack);
     await assertImageRevisionLabels(stack);
-    await assertWorkerRunning(stack);
+    await assertWorkerReadiness(stack);
     console.info("P0-Ops-1 actual Compose readiness E2E: PASS");
   } catch (error: unknown) {
     failed = true;
@@ -170,16 +170,33 @@ async function assertImageRevisionLabels(stack: ComposeStack): Promise<void> {
   }
 }
 
-async function assertWorkerRunning(stack: ComposeStack): Promise<void> {
+async function assertWorkerReadiness(stack: ComposeStack): Promise<void> {
   const workerId = (await runCompose(stack, ["ps", "-q", "worker"], "worker container ID query", 20_000)).stdout.trim();
   if (!workerId) throw new Error("worker container를 찾지 못했습니다.");
-  const running = (await runRequired("docker", ["inspect", "--format", "{{.State.Running}}", workerId], {
-    cwd: projectRoot,
-    env: stack.environment,
-    label: "worker running state query",
-    timeoutMs: 20_000
-  })).stdout.trim();
-  assert.equal(running, "true", "worker는 API/web Compose smoke 동안 실행 중이어야 합니다.");
+  const deadline = Date.now() + readinessTimeoutMs;
+  let health = "";
+  while (Date.now() < deadline) {
+    health = (await runRequired("docker", ["inspect", "--format", "{{.State.Health.Status}}", workerId], {
+      cwd: projectRoot,
+      env: stack.environment,
+      label: "worker healthcheck state query",
+      timeoutMs: 20_000
+    })).stdout.trim();
+    if (health === "healthy") break;
+    await delay(1_000);
+  }
+  assert.equal(health, "healthy", "worker는 scheduler의 성공 tick 뒤 Compose healthcheck가 healthy여야 합니다.");
+  const probe = await runCompose(stack, [
+    "exec", "-T", "worker", "node", "--input-type=module", "-e",
+    'const response = await fetch("http://127.0.0.1:3003/ready"); process.stdout.write(JSON.stringify({ status: response.status, body: await response.json() }));'
+  ], "worker readiness endpoint query", 20_000);
+  const response = asRecord(JSON.parse(probe.stdout), "worker readiness endpoint response");
+  assert.equal(response.status, 200);
+  const body = asRecord(response.body, "worker readiness endpoint body");
+  assert.equal(body.live, true);
+  assert.equal(body.ready, true);
+  assert.equal(body.schedulerStarted, true);
+  await writeArtifact(stack, "worker-ready.json", JSON.stringify(body, null, 2));
 }
 
 async function cleanupStack(stack: ComposeStack, failed: boolean): Promise<void> {

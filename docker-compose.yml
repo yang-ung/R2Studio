@@ -94,6 +94,7 @@ services:
     environment:
       DATABASE_URL: ${R2STUDIO_WORKER_DATABASE_URL:-postgresql://r2studio_worker:${R2STUDIO_WORKER_DATABASE_PASSWORD:-r2studio_worker}@postgres:5432/r2studio}
       WORKER_TICK_MS: 30000
+      R2STUDIO_WORKER_HEALTH_PORT: 3003
       LLM_RUNTIME_URL: ${LLM_RUNTIME_URL:-}
       LLM_RUNTIME_TOKEN: ${LLM_RUNTIME_TOKEN:-}
       R2STUDIO_HTTP_RUNTIME_ORIGINS: ${R2STUDIO_HTTP_RUNTIME_ORIGINS:-[]}
@@ -113,6 +114,12 @@ services:
     depends_on:
       migrate: { condition: service_completed_successfully }
     init: true
+    healthcheck:
+      test: ["CMD-SHELL", "node -e 'fetch(\"http://127.0.0.1:3003/ready\").then((response) => process.exit(response.status === 200 ? 0 : 1)).catch(() => process.exit(1))'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
     restart: unless-stopped
     stop_grace_period: 2m
   runner:

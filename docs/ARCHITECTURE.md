@@ -60,7 +60,7 @@ API는 시작 시 `R2STUDIO_AUTH_MODE`를 `bootstrap` 또는 `preprovisioned`로
 
 공개 `/api/health`는 최소 DB 연결만 확인한다. 공개 `/api/ready`는 현재 API artifact의 migration 이름·SHA-256 manifest와 DB 적용 이름·checksum의 정확한 일치, usable API 인증 주체, 기대 revision과 baked revision의 일치, unverified revision이 아님을 함께 판정한다. checksum 없는 legacy migration row와 checksum mismatch는 각각 기계 판정 가능한 `503` 사유다. API Compose healthcheck와 Web의 `depends_on`은 이 endpoint를 사용한다.
 
-`/api/ready=200`은 API data plane에만 대한 신호다. Worker는 PostgreSQL healthcheck만 기다려 기동하며 자체 durable readiness endpoint가 없고, runner는 기본 비활성 Compose profile의 별도 authenticated health/capability 경계다. 따라서 API ready는 Worker scheduler·lease recovery, Runtime credential/egress, runner, `candidate_required` provider/writer의 준비 상태를 포함하거나 보장하지 않는다.
+`/api/ready=200`은 API data plane에만 대한 신호다. Worker는 loopback `127.0.0.1:3003`에서 `/health`와 `/ready`를 제공하며, `/ready`는 runner preflight 뒤 scheduler가 시작되고 마지막 tick이 성공했을 때만 200이다. tick 실패는 다음 성공까지 503으로 남아 Compose healthcheck가 process-only smoke를 통과시키지 않는다. 이는 durable worker instance·lease recovery나 Runtime credential/egress를 뜻하지 않으며 runner는 기본 비활성 Compose profile의 별도 authenticated health/capability 경계다. 따라서 API ready는 Worker scheduler·lease recovery, Runtime credential/egress, runner, `candidate_required` provider/writer의 준비 상태를 포함하거나 보장하지 않는다.
 
 ## 업무 실행 흐름
 

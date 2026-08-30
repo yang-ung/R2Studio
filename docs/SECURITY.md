@@ -37,7 +37,7 @@ generation workspace
 
 ### API principal과 권한
 
-- `/api/health`, `/api/ready`만 인증 없이 호출할 수 있다. `/api/health`는 최소 DB 연결만 확인하고, `/api/ready`는 API migration 이름·SHA-256 checksum 집합, usable 인증 주체, expected/build revision만 판정한다. checksum 없는 legacy row 또는 artifact mismatch는 `503`으로 차단한다. `/api/ready=200`은 Worker scheduler, Runtime credential/egress, runner health/profile, candidate provider/writer 준비 상태를 뜻하지 않는다.
+- `/api/health`, `/api/ready`만 인증 없이 호출할 수 있다. `/api/health`는 최소 DB 연결만 확인하고, `/api/ready`는 API migration 이름·SHA-256 checksum 집합, usable 인증 주체, expected/build revision만 판정한다. checksum 없는 legacy row 또는 artifact mismatch는 `503`으로 차단한다. Worker readiness는 외부 publish하지 않는 loopback listener이며 runner preflight·scheduler 시작·마지막 tick 성공만 노출한다. `/api/ready=200`은 Worker scheduler, Runtime credential/egress, runner health/profile, candidate provider/writer 준비 상태를 뜻하지 않는다.
 - token 원문 대신 SHA-256 hash를 저장하고, 비활성 principal/membership, revoked token, 다중 membership의 모호한 company 선택을 fail-closed한다.
 - 활성 membership이 둘 이상인 principal은 `X-R2-Company-Id`를 명시해야 한다. 이 header는 하이픈 UUID 표기 하나만 받으며, 형식 오류는 token DB 조회 전에 `400`으로 끝난다.
 - `owner`, `operator`, `reviewer`, `approver`, `viewer` 역할을 endpoint에서 검사하고, human activity/audit에는 `actor_principal_id`를 기록한다.
@@ -75,7 +75,7 @@ HTTP allowlist는 fetch 직전 URL 검증일 뿐 DNS pinning, hostname 재해석
 - stager control socket: stale inode는 stage publish 전에 제거하고 healthcheck는 protocol probe round-trip으로 현재 process를 확인한다. Builder batch는 current pointer·raw source·generation workspace fingerprint가 전후 모두 같아야 하며, source hash 요청은 8개 연결, 1개 full-tree freshness 실행·2개 대기, 500ms read·4초 absolute check deadline과 AbortSignal 기반 fingerprint 중단으로 bounded fail-closed `422`를 적용한다. runner health는 stager probe뿐 아니라 Docker API·seccomp·job image·named volume도 확인한다. `runner-stage` 자동 restart는 예기치 않은 publish를 막기 위해 비활성이다.
 - Builder/Reviewer의 분리된 verifier batch, Builder original logical workspace·generation·workspace fingerprint·control profile pin, 현재 revision/digest 검사, 인증된 `owner`/`reviewer` review action
 - API mutation의 업무 row와 audit/activity event를 하나의 transaction으로 기록해 event insert 실패 시 업무 변경도 rollback
-- 유휴 PostgreSQL 연결 오류 listener, 단일 in-flight Worker scheduler, SIGTERM drain, Compose restart 정책
+- 유휴 PostgreSQL 연결 오류 listener, 단일 in-flight Worker scheduler, 마지막 tick 결과를 반영하는 loopback readiness, SIGTERM drain, Compose restart 정책
 - request/response payload, Worker 오류·checkpoint·audit/activity payload, verifier excerpt에 대한 best-effort redaction
 - `X-Request-Id`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`
 - API는 `R2STUDIO_API_CORS_ALLOWED_ORIGINS`의 exact HTTPS origin 외 browser 요청을 `403`으로 거부하고, cookie credential CORS를 열지 않는다. empty allowlist가 기본값이다. `/health`, `/ready`, 성공한 preflight 외 `/api`는 socket peer IP별 process-local bounded rate limit을 적용하며 proxy header는 신뢰하지 않는다. 추적 map은 10,000 client로 상한을 두고 포화 시 새 client를 `429`로 fail-closed한다.
@@ -95,7 +95,7 @@ redaction은 환경 변수 이름/알려진 token·URI 패턴/민감 object key 
 - source filter의 symlink 거부와 before/after fingerprint는 stage copy·fingerprint 사이에 hostile host process가 path를 교체하는 TOCTOU까지 막지 못한다. 현재 raw source는 operator가 소유하고 stage publish 동안 mutation하지 않는 trusted local tree여야 하며, descriptor 기반 `O_NOFOLLOW` traversal 전에는 source path를 적대적으로 쓰는 Builder를 수용하지 않는다.
 - 기존 `CodexCliRuntime`은 직접 실행 동작 회귀 테스트용으로만 남아 있고 production Worker 선택 경로에는 없다. 그 테스트 helper의 환경 정리는 production credential 경계를 보장하지 않는다.
 - API auth는 API process에서 membership role을 판정한다. Worker는 PostgreSQL에 직접 연결하지만 `r2studio_worker` role과 `session_user` service identity mapping/RLS가 기본 회사 접근만 허용한다. 다중 회사 dispatch와 compromised API credential의 arbitrary context 설정 방지는 아직 없다. bootstrap credential은 `021` singleton binding 밖 tenant/identity bootstrap을 거부하고, superuser-only lifecycle이 one-shot 완료 뒤 LOGIN을 폐기한다.
-- DB 재시작 뒤 pool 오류를 기록하고 다음 scheduler tick을 계속 시도하지만, 실행 중 Runtime abort, stale lease 회수, durable ready/health 상태와 crash recovery는 아직 없다.
+- DB 재시작 뒤 pool 오류를 기록하고 다음 scheduler tick을 계속 시도한다. 마지막 tick 실패는 Worker loopback `/ready`를 503으로 내려 Compose가 관찰할 수 있지만, 실행 중 Runtime abort, stale lease 회수, durable instance/lease recovery는 아직 없다.
 - CSRF 모델, TLS 종료, trusted-proxy/distributed rate limit, token expiration/rotation API, anomaly detection, immutable audit export가 없다.
 - 실행 계약 `scope` include/exclude와 stop condition은 prompt/checkpoint 정책이다. path별 변경 차단, network containment, 실제 external action accounting·승인 resume은 없다.
 
