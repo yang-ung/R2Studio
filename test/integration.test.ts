@@ -2062,7 +2062,7 @@ test("운영자 취소는 실행 중 Issue lease를 무효화하고 늦은 Runti
   }
 });
 
-test("운영자 취소는 signal-aware Runtime을 abort하고 Agent lock을 정상 해제한다", { skip: integrationSkip }, async () => {
+test("운영자 일시정지는 signal-aware Runtime을 abort하고 todo로 재개할 수 있다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const priorAgents = await snapshotAgents(pool);
   let issueId: string | undefined;
@@ -2073,12 +2073,12 @@ test("운영자 취소는 signal-aware Runtime을 abort하고 Agent lock을 정�
       assert.ok(input.signal, "Issue Runtime에는 취소 신호가 전달되어야 합니다.");
       const issue = input.task as { id: string };
       const current = await pool.query<{ statusVersion: number }>("SELECT status_version AS \"statusVersion\" FROM issues WHERE id = $1", [issue.id]);
-      const cancelled = await request<{ status: string }>(`/api/issues/${issue.id}/status`, "PATCH", {
-        status: "cancelled",
+      const paused = await request<{ status: string }>(`/api/issues/${issue.id}/status`, "PATCH", {
+        status: "paused",
         expectedStatusVersion: current.rows[0]?.statusVersion,
-        comment: "실행 중인 Runtime을 즉시 중단합니다."
+        comment: "실행 중인 Runtime을 일시정지합니다."
       });
-      assert.equal(cancelled.status, "cancelled");
+      assert.equal(paused.status, "paused");
       await new Promise<never>((_resolve, reject) => {
         const timeout = setTimeout(() => reject(new Error("Worker가 취소 신호를 전달하지 않았습니다.")), 2_000);
         input.signal!.addEventListener("abort", () => {
@@ -2099,7 +2099,7 @@ test("운영자 취소는 signal-aware Runtime을 abort하고 Agent lock을 정�
       parentIssueId: null,
       assigneeAgentId: builderAgentId,
       title: "실행 중 Runtime abort",
-      description: "운영자 취소가 signal-aware Runtime의 실행을 중단해야 합니다.",
+      description: "운영자 일시정지가 signal-aware Runtime의 실행을 중단해야 합니다.",
       acceptanceCriteria: [workspaceCriterion()],
       executionContract: executionContract({ allowedTools: ["filesystem"] }),
       priority: 1
@@ -2109,16 +2109,23 @@ test("운영자 취소는 signal-aware Runtime을 abort하고 Agent lock을 정�
     assert.equal(await workerWithTestRunner(pool, runtime).tick(), 1);
 
     const [state, heartbeat, agentLock, checkpoints] = await Promise.all([
-      pool.query<{ status: string; lockId: string | null }>("SELECT status::text AS status, execution_lock_id AS \"lockId\" FROM issues WHERE id = $1", [issueId]),
+      pool.query<{ status: string; statusVersion: number; lockId: string | null }>("SELECT status::text AS status, status_version AS \"statusVersion\", execution_lock_id AS \"lockId\" FROM issues WHERE id = $1", [issueId]),
       pool.query<{ status: string; errorMessage: string | null }>("SELECT status, error_message AS \"errorMessage\" FROM heartbeat_runs WHERE issue_id = $1 ORDER BY started_at DESC LIMIT 1", [issueId]),
       pool.query<{ count: number }>("SELECT count(*)::int AS count FROM agent_execution_locks WHERE agent_id = $1", [builderAgentId]),
       pool.query<{ count: number }>("SELECT count(*)::int AS count FROM issue_checkpoints WHERE issue_id = $1", [issueId])
     ]);
     assert.equal(runtime.aborted, true);
-    assert.deepEqual(state.rows[0], { status: "cancelled", lockId: null });
-    assert.deepEqual(heartbeat.rows[0], { status: "superseded", errorMessage: "operator_cancelled" });
+    assert.deepEqual(state.rows[0], { status: "paused", statusVersion: 3, lockId: null });
+    assert.deepEqual(heartbeat.rows[0], { status: "superseded", errorMessage: "operator_paused" });
     assert.equal(agentLock.rows[0]?.count, 0);
     assert.equal(checkpoints.rows[0]?.count, 0);
+    const resumed = await request<{ status: string; statusVersion: number }>(`/api/issues/${issueId}/status`, "PATCH", {
+      status: "todo",
+      expectedStatusVersion: state.rows[0]?.statusVersion,
+      comment: "재개 조건을 확인해 todo로 되돌립니다."
+    });
+    assert.equal(resumed.status, "todo");
+    assert.equal(resumed.statusVersion, 4);
   } finally {
     if (issueId) {
       await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = $1", [issueId]);

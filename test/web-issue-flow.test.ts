@@ -24,7 +24,9 @@ test("웹은 Issue 재개와 Reviewer 전용 완료 결정을 상태별로 노�
   assert.match(app, /\/api\/issues\/\$\{issue\.id\}\/status/);
   assert.match(app, /function cancelIssue\(issue: Issue, runAction: IssueActionRunner\)/);
   assert.match(app, /status: "cancelled", expectedStatusVersion: issue\.statusVersion/);
-  assert.match(app, /issue\.status !== "done" && issue\.status !== "cancelled"/);
+  assert.match(app, /function pauseIssue\(issue: Issue, runAction: IssueActionRunner\)/);
+  assert.match(app, /status: "paused", expectedStatusVersion: issue\.statusVersion/);
+  assert.match(app, /issue\.status === "blocked" \|\| issue\.status === "failed" \|\| issue\.status === "paused"/);
 });
 
 test("웹은 재실행 가능한 Issue의 기준과 계약만 새 revision으로 수정한다", async () => {

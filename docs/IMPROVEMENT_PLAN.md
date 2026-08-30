@@ -128,7 +128,7 @@ rollback:
 구현한 범위:
 
 - `src/server/issue-state.ts`에 운영자·Worker·Reviewer의 허용 전이표와 `status_version` CAS를 중앙화했다.
-- 일반 상태 PATCH는 `todo | in_progress | blocked | failed | cancelled`을 받고 `expectedStatusVersion`을 필수로 요구한다. `cancelled`는 operator만 실행 중 Issue lease·review source를 무효화해 늦은 결과를 격리하고 signal-aware Runtime에 abort signal을 보낸다. runner 원격 job과 외부 action abort는 별도 protocol이 필요하다. `in_review`, `done`, `needs_approval` 직접 요청은 `400`이다.
+- 일반 상태 PATCH는 `todo | in_progress | blocked | failed | paused | cancelled`을 받고 `expectedStatusVersion`을 필수로 요구한다. `paused`와 `cancelled`는 operator만 실행 중 Issue lease·review source를 무효화해 늦은 결과를 격리하고 signal-aware Runtime에 abort signal을 보낸다. paused는 `todo`로만 재개한다. runner 원격 job과 외부 action abort는 별도 protocol이 필요하다. `in_review`, `done`, `needs_approval` 직접 요청은 `400`이다.
 - Worker도 중앙 전이 모듈을 사용하며, 완료 후보는 evidence gate 뒤 `in_review`로만 전환한다. Issue Approval 모델이 없으므로 `needs_approval` 요청은 `blocked`로 바꾼다.
 - 인증된 `owner` 또는 `reviewer`의 comment와 version을 받는 review endpoint가 `in_review → done | blocked`를 comment/activity와 human actor principal 기록을 포함한 한 transaction으로 처리한다.
 - `010_issue_execution_contract.sql`은 Issue별 실행 계약을 revision과 canonical SHA-256 digest로 별도 snapshot한다. 애플리케이션 API는 새 revision만 추가하며, 새 `POST /api/issues`는 계약 누락·형식 오류를 `400`으로 거부하고 기존 Issue처럼 계약 revision이 없는 행은 실행 시 fail-closed 한다.
@@ -316,8 +316,8 @@ rollback:
 - `WorkerScheduler`는 같은 process의 heartbeat tick을 단일 in-flight로 직렬화하고, transient tick 오류가 다음 interval을 멈추게 하지 않는다.
 - PostgreSQL pool의 유휴 연결 오류를 process-level listener에서 redaction과 함께 기록한다. Compose Worker는 `init`, `restart: unless-stopped`, 2분 stop grace를 사용하고 SIGTERM/SIGINT에서 새 tick을 중단한 뒤 현재 tick을 bounded drain한다.
 - API의 business mutation과 audit/activity event를 하나의 DB transaction으로 묶었다. 강제 audit/activity insert 실패 시 Goal, Issue/criteria/contract, Approval 상태 변경이 함께 rollback되는 회귀 테스트를 추가했다.
-- Worker는 `cancelled`/lease 상실을 250ms poll해 signal-aware OpenAI·HTTP adapter와 로컬 Codex process group에 abort signal을 보낸다. signal-safe shutdown의 runner 원격 job·외부 action 취소 protocol, durable instance recovery, fingerprint 기반 automatic backoff/dead-letter/pause/resume은 아직 구현하지 않는다. 반면 만료·대체된 `started` run의 stale lease recovery, scheduler-aware Worker `/ready`, 오류 class/fingerprint 저장과 operator Issue 취소의 늦은 결과 격리는 구현·통합 검증한다.
-- Issue별 iteration/failure/error fingerprint/backoff/dead-letter/pause/resume과 runner 원격 job·외부 action 취소 protocol을 추가한다.
+- Worker는 `paused`/`cancelled`/lease 상실을 250ms poll해 signal-aware OpenAI·HTTP adapter와 로컬 Codex process group에 abort signal을 보낸다. signal-safe shutdown의 runner 원격 job·외부 action 취소 protocol, durable instance recovery, fingerprint 기반 automatic backoff/dead-letter는 아직 구현하지 않는다. 반면 만료·대체된 `started` run의 stale lease recovery, scheduler-aware Worker `/ready`, 오류 class/fingerprint 저장과 operator Issue pause/cancel의 늦은 결과 격리는 구현·통합 검증한다.
+- Issue별 iteration/failure/error fingerprint/backoff/dead-letter와 runner 원격 job·외부 action 취소 protocol을 추가한다.
 - Legacy Task를 Issue로 migrate하고 memory proposal에 Issue provenance를 기록한다.
 - GitHub Actions의 PostgreSQL service/API를 사용한 격리 integration slice를 유지하고, 별도 test Compose project/database가 필요해지면 확장한다.
 

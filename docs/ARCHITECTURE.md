@@ -85,12 +85,12 @@ API는 시작 시 `R2STUDIO_AUTH_MODE`를 `bootstrap` 또는 `preprovisioned`로
 
 | 주체 | 허용 전이 |
 |---|---|
-| 운영자 | `todo → in_progress\|blocked\|failed\|cancelled`, `in_progress → blocked\|failed\|cancelled`, `blocked → todo\|in_progress\|failed\|cancelled`, `in_review → cancelled`, `needs_approval → cancelled`, `failed → todo\|cancelled` |
+| 운영자 | `todo → in_progress\|blocked\|failed\|paused\|cancelled`, `in_progress → blocked\|failed\|paused\|cancelled`, `blocked → todo\|in_progress\|failed\|paused\|cancelled`, `in_review → paused\|cancelled`, `needs_approval → paused\|cancelled`, `failed → todo\|paused\|cancelled`, `paused → todo\|cancelled` |
 | Worker | `todo → in_progress\|blocked\|in_review\|failed`, `in_progress → blocked\|in_review\|failed` |
 | Reviewer | `in_review → done\|blocked` |
 
-- 일반 `PATCH /issues/:id/status`는 `todo`, `in_progress`, `blocked`, `failed` 사이의 정해진 운영 전이와 operator의 `cancelled` 전이만 수행한다. `in_review`, `done`, `needs_approval`은 이 경로의 target으로 입력 검증에서 거부한다.
-- operator의 `cancelled`는 terminal 상태이며 유효한 Issue checkout lease를 무효화하고 review-source pin을 비운 뒤 started heartbeat를 `superseded`로 기록한다. 늦은 Runtime 결과는 저장되지 않는다. Worker는 250ms 안에 이를 관찰해 signal-aware OpenAI·HTTP adapter와 로컬 Codex process group에 abort signal을 보내며 Agent lock은 Runtime `finally` 또는 lease 만료까지 유지한다. 기본 runner의 원격 Codex job·이미 시작된 외부 호출은 취소 endpoint가 없어 종료를 보장하지 않는다.
+- 일반 `PATCH /issues/:id/status`는 `todo`, `in_progress`, `blocked`, `failed`, `paused` 사이의 정해진 운영 전이와 operator의 `cancelled` 전이만 수행한다. `in_review`, `done`, `needs_approval`은 이 경로의 target으로 입력 검증에서 거부한다.
+- operator의 `paused`와 `cancelled`는 유효한 Issue checkout lease를 무효화하고 review-source pin을 비운 뒤 started heartbeat를 `superseded`로 기록한다. paused는 `todo`로만 재개하며 terminal cancelled와 달리 Issue를 보존한다. 늦은 Runtime 결과는 저장되지 않는다. Worker는 250ms 안에 이를 관찰해 signal-aware OpenAI·HTTP adapter와 로컬 Codex process group에 abort signal을 보내며 Agent lock은 Runtime `finally` 또는 lease 만료까지 유지한다. 기본 runner의 원격 Codex job·이미 시작된 외부 호출은 취소 endpoint가 없어 종료를 보장하지 않는다.
 - 모든 Issue 상태 변경은 읽은 `status_version`을 `expectedStatusVersion`으로 제출하는 compare-and-swap(CAS)다. version 또는 출발 상태가 달라지면 `409`이고, 상태·comment·activity는 같은 transaction에서 rollback된다.
 - 미완료 dependency가 있으면 진행·리뷰·완료 상태로 전환할 수 없다.
 - Issue는 scope, 허용 도구, delivery mode, risk class, 반복·시간·비용·실패·외부 action 상한, stop condition, rollback, escalation owner를 가진 revision된 실행 계약이 있어야 checkout할 수 있다. 기존 Issue처럼 계약 revision이 없거나 snapshot digest가 맞지 않으면 fail-closed로 `blocked`가 된다. v1 snapshot의 `delivery_mode = NULL`은 후보 요구 미기록으로 표시하고 원래 SHA로 검증한다.

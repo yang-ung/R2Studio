@@ -5,12 +5,13 @@ import { canTransitionIssue, IssueTransitionError, issueStatuses, transitionIssu
 
 const allowedTransitions: Record<IssueTransitionActor, Partial<Record<IssueStatus, readonly IssueStatus[]>>> = {
   operator: {
-    todo: ["in_progress", "blocked", "failed", "cancelled"],
-    in_progress: ["blocked", "failed", "cancelled"],
-    blocked: ["todo", "in_progress", "failed", "cancelled"],
-    in_review: ["cancelled"],
-    needs_approval: ["cancelled"],
-    failed: ["todo", "cancelled"]
+    todo: ["in_progress", "blocked", "failed", "paused", "cancelled"],
+    in_progress: ["blocked", "failed", "paused", "cancelled"],
+    blocked: ["todo", "in_progress", "failed", "paused", "cancelled"],
+    in_review: ["paused", "cancelled"],
+    needs_approval: ["paused", "cancelled"],
+    failed: ["todo", "paused", "cancelled"],
+    paused: ["todo", "cancelled"]
   },
   worker: {
     todo: ["in_progress", "blocked", "in_review", "failed"],
@@ -82,6 +83,8 @@ test("Issue 상태 전이표는 역할별 완료 경로와 terminal 상태를 �
   assert.equal(canTransitionIssue("reviewer", "in_review", "done"), true);
   assert.equal(canTransitionIssue("reviewer", "done", "todo"), false);
   assert.equal(canTransitionIssue("operator", "in_progress", "cancelled"), true);
+  assert.equal(canTransitionIssue("operator", "in_progress", "paused"), true);
+  assert.equal(canTransitionIssue("operator", "paused", "todo"), true);
   assert.equal(canTransitionIssue("worker", "in_progress", "cancelled"), false);
 });
 
@@ -150,8 +153,31 @@ test("운영자 취소는 활성 Issue lease를 무효화하고 started heartbea
 
   assert.deepEqual(result, { id: "issue-1", identifier: "R2-1", status: "cancelled", statusVersion: 5 });
   const update = client.queries.find((query) => query.sql.startsWith("UPDATE issues"));
-  assert.ok(update?.sql.includes("execution_lock_id = CASE WHEN $1::task_status = 'cancelled' THEN NULL"));
+  assert.ok(update?.sql.includes("execution_lock_id = CASE WHEN $1::task_status IN ('paused', 'cancelled') THEN NULL"));
   assert.equal(update?.sql.includes("execution_lock_id = $6::uuid"), false);
   const heartbeat = client.queries.find((query) => query.sql.startsWith("UPDATE heartbeat_runs"));
   assert.deepEqual(heartbeat?.values, ["operator_cancelled", "00000000-0000-4000-8000-000000000999"]);
+});
+
+test("운영자 일시정지는 활성 Issue lease를 무효화하고 재개 가능한 상태로 남긴다", async () => {
+  const client = new FakeIssueClient({
+    current: {
+      status: "in_progress",
+      statusVersion: 4,
+      executionLockId: "00000000-0000-4000-8000-000000000998",
+      executionLockExpiresAt: new Date(Date.now() + 60_000)
+    }
+  });
+
+  const result = await transitionIssue(asPoolClient(client), {
+    issueId: "issue-1",
+    companyId: "company-1",
+    actor: "operator",
+    expectedStatusVersion: 4,
+    targetStatus: "paused"
+  });
+
+  assert.deepEqual(result, { id: "issue-1", identifier: "R2-1", status: "paused", statusVersion: 5 });
+  const heartbeat = client.queries.find((query) => query.sql.startsWith("UPDATE heartbeat_runs"));
+  assert.deepEqual(heartbeat?.values, ["operator_paused", "00000000-0000-4000-8000-000000000998"]);
 });

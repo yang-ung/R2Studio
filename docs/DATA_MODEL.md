@@ -150,6 +150,8 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 
 - `023_issue_cancelled_status.sql`은 shared `task_status` enum에 `cancelled`를 additive하게 등록한다. Issue API만 이 terminal 상태를 전이 대상으로 노출한다. operator 취소는 Issue lease·review source를 비우고 연결된 started heartbeat를 `superseded`로 바꾸므로 늦은 결과 저장을 막는다. Worker는 이를 poll해 signal-aware adapter에 abort signal을 보내지만 runner 원격 Codex job과 외부 호출의 종료 보장은 별도 취소 protocol이 필요하다.
 
+- `024_issue_paused_status.sql`은 shared `task_status` enum에 `paused`를 additive하게 등록한다. Issue API에서만 재개 가능한 operator 보류 상태로 사용하며, 활성 lease·review source를 비우고 started heartbeat를 `operator_paused` 사유의 `superseded`로 만든다. 재개는 `paused → todo`만 허용하므로 이전 review evidence를 재사용하지 않는다.
+
 - `issue_dependencies`는 application transaction에서 회사별 advisory lock과 재귀 reachability 검사로 cycle을 차단한다. 동일 edge는 idempotent하며, `in_review` 또는 `done` Issue에는 새 blocker를 추가할 수 없다. 상태 승격과 dependency 추가는 Issue row lock을 공유하므로 blocker 확인 뒤 새 edge가 끼어드는 write-skew를 허용하지 않는다. schema trigger는 tenant reference만 보장하므로 이 graph/state 불변성은 API writer 경로를 우회하는 privileged SQL에 적용되지 않는다.
 - Runtime 실행 중 checkout lease 또는 계약 revision이 바뀌면 heartbeat는 `superseded`로 남기지만, 그 Runtime의 checkpoint·산출물·verifier 결과는 현재 Issue 상태에 저장하지 않는다. operator `cancelled`도 같은 저장 격리를 적용하고 signal-aware adapter에는 abort signal을 보낸다. runner 원격 job 또는 이미 수행 중인 외부 action을 취소하려면 그 provider의 확인 가능한 취소 protocol이 별도로 필요하다.
 - scope는 prompt 값일 뿐 OS/filesystem sandbox가 아니다. Agent가 실행 workspace 밖을 읽거나 쓰지 못하게 하는 경계와 변경 path의 독립 검증은 아직 없다. 다만 command verifier는 resolved sanitized stage 또는 full sealed candidate의 선택된 subpath 하나를 read-only Docker input으로 mount하고, `workspace.file.v1`은 같은 resolved read-only target을 trusted runner에서 검증한다. 이 verifier 경계는 Runtime의 임의 filesystem 접근을 격리하거나 live candidate writer를 제공하지 않는다.

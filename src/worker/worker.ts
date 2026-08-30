@@ -469,8 +469,8 @@ export class CompanyWorker {
             [claim.runId, COMPANY_ID]
           );
           const state = observed.rows[0];
-          if (!state || state.heartbeatStatus !== "started" || state.issueStatus === "cancelled" || state.executionLockId !== claim.runId) {
-            controller.abort(new Error("Issue 실행이 운영자 취소 또는 lease 대체로 중단되었습니다."));
+          if (!state || state.heartbeatStatus !== "started" || state.issueStatus === "paused" || state.issueStatus === "cancelled" || state.executionLockId !== claim.runId) {
+            controller.abort(new Error("Issue 실행이 운영자 pause/cancel 또는 lease 대체로 중단되었습니다."));
           }
         } catch (error: unknown) {
           // 관측 인프라의 일시 오류는 실행 취소 근거가 아니다. 결과 저장 직전 lease 재검증이 최종 fail-closed gate다.

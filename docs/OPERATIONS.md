@@ -206,6 +206,8 @@ DB migration, scheduler, 상태 저장 흐름 확인 전용이다. 실제 산출
 
 실행 중인 Issue를 중단해야 하면 최신 `statusVersion`과 3자 이상 사유를 포함해 `PATCH /api/issues/:id/status`에 `status: "cancelled"`을 보낸다. 이 전이는 Issue lease·review-source를 즉시 무효화하고 started heartbeat를 `superseded`로 남겨 늦은 결과 저장을 차단한다. Worker는 250ms poll 뒤 signal-aware OpenAI·HTTP adapter와 로컬 Codex process group에 abort signal을 보낸다. 기본 runner의 원격 Codex job과 이미 시작된 외부 action은 종료 endpoint가 없으므로 강제 abort를 보장하지 않는다. Agent lock은 현재 Runtime의 `finally` 또는 lease 만료까지 유지되므로 같은 Agent를 즉시 다른 Issue에 재배정하지 않는다.
 
+재개 의도가 있는 중단에는 같은 endpoint에 `status: "paused"`를 보낸다. 활성 실행이면 lease·review-source를 비우고 `operator_paused` heartbeat로 늦은 결과를 격리하며, signal-aware Runtime에도 abort signal을 보낸다. paused Issue는 `todo`로만 재개한다. 따라서 검토 중 Issue를 pause한 경우에도 기존 review evidence를 재사용하지 않고 새 Builder 검증을 만든다.
+
 기존 Issue는 migration이 임의 계약을 만들지 않으므로 `executionReady: false`일 수 있다. Worker는 이를 Runtime 호출이나 heartbeat run 생성 전에 fail-closed 하며, `blocked` checkpoint와 `issue.checkout.blocked` activity에 해제 행동을 기록한다. 이 상황은 Agent 장애가 아니라 운영자가 계약을 등록해야 하는 상태다.
 
 `scope`, delivery mode, stop condition, rollback, escalation owner는 현재 형식 검증 후 Runtime prompt와 audit에 기록되는 계약 정보다. `candidate_required`는 receipt 없는 완료 승격을 막지만 writer sandbox·credential 격리·실제 candidate diff 검토·source apply를 제공하지 않는다. API Bearer authentication과 company/role RBAC는 적용되지만, filesystem syscall 수준 sandbox, path별 변경 검증, scope/stop condition 위반 감시, credential 격리, 실제 external-action count/승인 기록은 아직 없다. 따라서 scope가 있더라도 신뢰할 수 없는 Runtime을 실행하거나 API를 외부에 노출해서는 안 된다.
@@ -400,7 +402,7 @@ npm run test:e2e:compose-ready
 npm run test:integration
 ```
 
-통합 테스트 skip은 검증 완료가 아니다. 결과와 알려진 제한을 Issue checkpoint에 남긴다. 2026-08-31 isolated PostgreSQL/API `npm run test:integration`은 35/35 pass, skip 0으로 topology/direct ACL negative case, 새 pre-`016` DB의 marker rollback, auth helper ACL fresh/upgrade regression, unknown public `SECURITY DEFINER` rejection, `018` tenant-reference integrity, `019` default-ACL drift, `020` checksum transition, `021` foreign bootstrap binding 거부, 만료 `started` run recovery, 실행 중 Issue 취소 뒤 늦은 결과 격리와 signal-aware Runtime abort, dependency cycle·동시 반대 edge 및 `in_review`/`done` dependency 거부를 확인했다. 이 수치는 integration slice 결과이며 전체 quality/runner E2E gate 완료를 뜻하지 않는다.
+통합 테스트 skip은 검증 완료가 아니다. 결과와 알려진 제한을 Issue checkpoint에 남긴다. 2026-08-31 isolated PostgreSQL/API `npm run test:integration`은 35/35 pass, skip 0으로 topology/direct ACL negative case, 새 pre-`016` DB의 marker rollback, auth helper ACL fresh/upgrade regression, unknown public `SECURITY DEFINER` rejection, `018` tenant-reference integrity, `019` default-ACL drift, `020` checksum transition, `021` foreign bootstrap binding 거부, 만료 `started` run recovery, 실행 중 Issue pause/cancel 뒤 늦은 결과 격리와 signal-aware Runtime abort·todo 재개, dependency cycle·동시 반대 edge 및 `in_review`/`done` dependency 거부를 확인했다. 이 수치는 integration slice 결과이며 전체 quality/runner E2E gate 완료를 뜻하지 않는다.
 
 GitHub Actions는 개발 DB를 재사용하지 않는다. 빈 PostgreSQL service에서 `db:bootstrap-roles`, `db:initialize`, `db:migrate`, admin/API DSN을 명시한 `test:tenant-reference-integrity`, one-shot `auth:bootstrap`, preprovisioned API health/`/api/ready`, `test:integration`을 순서대로 실행하고 실패 시 API log를 artifact로 보존한다. `test:integration`에는 `019` default-ACL drift/rollback, `020` checksum transition/rollback, `021` binding의 foreign bootstrap 거부 회귀가 포함된다. `db:initialize`는 fresh database 전용이고, 기존 volume에는 실행하지 않는다. CI fresh DB 경로는 legacy volume의 권한 회수를 대행하지 않으므로 기존 volume은 위 maintenance 절차와 승인 기록이 별도로 필요하다.
 
