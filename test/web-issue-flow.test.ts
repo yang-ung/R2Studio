@@ -30,6 +30,17 @@ test("운영 화면은 업무 맥락을 탭으로 분리하고 기본 화면을 
   assert.match(app, /activeView === "operations"/);
 });
 
+test("대시보드는 세션 스냅샷을 먼저 복원해 갱신 중 기존 업무 화면을 유지한다", async () => {
+  const app = await readFile(appPath, "utf8");
+
+  assert.match(app, /const dashboardSnapshotKey = "r2studio\.dashboardSnapshot\.v1"/);
+  assert.match(app, /function readDashboardSnapshot\(\): Dashboard \| null/);
+  assert.match(app, /useState<Dashboard \| null>\(\(\) => readDashboardSnapshot\(\)\)/);
+  assert.match(app, /persistDashboardSnapshot\(dashboardData\)/);
+  assert.match(app, /sessionStorage\.removeItem\(dashboardSnapshotKey\)/);
+  assert.doesNotMatch(app, /운영 데이터 불러오는 중/);
+});
+
 test("웹은 Issue 재개와 Reviewer 전용 완료 결정을 상태별로 노출한다", async () => {
   const app = await readFile(appPath, "utf8");
 

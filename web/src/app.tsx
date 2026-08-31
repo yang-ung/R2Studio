@@ -33,6 +33,24 @@ type RoleCapabilities = { canOperate: boolean; canApprove: boolean; canReview: b
 type WorkspaceView = "work" | "organization" | "knowledge" | "operations";
 const apiAccessTokenKey = "r2studio.apiAccessToken";
 const apiAccessCompanyKey = "r2studio.apiCompanyId";
+const dashboardSnapshotKey = "r2studio.dashboardSnapshot.v1";
+
+function readDashboardSnapshot(): Dashboard | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const stored = JSON.parse(window.sessionStorage.getItem(dashboardSnapshotKey) ?? "null") as unknown;
+    if (!stored || typeof stored !== "object") return null;
+    const snapshot = stored as { company?: Dashboard["company"]; agents?: Dashboard["agents"]; taskCounts?: Dashboard["taskCounts"]; pendingMemoryProposals?: number; recentRuns?: Dashboard["recentRuns"] };
+    if (!snapshot.company || typeof snapshot.company.name !== "string" || !Array.isArray(snapshot.agents) || !Array.isArray(snapshot.taskCounts) || !Array.isArray(snapshot.recentRuns) || typeof snapshot.pendingMemoryProposals !== "number") return null;
+    return snapshot as Dashboard;
+  } catch {
+    return null;
+  }
+}
+
+function persistDashboardSnapshot(dashboard: Dashboard): void {
+  if (typeof window !== "undefined") window.sessionStorage.setItem(dashboardSnapshotKey, JSON.stringify(dashboard));
+}
 
 function deliveryModeLabel(mode: DeliveryMode | null): string {
   if (mode === "candidate_required") return "후보 변경 필수";
@@ -72,7 +90,7 @@ function persistApiAccess(access: ApiAccess): void {
 
 export function App(): ReactElement {
   const isLoginRoute = typeof window !== "undefined" && window.location.pathname === "/login";
-  const [dashboard, setDashboard] = useState<Dashboard | null>(null);
+  const [dashboard, setDashboard] = useState<Dashboard | null>(() => readDashboardSnapshot());
   const [session, setSession] = useState<CurrentSession | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
@@ -100,6 +118,7 @@ export function App(): ReactElement {
 
   const saveAccess = (nextAccess: ApiAccess): void => {
     persistApiAccess(nextAccess);
+    if (typeof window !== "undefined") window.sessionStorage.removeItem(dashboardSnapshotKey);
     setAccess(nextAccess);
     setDashboard(null);
     setSession(null);
@@ -130,6 +149,7 @@ export function App(): ReactElement {
       ]);
       setSession(sessionData);
       setDashboard(dashboardData);
+      persistDashboardSnapshot(dashboardData);
       setTasks(taskData);
       setProposals(proposalData);
       setWiki(wikiData);
@@ -176,7 +196,7 @@ export function App(): ReactElement {
   };
 
   if (isLoginRoute) return <PasswordLogin onLoggedIn={async () => { window.location.replace("/"); }} error={null} />;
-  if (!dashboard) return <main className="loading"><span className="eyebrow">R2STUDIO</span><h1>운영 데이터 불러오는 중</h1></main>;
+  if (!dashboard) return <main className="loading" aria-label="운영 데이터 연결 중"><span className="loading-mark" aria-hidden="true"><i /><i /><i /></span></main>;
   return <main className="workspace-shell">
     <header className="workspace-header"><div><span className="eyebrow">운영 워크스페이스</span><h1>{dashboard.company.name}</h1></div><div className="actions">{session && <span className="badge">권한: {session.role}</span>}<button className="secondary" onClick={() => setModal("access")}>접속 설정</button><button className="secondary" onClick={() => void refresh()}>새로고침</button></div></header>
     {error && <div className="error">{error}</div>}
