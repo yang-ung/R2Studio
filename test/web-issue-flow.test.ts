@@ -116,3 +116,12 @@ test("웹은 직원 프롬프트를 불변 revision으로 승인·활성화한�
   assert.match(app, /\"approve\" \| \"activate\"/);
   assert.match(app, /실행 시작 시 활성 버전이 고정됩니다/);
 });
+
+test("Agency Agents 고용은 활성 프롬프트를 최초 직원 row와 함께 연결한다", async () => {
+  const server = await readFile(new URL("../src/server/app.ts", import.meta.url), "utf8");
+
+  assert.match(server, /const employeeId = randomUUID\(\);/);
+  assert.match(server, /const profileId = randomUUID\(\);/);
+  assert.match(server, /SET CONSTRAINTS agents_active_prompt_profile_fk DEFERRED/);
+  assert.match(server, /active_prompt_profile_id\)/);
+});

@@ -168,6 +168,8 @@ API는 활성 직원의 ID·이름·역할만 Planner에 제공하고, 응답을
 
 `POST /issues/:id/comments`는 `owner`, `operator`, `reviewer`, `approver`가 `{ "bodyMarkdown": "..." }`을 보내면 사람 댓글과 `issue.comment.created` 활동 이벤트를 함께 남긴다. 본문은 공백 제거 후 1~5,000자여야 한다.
 
+`POST /agents`는 Agency Agents 카탈로그의 `templateSlug`로 직원을 고용한다. 생성되는 직원은 같은 transaction에서 immutable 활성 프롬프트 profile v1과 연결되며, profile 없이 임시 직원 row가 commit되지 않는다.
+
 `POST /issues/:id/dependencies`는 같은 회사의 `{ "blockerIssueId": "<uuid>" }`만 받는다. 자기 참조는 `400`, 존재하지 않는 대상은 `404`다. 이미 있는 동일 edge는 상태를 바꾸지 않는 idempotent `204`이며 activity를 추가하지 않는다. 새 edge는 회사 단위 transaction lock과 재귀 의존성 탐색으로 순환을 `409`로 거부한다. 대상 Issue가 `in_review` 또는 `done`이면 완료 근거와 blocker 판정이 뒤늦게 바뀌지 않도록 새 edge를 `409`로 거부한다. 의존성 변경과 Issue 상태 승격은 같은 Issue row lock으로 직렬화한다.
 
 Project 생성 본문은 raw host path 대신 선택적인 logical workspace를 쓴다.

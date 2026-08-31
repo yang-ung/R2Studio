@@ -523,24 +523,28 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     const input = agentHireInput.parse(request.body);
     const template = await loadAgencyAgentTemplate(input.templateSlug);
     const created = await withTransaction(pool, async (client) => {
+      // 활성 profile 제약은 transaction 종료 시점에 검증된다. 두 ID를 먼저 고정해야
+      // 직원 생성과 immutable v1 profile 생성이 하나의 유효한 상태로 commit된다.
+      const employeeId = randomUUID();
+      const profileId = randomUUID();
+      await client.query("SET CONSTRAINTS agents_active_prompt_profile_fk DEFERRED");
       const agent = await client.query<{ id: string; slug: string; name: string; role: string }>(
-        `INSERT INTO agents (company_id, slug, name, role, system_prompt, runtime_type, model, allowed_tools, wake_interval_seconds, workspace_root_key, workspace_relative_path)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, '["filesystem"]', 300, 'agents', $2 || '/workspace')
+        `INSERT INTO agents (id, company_id, slug, name, role, system_prompt, runtime_type, model, allowed_tools, wake_interval_seconds, workspace_root_key, workspace_relative_path, active_prompt_profile_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '["filesystem"]', 300, 'agents', $3 || '/workspace', $9)
          RETURNING id, slug, name, role`,
-        [currentCompanyId(), input.slug, input.name, template.name, template.prompt, input.runtimeType, input.model]
+        [employeeId, currentCompanyId(), input.slug, input.name, template.name, template.prompt, input.runtimeType, input.model, profileId]
       );
       const employee = agent.rows[0];
       if (!employee) throw new Error("고용한 직원을 읽지 못했습니다.");
       const profileInput = { roleTemplateName: `agency-agents/${template.slug}`, roleTemplateMarkdown: template.prompt, agentOverlayMarkdown: "" };
       const profile = await client.query<{ id: string; version: number; contentSha256: string }>(
-        `INSERT INTO agent_prompt_profiles (company_id, agent_id, version, status, role_template_name, role_template_markdown, agent_overlay_markdown, content_sha256, approved_at, activated_at)
-         VALUES ($1, $2, 1, 'active', $3, $4, '', $5, now(), now())
+        `INSERT INTO agent_prompt_profiles (id, company_id, agent_id, version, status, role_template_name, role_template_markdown, agent_overlay_markdown, content_sha256, approved_at, activated_at)
+         VALUES ($1, $2, $3, 1, 'active', $4, $5, '', $6, now(), now())
          RETURNING id, version, content_sha256 AS "contentSha256"`,
-        [currentCompanyId(), employee.id, profileInput.roleTemplateName, profileInput.roleTemplateMarkdown, promptProfileContentSha256(profileInput)]
+        [profileId, currentCompanyId(), employee.id, profileInput.roleTemplateName, profileInput.roleTemplateMarkdown, promptProfileContentSha256(profileInput)]
       );
       const activeProfile = profile.rows[0];
       if (!activeProfile) throw new Error("기본 Agency Agents 프롬프트 프로필을 만들지 못했습니다.");
-      await client.query("UPDATE agents SET active_prompt_profile_id = $1 WHERE id = $2 AND company_id = $3", [activeProfile.id, employee.id, currentCompanyId()]);
       await audit(client, "human", null, "agent.hired.from_agency_template", { agentId: employee.id, templateSlug: template.slug, sourcePath: template.sourcePath, promptProfileVersion: activeProfile.version, contentSha256: activeProfile.contentSha256 });
       return { ...employee, templateSlug: template.slug, promptProfileVersion: activeProfile.version };
     });
