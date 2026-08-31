@@ -388,6 +388,13 @@ export class CompanyWorker {
       const result = redactRuntimeResult(await this.runIssueRuntimeWithCancellationWatch(agent.id, claim, context.runtime, { prompt: context.prompt, agent: executionAgent, task: work, wiki: context.wiki, skills: context.skills }));
       const requestedStatus = result.taskPatch?.status;
       const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
+      // legacy criterion은 독립 verifier가 아닌 사람 검토 문장이다. 읽기 전용 조사 결과까지
+      // verifier 실패로 기록하지 않도록, 결과가 있으면 오류 대신 검토 대기로 구분한다.
+      const requiresHumanReview = completionRequested
+        && contract.contract.deliveryMode === "evidence_only"
+        && criteria.some((criterion) => criterion.legacy || criterion.verifierKey === null)
+        && Boolean(result.checkpoint)
+        && (result.checkpoint?.blockers.length ?? 1) === 0;
       const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
       const workspace = canEvaluate ? this.logicalWorkspaceReference(executionAgent) : null;
       const candidateRequired = contract.contract.deliveryMode === "candidate_required";
@@ -435,6 +442,8 @@ export class CompanyWorker {
         let nextAction = result.taskPatch?.nextAction ?? "다음 checkpoint에서 수락 조건과 실행 계약을 다시 확인합니다.";
         const completionBlockerCode = candidateReceiptMissing
           ? "candidate_receipt_missing"
+          : requiresHumanReview
+            ? "human_review_required"
           : completionRequested && !evidenceComplete
             ? "verification_evidence_incomplete"
             : null;
@@ -442,8 +451,10 @@ export class CompanyWorker {
           const approvalRequested = requestedStatus === "needs_approval";
           let targetStatus: IssueStatus | undefined = requestedStatus;
           if (completionRequested) {
-            targetStatus = evidenceComplete ? "in_review" : "blocked";
-            if (!evidenceComplete) {
+            targetStatus = requiresHumanReview ? "blocked" : evidenceComplete ? "in_review" : "blocked";
+            if (requiresHumanReview) {
+              nextAction = "이 조사 결과는 등록 verifier가 없는 사람 검토 기준으로 제출되었습니다. checkpoint를 검토한 뒤 수락 기준을 verifier로 보강하거나 새 Issue로 후속 실행을 배정하십시오.";
+            } else if (!evidenceComplete) {
               nextAction = candidateReceiptMissing
                 ? "이 Issue는 후보 변경본이 필수입니다. 신뢰된 candidate producer가 현재 Issue/run/계약/workspace/scope에 결속된 sealed receipt를 제공한 뒤 todo로 재개하십시오."
                 : "완료 후보에는 blocker 없는 checkpoint와 현재 criterion revision의 등록 verifier PASS 결과가 모두 필요합니다.";
@@ -469,7 +480,7 @@ export class CompanyWorker {
             }
           }
         }
-        const verifierRejectedCompletion = completionRequested && !evidenceComplete;
+        const verifierRejectedCompletion = completionRequested && !evidenceComplete && !requiresHumanReview;
         const failure = verifierRejectedCompletion
           ? classifyWorkerFailure("worker", new Error(candidateReceiptMissing ? "candidate_required Issue에 sealed candidate receipt가 없습니다." : "완료 요청이 현재 verifier evidence를 통과하지 못했습니다."), completionBlockerCode ?? "verification_evidence_incomplete")
           : undefined;

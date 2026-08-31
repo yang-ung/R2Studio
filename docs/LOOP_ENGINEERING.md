@@ -107,6 +107,7 @@ summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact�
 | 현재 revision의 모든 등록 verifier·control-profile baseline PASS, blocker 없음, Builder exact target·logical workspace·generation/fingerprint·profile receipt·local image ID를 pin 가능 | `in_review` | `candidate_required`이면 full sealed candidate receipt/target도 필요; exact pinned target·image·profile에서 Reviewer verifier 재실행 후 사람에게 인계 |
 | 미충족 조건이 있고 다음 행동이 명확하며 예산 잔여 | `in_progress` | 다음 heartbeat |
 | 사람 입력, credential, 외부 시스템을 기다림 | `blocked` | blocker와 해제 조건 기록 |
+| `evidence_only` 조사 결과가 legacy 사람 검토 기준만 충족 | `blocked` | 오류가 아닌 `human_review_required` 검토 대기다. checkpoint를 사람이 검토하거나 등록 verifier를 가진 새 criteria revision으로 보강한다. |
 | Builder checkout의 고위험·`web` 계약 또는 `maxExternalActions > 0` | `blocked` | Issue Approval·action accounting 구현 전에는 자동 실행하지 않음 |
 | `candidate_required`인데 provider가 없거나 completion receipt가 없음 | `blocked` | 각각 `candidate_receipt_provider_unavailable` 또는 `candidate_receipt_missing`을 기록하고 stage fallback 없이 provider/receipt를 복구 |
 | Runtime·Reviewer 오류, legacy/partial review-source, candidate binding/target/image mismatch | Issue는 `blocked` | 원인과 rollback/escalation을 기록한 뒤 운영자가 `todo`로 재개; 자동 backoff는 P1 |
