@@ -15,6 +15,21 @@ test("웹의 신규 업무 경로는 Issue만 생성하고 legacy Task 생성 �
   assert.doesNotMatch(app, /function TaskModal/);
 });
 
+test("운영 화면은 업무 맥락을 탭으로 분리하고 기본 화면을 업무 보드로 고정한다", async () => {
+  const app = await readFile(appPath, "utf8");
+
+  assert.match(app, /type WorkspaceView = "work" \| "organization" \| "knowledge" \| "operations"/);
+  assert.match(app, /useState<WorkspaceView>\("work"\)/);
+  assert.match(app, /label="업무"/);
+  assert.match(app, /label="조직"/);
+  assert.match(app, /label="지식"/);
+  assert.match(app, /label="운영 기록"/);
+  assert.match(app, /activeView === "work"/);
+  assert.match(app, /activeView === "organization"/);
+  assert.match(app, /activeView === "knowledge"/);
+  assert.match(app, /activeView === "operations"/);
+});
+
 test("웹은 Issue 재개와 Reviewer 전용 완료 결정을 상태별로 노출한다", async () => {
   const app = await readFile(appPath, "utf8");
 
