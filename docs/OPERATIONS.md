@@ -14,6 +14,8 @@ Compose의 API CORS 기본 allowlist는 external preview origin인 `https://stud
 
 외부 preview의 단순 비밀번호 로그인은 API container에만 `R2STUDIO_WEB_PASSWORD`와 `R2STUDIO_WEB_SESSION_TOKEN`을 함께 주입한다. 성공 시 API는 session token을 응답 본문이나 Web JavaScript에 넣지 않고 12시간 HttpOnly·SameSite=Lax `/api` cookie로 설정한다. session token은 최소 권한 principal 전용 token을 사용하고, bootstrap owner token 재사용은 로컬 단기 preview 외에는 허용하지 않는다.
 
+Web은 `/login`을 인증 전용 경로로 사용한다. 대시보드 `/`는 세션 확인에 실패하면 이 경로로 이동하며, 비밀번호 입력 폼을 데이터 로딩 fallback으로 재사용하지 않는다. 따라서 대시보드의 polling·refresh 중에는 로그인 폼이 나타나지 않는다.
+
 ## 최초 기동
 
 ```bash

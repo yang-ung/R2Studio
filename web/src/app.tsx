@@ -69,6 +69,7 @@ function persistApiAccess(access: ApiAccess): void {
 }
 
 export function App(): ReactElement {
+  const isLoginRoute = typeof window !== "undefined" && window.location.pathname === "/login";
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
   const [session, setSession] = useState<CurrentSession | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -141,6 +142,10 @@ export function App(): ReactElement {
       setHandoffs(handoffData);
       setError(null);
     } catch (reason) {
+      if (reason instanceof Error && /Bearer|인증|401/u.test(reason.message)) {
+        window.location.replace("/login");
+        return;
+      }
       setSession(null);
       setApprovals([]);
       setAgentPolicies([]);
@@ -150,10 +155,11 @@ export function App(): ReactElement {
     }
   };
   useEffect(() => {
+    if (isLoginRoute) return;
     void refresh();
     const id = setInterval(() => void refresh(), 10_000);
     return () => clearInterval(id);
-  }, [access.token, access.companyId]);
+  }, [access.token, access.companyId, isLoginRoute]);
   const activeIssueTotal = useMemo(() => issues.filter((issue) => issue.status !== "done" && issue.status !== "paused" && issue.status !== "cancelled").length, [issues]);
   const capabilities = useMemo(() => capabilitiesFor(session?.role ?? null), [session]);
   const runIssueAction = async (action: () => Promise<void>): Promise<void> => {
@@ -166,9 +172,10 @@ export function App(): ReactElement {
     }
   };
 
-  if (!dashboard) return <PasswordLogin onLoggedIn={refresh} error={error} />;
+  if (isLoginRoute) return <PasswordLogin onLoggedIn={async () => { window.location.replace("/"); }} error={null} />;
+  if (!dashboard) return <main className="loading"><span className="eyebrow">R2STUDIO</span><h1>운영 데이터 불러오는 중</h1></main>;
   return <main>
-    <header><div><span className="eyebrow">AI COMPANY OS</span><h1>{dashboard.company.name}</h1><p>{dashboard.company.mission}</p></div><div className="actions">{session && <span className="badge">권한: {session.role}</span>}<button className="secondary" onClick={() => setModal("access")}>접속 설정</button><button className="secondary" onClick={() => void refresh()}>새로고침</button></div></header>
+    <header><div><span className="eyebrow">운영 대시보드</span><h1>{dashboard.company.name}</h1></div><div className="actions">{session && <span className="badge">권한: {session.role}</span>}<button className="secondary" onClick={() => setModal("access")}>접속 설정</button><button className="secondary" onClick={() => void refresh()}>새로고침</button></div></header>
     {error && <div className="error">{error}</div>}
     <section className="metrics">
       <Metric label="활성 Issue" value={String(activeIssueTotal)} /><Metric label="직원" value={String(dashboard.agents.length)} /><Metric label="기억 승인 대기" value={String(dashboard.pendingMemoryProposals)} /><Metric label="Wiki 지식" value={String(wiki.length)} />
@@ -264,7 +271,7 @@ function Panel({ title, action, children }: { title: string; action: ReactNode; 
 function CommandPanel({ agents, onCreated }: { agents: Agent[]; onCreated: () => Promise<void> }): ReactElement {
   const [instruction, setInstruction] = useState(""); const [isPlanning, setIsPlanning] = useState(false); const [result, setResult] = useState<CompanyCommandResult | null>(null); const [error, setError] = useState<string | null>(null);
   const submit = async (): Promise<void> => { setIsPlanning(true); setError(null); setResult(null); try { const response = await apiFetch("/api/commands", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ instruction }) }); if (!response.ok) throw await responseError(response); const created = await response.json() as CompanyCommandResult; setResult(created); setInstruction(""); await onCreated(); } catch (reason) { setError(reason instanceof Error ? reason.message : "지시를 계획으로 만들지 못했습니다."); } finally { setIsPlanning(false); } };
-  return <section className="command-panel"><div><span className="eyebrow">한 줄 지시</span><h2>무엇을 시킬까요?</h2><p>목표, 첫 업무, 담당 직원을 LLM이 초안으로 만들고 안전한 조사·계획 계약으로 저장합니다.</p></div><form onSubmit={(event) => { event.preventDefault(); void submit(); }}><textarea required minLength={10} maxLength={5_000} placeholder="예: 다음 분기 신규 고객 확보를 위한 실행 가능한 목표를 세우고, 첫 조사 업무를 적절한 직원에게 맡겨." value={instruction} onChange={(event) => setInstruction(event.target.value)} /><div className="command-footer"><small>활성 직원 {agents.length}명에게만 배정됩니다. 외부 행동·배포·삭제는 자동으로 실행하지 않습니다.</small><button disabled={isPlanning}>{isPlanning ? "계획 만드는 중…" : "지시 실행"}</button></div>{error && <p className="error">{error}</p>}{result && <p className="command-result"><strong>{result.goal.title}</strong> 목표와 <strong>{result.issue.identifier} · {result.issue.title}</strong> 업무를 만들었습니다. 다음: {result.nextAction}</p>}</form></section>;
+  return <section className="command-panel"><div className="panel-head"><h2>빠른 지시</h2><small>활성 직원 {agents.length}명</small></div><form onSubmit={(event) => { event.preventDefault(); void submit(); }}><textarea required minLength={10} maxLength={5_000} placeholder="목표와 첫 업무를 지시하세요. 예: 신규 고객 확보 계획을 세우고 첫 조사 업무를 맡겨." value={instruction} onChange={(event) => setInstruction(event.target.value)} /><div className="command-footer"><small>계획은 저위험 조사·계약으로만 생성됩니다.</small><button disabled={isPlanning}>{isPlanning ? "계획 중…" : "지시 실행"}</button></div>{error && <p className="error">{error}</p>}{result && <p className="command-result"><strong>{result.goal.title}</strong> · {result.issue.identifier} {result.issue.title}</p>}</form></section>;
 }
 
 function EmployeeStatusPanel({ agents, issues, runs, policies, handoffs, canManageAgents, canOperate, onPrompt, onPolicy, onWake }: { agents: Agent[]; issues: Issue[]; runs: Run[]; policies: AgentPolicy[]; handoffs: CollaborationHandoff[]; canManageAgents: boolean; canOperate: boolean; onPrompt: (agent: AgentPolicy | null) => void; onPolicy: (agent: AgentPolicy | null) => void; onWake: () => Promise<void> }): ReactElement {
