@@ -58,6 +58,10 @@ function deliveryModeLabel(mode: DeliveryMode | null): string {
   return "레거시 계약 · 후보 요구 미기록";
 }
 
+function issueStatusLabel(status: string): string {
+  return ({ todo: "대기", in_progress: "진행 중", in_review: "검토 중", blocked: "차단됨", failed: "실패", paused: "보류", done: "완료", cancelled: "취소" } as Record<string, string>)[status] ?? status;
+}
+
 function verificationTargetLabel(kind: IssueActivity["verificationRuns"][number]["verificationTargetKind"]): string {
   if (kind === "candidate") return "검증 대상: 후보 workspace";
   if (kind === "stage_pin") return "검증 대상: stage snapshot";
@@ -232,47 +236,35 @@ function IssueActivityDialog({ issue, onClose }: { issue: Issue; onClose: () => 
   const [activity, setActivity] = useState<IssueActivity | null>(null); const [error, setError] = useState<string | null>(null);
   useEffect(() => { void get<IssueActivity>(`/api/issues/${issue.id}/activity`).then(setActivity).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "실행 기록을 불러오지 못했습니다.")); }, [issue.id]);
   return (
-    <Dialog title={`${issue.identifier} · 직원 실행 대화`} onClose={onClose}>
+    <Dialog title="업무 상세" onClose={onClose}>
       {error && <p className="error">{error}</p>}
-      {!activity && !error && <p className="empty">실행 기록을 불러오는 중…</p>}
-      {activity && <div className="run-list activity-dialog">
-        <h3 className="activity-section-title">실행 계약</h3>
-        {activity.executionContracts.map((contract) => <article key={contract.executionContractRevision}>
-          <strong>r{contract.executionContractRevision} · {deliveryModeLabel(contract.deliveryMode)}</strong>
-          <small>{contract.riskClass} · sha256 {contract.executionContractDigest.slice(0, 12)}…</small>
-        </article>)}
-        {activity.executionContracts.length === 0 && <p className="empty">저장된 실행 계약이 없습니다.</p>}
-        <h3 className="activity-section-title">직원 결과</h3>
-        {activity.runs.map((run) => <article key={run.id}>
-          <strong>{run.status}</strong>
-          <small>{new Date(run.startedAt).toLocaleString("ko-KR")}</small>
-          {run.promptProfileVersion && <small>프롬프트 v{run.promptProfileVersion} · profile {run.promptProfileDigest?.slice(0, 12)}… · effective {run.effectivePromptDigest?.slice(0, 12) ?? "생성 전"}…</small>}
-          <OperationalReport content={run.summary ?? run.errorMessage ?? "응답 대기 중"} />
-        </article>)}
-        {activity.runs.length === 0 && <p className="empty">아직 실행된 대화가 없습니다.</p>}
-        <h3 className="activity-section-title">검증 상태</h3>
-        {activity.verificationRuns.map((run) => {
-          const contract = activity.executionContracts.find((item) => item.executionContractRevision === run.executionContractRevision);
-          return <article key={run.id}>
-            <strong>{run.source} · {run.outcome}</strong>
-            <small>criterion revision {run.criteriaRevision} · {contract ? deliveryModeLabel(contract.deliveryMode) : "실행 계약 미기록"} · {verificationTargetLabel(run.verificationTargetKind)} · {new Date(run.finishedAt).toLocaleString("ko-KR")}</small>
-            {run.verifierImageDigest && <small>verifier image sha256 {run.verifierImageDigest.slice(0, 12)}…</small>}
-            {activity.verificationResults.filter((result) => result.verificationRunId === run.id).map((result) => <small key={`${run.id}-${result.criterionId}`}>[{result.criterionId}] {result.verifierKey}: {result.outcome} · exit {result.exitCode ?? "-"} · {result.durationMs}ms{result.artifactSha256 ? ` · sha256 ${result.artifactSha256.slice(0, 12)}…` : ""}</small>)}
-          </article>;
-        })}
-        {activity.verificationRuns.length === 0 && <p className="empty">등록 verifier 실행 기록이 없습니다.</p>}
-        <h3 className="activity-section-title">결과와 다음 판단</h3>
-        {activity.checkpoints.map((checkpoint) => <article key={checkpoint.id}>
-          <OperationalReport content={checkpoint.summary} />
-          <small>다음: {checkpoint.nextAction}</small>
-          {checkpoint.artifacts.length > 0 && <small>산출물: {checkpoint.artifacts.join(", ")}</small>}
-          {checkpoint.verification.length > 0 && <small>관찰 메모: {checkpoint.verification.join(", ")}</small>}
-          {checkpoint.blockers.length > 0 && <small>차단: {checkpoint.blockers.join(", ")}</small>}
-        </article>)}
-        {activity.checkpoints.length === 0 && <p className="empty">체크포인트가 없습니다.</p>}
-      </div>}
+      {!activity && !error && <p className="empty">업무 활동을 불러오는 중…</p>}
+      {activity && <JiraIssueDetail issue={issue} activity={activity} onActivityChange={setActivity} />}
     </Dialog>
   );
+}
+
+function JiraIssueDetail({ issue, activity, onActivityChange }: { issue: Issue; activity: IssueActivity; onActivityChange: (activity: IssueActivity) => void }): ReactElement {
+  const [comment, setComment] = useState(""); const [submitting, setSubmitting] = useState(false); const [error, setError] = useState<string | null>(null);
+  const latestCheckpoint = activity.checkpoints[0] ?? null;
+  const latestRun = activity.runs[0] ?? null;
+  const submitComment = async (): Promise<void> => {
+    if (!comment.trim()) return;
+    setSubmitting(true); setError(null);
+    try {
+      await post(`/api/issues/${issue.id}/comments`, { bodyMarkdown: comment.trim() });
+      onActivityChange(await get<IssueActivity>(`/api/issues/${issue.id}/activity`));
+      setComment("");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "댓글을 등록하지 못했습니다."); } finally { setSubmitting(false); }
+  };
+  return <div className="jira-issue-detail">
+    <header className="jira-issue-header"><div><span className="issue-key">{issue.identifier}{issue.projectName ? ` · ${issue.projectName}` : ""}</span><h2>{issue.title}</h2><p>{issue.description}</p></div><span className={`status-badge status-${issue.status}`}>{issueStatusLabel(issue.status)}</span></header>
+    <div className="jira-detail-layout"><main>
+      <section className="jira-section"><div className="jira-section-heading"><h3>최근 직원 보고</h3>{latestCheckpoint && <small>{new Date(latestCheckpoint.createdAt).toLocaleString("ko-KR")}</small>}</div>{latestCheckpoint ? <><OperationalReport content={latestCheckpoint.summary} /><div className="next-action"><strong>다음 할 일</strong><span>{latestCheckpoint.nextAction}</span>{latestCheckpoint.blockers.length > 0 && <span className="blocker-note">차단: {latestCheckpoint.blockers.join(" · ")}</span>}</div></> : <p className="empty">아직 직원 보고가 없습니다.</p>}</section>
+      <section className="jira-section jira-activity"><div className="jira-section-heading"><h3>활동</h3><small>댓글 {activity.comments.length}개 · 보고 {activity.checkpoints.length}건</small></div><form className="comment-form" onSubmit={(event) => { event.preventDefault(); void submitComment(); }}><textarea maxLength={5_000} placeholder="업무에 남길 지시, 질문, 판단을 작성하세요" value={comment} onChange={(event) => setComment(event.target.value)} /><button disabled={submitting || !comment.trim()}>{submitting ? "등록 중…" : "댓글 등록"}</button>{error && <p className="error">{error}</p>}</form><div className="activity-timeline">{[...activity.comments.map((item) => ({ ...item, kind: "comment" as const })), ...activity.checkpoints.map((item) => ({ ...item, kind: "report" as const }))].sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()).map((item) => <article key={`${item.kind}-${item.id}`} className={`timeline-item ${item.kind}`}><div className="timeline-meta"><strong>{item.kind === "comment" ? "운영자 댓글" : "직원 보고"}</strong><small>{new Date(item.createdAt).toLocaleString("ko-KR")}</small></div>{item.kind === "comment" ? <p>{item.bodyMarkdown}</p> : <><OperationalReport content={item.summary} /><small>다음: {item.nextAction}</small></>}</article>)}{activity.comments.length + activity.checkpoints.length === 0 && <p className="empty">아직 남겨진 활동이 없습니다.</p>}</div></section>
+    </main><aside className="jira-properties"><h3>업무 속성</h3><dl><div><dt>담당자</dt><dd>{issue.assigneeName ?? "미배정"}</dd></div><div><dt>상태</dt><dd>{issueStatusLabel(issue.status)}</dd></div><div><dt>우선순위</dt><dd>P{issue.priority}</dd></div><div><dt>목표</dt><dd>{issue.goalTitle ?? "연결 없음"}</dd></div><div><dt>차단 업무</dt><dd>{issue.openBlockerCount}개</dd></div><div><dt>마지막 실행</dt><dd>{latestRun ? new Date(latestRun.startedAt).toLocaleString("ko-KR") : "없음"}</dd></div></dl></aside></div>
+    <details className="jira-tech-record"><summary>실행 및 검증 기술 기록</summary><div className="technical-record-grid"><section><h3>실행 계약</h3>{activity.executionContracts.map((contract) => <p key={contract.executionContractRevision}>r{contract.executionContractRevision} · {deliveryModeLabel(contract.deliveryMode)} · {contract.riskClass}</p>)}</section><section><h3>검증</h3>{activity.verificationRuns.map((run) => <p key={run.id}>{run.source} · {run.outcome} · {verificationTargetLabel(run.verificationTargetKind)}</p>)}{activity.verificationRuns.length === 0 && <p>등록 verifier 실행 기록이 없습니다.</p>}</section></div></details>
+  </div>;
 }
 
 function Metric({ label, value }: { label: string; value: string }): ReactElement { return <article className="metric"><span>{label}</span><strong>{value}</strong></article>; }

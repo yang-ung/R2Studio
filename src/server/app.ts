@@ -56,6 +56,7 @@ const issueCriteriaUpdateInput = z.object({ acceptanceCriteria: issueAcceptanceC
 const issueExecutionContractUpdateInput = z.object({ executionContract: executionContractInputSchema, expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
 const issueStatusInput = z.object({ status: z.enum(["todo", "in_progress", "blocked", "failed", "paused", "cancelled"]), expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
 const issueReviewInput = z.object({ decision: z.enum(["approve", "reject"]), expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000) }).strict();
+const issueCommentInput = z.object({ bodyMarkdown: z.string().trim().min(1).max(5_000) }).strict();
 const goalStatusInput = z.object({ status: z.enum(["draft", "active", "paused", "achieved", "cancelled"]), comment: z.string().min(3).max(5_000) });
 const companyCommandInput = z.object({ instruction: z.string().trim().min(10).max(5_000) }).strict();
 
@@ -453,6 +454,18 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
       await activity(client, request.params.id, "human", null, "issue.dependency.added", { blockerIssueId });
     });
     response.status(204).end();
+  });
+  app.post("/api/issues/:id/comments", async (request, response) => {
+    requireAnyRole("owner", "operator", "reviewer", "approver");
+    const input = issueCommentInput.parse(request.body);
+    const created = await withTransaction(pool, async (client) => {
+      await assertIssue(client, request.params.id);
+      const result = await client.query("INSERT INTO issue_comments (company_id, issue_id, actor_type, actor_principal_id, body_markdown) VALUES ($1, $2, 'human', $3, $4) RETURNING id, actor_type AS \"actorType\", body_markdown AS \"bodyMarkdown\", created_at AS \"createdAt\"", [currentCompanyId(), request.params.id, currentAuth().principalId, input.bodyMarkdown]);
+      if (!result.rows[0]) throw new Error("Issue 댓글을 저장하지 못했습니다.");
+      await activity(client, request.params.id, "human", null, "issue.comment.created", { commentId: result.rows[0].id });
+      return result.rows[0];
+    });
+    response.status(201).json(created);
   });
   app.get("/api/issues/:id/activity", async (request, response) => {
     await assertIssue(pool, request.params.id);
