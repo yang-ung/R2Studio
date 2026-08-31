@@ -80,10 +80,10 @@ test("웹은 재실행 가능한 Issue의 기준과 계약만 새 revision으로
   assert.match(app, /criteria revision을 추가합니다/);
 });
 
-test("웹은 검토 진입 증거 정책을 계약으로 표시하고 새 Issue에는 후보 변경을 기본 요구한다", async () => {
+test("웹은 검토 진입 증거 정책을 계약으로 표시하고 새 조사 Issue에는 변경 증거 비필수를 기본 적용한다", async () => {
   const app = await readFile(appPath, "utf8");
 
-  assert.match(app, /deliveryMode: "candidate_required" as DeliveryMode/);
+  assert.match(app, /deliveryMode: "evidence_only" as DeliveryMode/);
   assert.match(app, /deliveryMode: form\.deliveryMode/);
   assert.match(app, /deliveryMode: contract\?\.deliveryMode \?\? ""/);
   assert.match(app, /후보 변경 필수/);

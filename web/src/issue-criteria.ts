@@ -1,6 +1,7 @@
 export const issueVerifierKeys = ["workspace.file.v1", "npm.typecheck.v1", "npm.test.v1", "npm.build.v1"] as const;
 export type IssueVerifierKey = (typeof issueVerifierKeys)[number];
 export type IssueCriterionInput = { id: string; description: string; verifierKey: IssueVerifierKey; verifierConfig: Record<string, string> };
+export type IssueCriterionDraft = string | IssueCriterionInput;
 
 function isIssueVerifierKey(value: string): value is IssueVerifierKey {
   return issueVerifierKeys.includes(value as IssueVerifierKey);
@@ -11,11 +12,17 @@ function isSafeArtifactPath(value: string): boolean {
   return value.length > 0 && value.length <= 500 && !value.startsWith("/") && !value.includes("\\") && !segments.some((segment) => segment.length === 0 || segment === "." || segment === "..");
 }
 
-export function parseIssueCriteria(value: string): IssueCriterionInput[] {
+export function parseIssueCriteria(value: string): IssueCriterionDraft[] {
   const lines = value.split("\n").map((line, index) => ({ text: line.trim(), number: index + 1 })).filter((line) => line.text);
   if (lines.length === 0) throw new Error("수락 기준을 한 개 이상 입력하세요.");
   const ids = new Set<string>();
-  return lines.map<IssueCriterionInput>(({ text, number }) => {
+  return lines.map<IssueCriterionDraft>(({ text, number }) => {
+    // 조사 업무는 사용자가 자연어 기준만 적어도 실행할 수 있다. 완료 근거는 사람이
+    // 검토하며, 파이프 형식은 기존처럼 등록 verifier를 가진 엄격한 기준으로 해석한다.
+    if (!text.includes("|")) {
+      if (text.length < 3 || text.length > 1_000) throw new Error(`수락 기준 ${number}행의 설명은 3자 이상 1000자 이하여야 합니다.`);
+      return text;
+    }
     const parts = text.split("|").map((part) => part.trim());
     if (parts.length < 3 || parts.length > 4) throw new Error(`수락 기준 ${number}행은 명령 verifier 3열 또는 파일 verifier 4열 형식이어야 합니다.`);
     const [id = "", description = "", verifierKey = "", artifactPath = ""] = parts;
