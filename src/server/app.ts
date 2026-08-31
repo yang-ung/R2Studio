@@ -42,6 +42,8 @@ const decisionInput = z.object({ decisionNote: z.string().min(3).max(2_000) });
 const skillInput = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), title: z.string().min(3).max(180), description: z.string().min(10).max(1_000), contentMarkdown: z.string().min(20).max(50_000), scope: z.enum(["company", "department", "agent", "project"]), scopeRef: z.string().max(100).nullable() });
 const agentPolicyInput = z.object({ runtimeType: z.enum(["deterministic", "openai_responses", "codex_cli", "http"]), model: z.string().max(120).nullable(), wakeIntervalSeconds: z.number().int().min(60).max(86_400), maxRuntimeSeconds: z.number().int().min(30).max(7_200), maxMonthlyCents: z.number().int().min(0), estimatedRunCents: z.number().int().min(0).max(1_000_000), allowedTools: z.array(z.enum(["filesystem", "git", "test", "web"])).max(8), status: z.enum(["active", "paused"]), workspace: z.unknown().nullable().optional() });
 const agentHireInput = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().trim().min(2).max(180), templateSlug: z.string().trim().min(3).max(500), runtimeType: z.enum(["deterministic", "openai_responses", "codex_cli", "http"]).default("codex_cli"), model: z.string().trim().max(120).nullable().default(null) }).strict();
+const collaborationHandoffInput = z.object({ issueId: z.string().uuid(), fromAgentId: z.string().uuid(), toAgentId: z.string().uuid(), kind: z.enum(["review", "reuse", "consultation"]), message: z.string().trim().min(3).max(2_000) }).strict();
+const collaborationHandoffStatusInput = z.object({ status: z.enum(["accepted", "completed", "cancelled"]) }).strict();
 const promptProfileInput = z.object({
   roleTemplateName: z.string().trim().min(2).max(120),
   roleTemplateMarkdown: z.string().trim().min(10).max(50_000),
@@ -478,6 +480,29 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
   app.get("/api/agency-agent-templates", async (_request, response) => {
     requireAnyRole("owner");
     response.json(await listAgencyAgentTemplates());
+  });
+
+  app.get("/api/collaboration-handoffs", async (_request, response) => {
+    const result = await pool.query(`SELECT h.id, h.issue_id AS "issueId", i.identifier AS "issueIdentifier", i.title AS "issueTitle", h.from_agent_id AS "fromAgentId", source.name AS "fromAgentName", h.to_agent_id AS "toAgentId", recipient.name AS "toAgentName", h.kind, h.message, h.status, h.created_at AS "createdAt", h.completed_at AS "completedAt", COALESCE(array_agg(DISTINCT product.title) FILTER (WHERE product.id IS NOT NULL), '{}') AS "workProductTitles" FROM agent_collaboration_handoffs h JOIN issues i ON i.id = h.issue_id AND i.company_id = h.company_id JOIN agents source ON source.id = h.from_agent_id AND source.company_id = h.company_id JOIN agents recipient ON recipient.id = h.to_agent_id AND recipient.company_id = h.company_id LEFT JOIN work_products product ON product.issue_id = i.id AND product.company_id = h.company_id WHERE h.company_id = $1 GROUP BY h.id, i.identifier, i.title, source.name, recipient.name ORDER BY CASE h.status WHEN 'pending' THEN 0 WHEN 'accepted' THEN 1 ELSE 2 END, h.created_at DESC`, [currentCompanyId()]);
+    response.json(result.rows);
+  });
+  app.post("/api/collaboration-handoffs", async (request, response) => {
+    requireAnyRole("owner", "operator");
+    const input = collaborationHandoffInput.parse(request.body);
+    const result = await withTransaction(pool, async (client) => {
+      const created = await client.query(`INSERT INTO agent_collaboration_handoffs (company_id, issue_id, from_agent_id, to_agent_id, kind, message) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, issue_id AS "issueId", from_agent_id AS "fromAgentId", to_agent_id AS "toAgentId", kind, message, status, created_at AS "createdAt"`, [currentCompanyId(), input.issueId, input.fromAgentId, input.toAgentId, input.kind, input.message]);
+      if (!created.rows[0]) throw new Error("협업 요청을 만들지 못했습니다.");
+      await activity(client, input.issueId, "human", null, "agent.collaboration.requested", { handoffId: created.rows[0].id, fromAgentId: input.fromAgentId, toAgentId: input.toAgentId, kind: input.kind });
+      return created.rows[0];
+    });
+    response.status(201).json(result);
+  });
+  app.patch("/api/collaboration-handoffs/:id", async (request, response) => {
+    requireAnyRole("owner", "operator");
+    const input = collaborationHandoffStatusInput.parse(request.body);
+    const result = await pool.query(`UPDATE agent_collaboration_handoffs SET status = $1, completed_at = CASE WHEN $1 = 'completed' THEN now() ELSE NULL END WHERE id = $2 AND company_id = $3 AND status IN ('pending', 'accepted') RETURNING id, status, completed_at AS "completedAt"`, [input.status, request.params.id, currentCompanyId()]);
+    if (!result.rows[0]) throw new ResourceNotFoundError("변경 가능한 협업 요청을 찾을 수 없습니다.");
+    response.json(result.rows[0]);
   });
 
   app.post("/api/agents", async (request, response) => {

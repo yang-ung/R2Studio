@@ -50,6 +50,9 @@ Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/members
 | `POST` | `/commands` | 자연어 지시를 LLM으로 Goal과 첫 Issue로 구조화 |
 | `GET` | `/agency-agent-templates` | vendored Agency Agents 고용 템플릿 목록 (owner) |
 | `POST` | `/agents` | Agency Agents 기본 프롬프트로 직원 고용 (owner) |
+| `GET` | `/collaboration-handoffs` | 직원 간 협업 요청과 연결 산출물 조회 |
+| `POST` | `/collaboration-handoffs` | Issue 기반 검토·재사용·자문 요청 생성 (owner/operator) |
+| `PATCH` | `/collaboration-handoffs/:id` | 협업 요청 수락·완료·취소 (owner/operator) |
 
 `GET /health`는 `SELECT 1`이 성공하면 `200`과 `{ "ok": true, "now": "..." }`를 반환한다. migration 집합, usable 인증 주체, build revision은 검사하지 않는다.
 
@@ -115,6 +118,10 @@ API는 활성 직원의 ID·이름·역할만 Planner에 제공하고, 응답을
 ```
 
 고용 transaction은 선택된 snapshot 원문을 직원의 `system_prompt`와 활성 prompt-profile v1에 함께 고정한다. 이후 원본 library가 변경되거나 업데이트되어도 기존 직원의 실행 프롬프트는 바뀌지 않는다. 고용 endpoint는 Skill·외부 도구·workspace 외 권한·실행 계약을 부여하지 않으며, Worker checkout은 기존 정책과 Issue 계약을 그대로 적용한다.
+
+### 직원 간 협업
+
+협업 요청은 직원의 고정 역할을 대체하지 않는다. 요청자는 관련 Issue와 `review`(산출물 검토), `reuse`(지식·Skill 재사용), `consultation`(전문 자문) 중 하나를 지정하고, 수신 직원은 다음 Runtime prompt에서 대기 요청과 해당 Issue의 기록된 work product 제목을 읽는다. 요청은 `pending → accepted → completed` 또는 `cancelled`로만 전환한다. Worker가 요청 상태를 완료로 바꾸거나 외부 행동을 수행하지 않으며, 상태 변경은 owner/operator의 명시적 조작이다.
 
 ### Goal
 

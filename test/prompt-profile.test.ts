@@ -16,10 +16,13 @@ test("최종 프롬프트는 역할 템플릿과 직원별 지침을 분리하�
     task: undefined,
     checkpoint: undefined,
     wiki: [],
-    skills: []
+    skills: [],
+    handoffs: [{ fromAgentName: "Ada", issueIdentifier: "R2-42", issueTitle: "접근성 개선", kind: "review", message: "구현안을 검토하세요.", workProductTitles: ["접근성 점검 보고서"] }]
   });
   assert.match(prompt, /적용 역할 템플릿: builder-v1/);
   assert.match(prompt, /# 직원별 추가 지침/);
   assert.match(prompt, /UI 변경은 화면 캡처를 남긴다/);
+  assert.match(prompt, /# 수신 협업 요청/);
+  assert.match(prompt, /접근성 점검 보고서/);
   assert.equal(effectivePromptSha256(prompt), effectivePromptSha256(prompt));
 });

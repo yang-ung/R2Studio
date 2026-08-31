@@ -14,6 +14,7 @@ Company
 │                          ├─ IssueComment
 │                          ├─ IssueCheckpoint
 │                          ├─ WorkProduct
+│                          ├─ AgentCollaborationHandoff ─ Agent (요청/수신)
 │                          └─ HeartbeatRun
 ├─ Task ─ TaskCheckpoint ─ HeartbeatRun
 ├─ WikiPage
@@ -45,6 +46,7 @@ Company
 | `issue_verification_runs` | 한 revision 전체를 평가한 Builder/Reviewer batch | criterion/실행 계약 revision과 digest, registry/workspace fingerprint, original logical workspace, generation ID/content SHA-256/stage format, resolved target kind, candidate full pin+image provenance, 환경 fingerprint, artifact manifest, outcome을 함께 저장 |
 | `issue_verification_results` | batch 안의 criterion별 고정 verifier 결과 | batch당 criterion 하나, 현재 revision criterion FK, outcome/exit code/duration/output·artifact hash 저장 |
 | `issue_dependencies` | Issue blocker 그래프 | 자기 참조 금지, pair 고유; cycle은 아직 DB에서 차단하지 않음 |
+| `agent_collaboration_handoffs` | 직원 간 Issue 기반 검토·재사용·자문 요청 | 같은 company의 Issue·요청/수신 Agent만 참조, 동일 직원 간 요청 금지, `completed_at`은 completed 상태에만 존재 |
 | `heartbeat_runs` | Runtime 호출 단위 | started/succeeded/failed/superseded, 예약 비용·대상·실행 계약 및 prompt profile revision/digest, 최종 조합 prompt digest 기록 |
 | `issue_checkpoints` | 반복 간 구조화 상태 | summary, artifacts, verification 관찰 메모, blockers, next action; 자동 완료 근거는 아님 |
 | `issue_comments` | 상태·리뷰 근거 | agent actor 또는 human `actor_principal_id`와 Markdown 의견을 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
@@ -145,6 +147,8 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 `016_runtime_roles_rls.sql`은 externally provisioned `r2studio_schema_owner`, `r2studio_auth_owner`, `r2studio_migrator`, `r2studio_api`, `r2studio_worker`, `r2studio_bootstrap` role을 preflight한다. 허용 membership은 부여 role→member 기준 `r2studio_auth_owner → r2studio_schema_owner`, `r2studio_schema_owner → r2studio_migrator` 두 edge뿐이고 각 edge의 `admin=false`, `inherit=false`, `set=true`를 요구한다. public application object의 불명 direct ACL 또는 topology/속성 위반은 baseline grant/RLS 전에 fail-closed하며 자동 revoke하지 않는다. bootstrap role은 fresh installation에서 LOGIN으로 생성되지만 one-shot lifecycle이 `NOLOGIN`으로 전환한 기존 role은 `db:bootstrap-roles`가 drift로 자동 재활성화하지 않는다. 따라서 기존 volume 운영자는 서비스를 중지하고 복구 가능한 backup을 확인한 뒤 오류에 나온 membership/direct ACL을 명시적으로 회수하고 legacy shared/superuser credential의 폐기·회전·격리를 승인한 후 재실행해야 한다. `016`은 파일 단위 transaction으로 적용되므로 새 pre-`016` DB의 direct-ACL fault injection 실패 시 migration marker와 `r2studio_worker_service_identities` table이 남지 않는다. 통과한 경우에만 API/Worker tenant 및 derived relation RLS, Worker `session_user` service-company mapping, auth Security Definer function, 최소 runtime grant를 설치한다. API·Worker·bootstrap startup assertion도 runtime role 속성·membership·schema/database/auth-table privilege drift를 fail-closed한다. `FORCE RLS`는 후속 작업이다.
 
 `018_tenant_reference_integrity.sql`은 기존 FK가 ID 존재만 보던 tenant-scoped 관계를 `(company_id, id)` 복합 unique/FK로 교체한다. 직접 company를 가진 `agents`, `tasks`, `wiki_pages`, `memory_proposals`, `heartbeat_runs`, `approvals`, `goals`, `projects`, `issues`, `work_products`, `activity_events`, `issue_verification_runs`의 agent/task/goal/project/issue/run 참조가 대상이다. `agent_skill_assignments`, `task_checkpoints`, `agent_execution_locks`, `issue_dependencies`, `issue_checkpoints`처럼 `company_id`를 저장하지 않는 파생 table은 기준 row와 나머지 FK row의 company를 비교하는 restricted Security Definer trigger를 사용한다. tenant-owned row의 `company_id` 변경도 trigger가 거부하므로, 이후 parent row 이동으로 이 불변조건을 우회할 수 없다. migration은 모든 기존 관계를 먼저 검사해 불일치가 있으면 최대 20개 예시와 함께 fail-closed하고, constraint/trigger/marker를 남기지 않는다. 자동 backfill·tenant 이동·참조 수정은 하지 않으므로 운영자가 backup 뒤 명시적으로 데이터를 수리해야 한다. `auth_principals`와 `actor_principal_id`는 한 principal이 여러 company membership을 가질 수 있는 전역 identity이고, polymorphic `actor_id`도 FK가 아니므로 이 tenant-equality 계약 대상이 아니다.
+
+`026_agent_collaboration_handoffs.sql`은 Issue와 두 Agent를 같은 company 복합 FK로 결속한 협업 요청을 추가한다. API runtime만 상태를 만들거나 전이하고 Worker는 pending/accepted 요청을 prompt context로 읽기만 한다. 새 table은 별도 RLS policy와 API/Worker 최소 SELECT grant를 가진다.
 
 ## 알려진 데이터 위험
 

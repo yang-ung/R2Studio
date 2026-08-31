@@ -133,6 +133,8 @@ Planner는 실행 계약을 생성할 권한이 없다. API가 조사·계획 �
 
 Owner는 Agency Agents 카탈로그에서 하나를 선택해 새 직원을 고용할 수 있다. 이때 API는 vendored snapshot의 frontmatter agent file만 허용하고, 원문을 새 직원의 `system_prompt`와 활성 prompt-profile v1에 같은 transaction으로 저장한다. 따라서 고용 순간의 upstream commit·파일 내용은 재현 가능하지만, 원본의 script·integration·tool 설정은 실행하지 않으며 새 직원의 허용 도구는 기본 `filesystem` 하나로 제한된다. 이후 커스터마이즈는 새 immutable prompt-profile revision을 만들고 owner가 승인·활성화한다.
 
+직원 협업은 `agent_collaboration_handoffs`의 Issue 기반 요청으로 모델링한다. 역할 프롬프트와 담당 Issue는 각 직원의 지속 책임을 정하고, handoff는 다른 전문 역할에 검토·재사용·자문을 요청하는 보조 컨텍스트다. API는 각 요청에 연결 Issue의 기록된 work product 제목을 조회해 수신 직원의 Runtime prompt에 최대 12건을 넣는다. 요청 상태 변경은 사람만 수행하며 Worker는 읽기 전용으로 소비한다.
+
 ### Codex CLI
 
 `codex_cli` 선택은 `RunnerCodexRuntime`으로 연결된다. Worker는 Codex binary를 설치하거나 `spawn`하지 않고, logical workspace·축소된 Agent 정책·redacted prompt만 `RunnerClient`의 trusted runner job API로 전달한다. `R2STUDIO_RUNNER_URL`/token, 인증된 `GET /v1/health`의 `ready=true`, `codex` capability가 모두 필요하며 하나라도 없으면 Builder와 Legacy Task는 heartbeat run, lease, 비용 예약 전에 `isolated_runner_unavailable`으로 `blocked`된다. 현재 bundled `runner` profile은 `codex`, candidate receipt, candidate writer capability를 제공하지 않는다. P0-4b.2는 preconfigured internal receipt consumer/evidence path만 제공하며 live candidate producer, Codex credential·egress는 P0-4c 승인 후 범위다. `task`, Wiki, Skill의 별도 객체와 raw canonical workspace path, Codex home, DB/API credential은 runner payload에 포함하지 않는다.
