@@ -8,6 +8,8 @@
 
 `studio.rsquared.kr`을 Cloudflare Tunnel로 개발 Web 서비스에 연결할 때는 Tunnel ingress를 loopback Web port로 향하게 하고, Vite의 `server.allowedHosts`에 정확한 hostname을 추가한다. 이 설정은 개발 preview 공개용이며 API 인증과 bootstrap token 관리 정책을 완화하지 않는다.
 
+Cloudflare cache rule이 Vite의 `/src/*.css` 개발 자산을 강제 캐시하는 preview에서는 스타일 import에 release query key를 넣어 새 Web 배포가 기존 CSS를 재사용하지 않게 한다. Web source나 CSS를 바꿀 때 이 key를 갱신하거나 해당 cache rule을 bypass해야 하며, 그렇지 않으면 container 교체만으로 외부 브라우저 화면이 갱신되지 않을 수 있다.
+
 Compose의 API CORS 기본 allowlist는 external preview origin인 `https://studio.rsquared.kr`이다. 별도 배포에서는 `R2STUDIO_API_CORS_ALLOWED_ORIGINS`를 해당 HTTPS origin의 쉼표 구분 목록으로 명시해 override한다.
 
 외부 preview의 단순 비밀번호 로그인은 API container에만 `R2STUDIO_WEB_PASSWORD`와 `R2STUDIO_WEB_SESSION_TOKEN`을 함께 주입한다. 성공 시 API는 session token을 응답 본문이나 Web JavaScript에 넣지 않고 12시간 HttpOnly·SameSite=Lax `/api` cookie로 설정한다. session token은 최소 권한 principal 전용 token을 사용하고, bootstrap owner token 재사용은 로컬 단기 preview 외에는 허용하지 않는다.
