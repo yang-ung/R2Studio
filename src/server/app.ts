@@ -460,7 +460,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     const input = issueCommentInput.parse(request.body);
     const created = await withTransaction(pool, async (client) => {
       await assertIssue(client, request.params.id);
-      const result = await client.query("INSERT INTO issue_comments (company_id, issue_id, actor_type, actor_principal_id, body_markdown) VALUES ($1, $2, 'human', $3, $4) RETURNING id, actor_type AS \"actorType\", body_markdown AS \"bodyMarkdown\", created_at AS \"createdAt\"", [currentCompanyId(), request.params.id, currentAuth().principalId, input.bodyMarkdown]);
+      const result = await client.query("INSERT INTO issue_comments (issue_id, actor_type, actor_principal_id, body_markdown) VALUES ($1, 'human', $2, $3) RETURNING id, actor_type AS \"actorType\", body_markdown AS \"bodyMarkdown\", created_at AS \"createdAt\"", [request.params.id, currentAuth().principalId, input.bodyMarkdown]);
       if (!result.rows[0]) throw new Error("Issue 댓글을 저장하지 못했습니다.");
       await activity(client, request.params.id, "human", null, "issue.comment.created", { commentId: result.rows[0].id });
       return result.rows[0];

@@ -106,6 +106,13 @@ test("업무 상세는 Shadcn식 탭으로 속성·활동·기술 기록을 분�
   assert.match(app, /\/api\/issues\/\$\{issue\.id\}\/comments/);
 });
 
+test("Issue 댓글 API는 기존 issue_comments의 회사 소유 관계를 Issue로부터 유지한다", async () => {
+  const server = await readFile(new URL("../src/server/app.ts", import.meta.url), "utf8");
+
+  assert.match(server, /INSERT INTO issue_comments \(issue_id, actor_type, actor_principal_id, body_markdown\)/);
+  assert.doesNotMatch(server, /INSERT INTO issue_comments \(company_id, issue_id/);
+});
+
 test("웹은 직원 프롬프트를 불변 revision으로 승인·활성화한다", async () => {
   const app = await readFile(appPath, "utf8");
 
