@@ -129,7 +129,9 @@ Planner는 실행 계약을 생성할 권한이 없다. API가 조사·계획 �
 
 ## Third-party prompt library
 
-`third_party/agency-agents/`에는 Agency Agents의 MIT 라이선스 snapshot을 원문·LICENSE·commit provenance와 함께 보관한다. 이 자료는 역할별 프롬프트와 산출물 형식의 참고 라이브러리이며, API가 자동으로 읽거나 Worker prompt에 주입하지 않는다. 직원 프롬프트 적용은 owner가 기존 immutable prompt-profile revision을 만들어 승인·활성화하는 기존 흐름만 사용한다. 외부 원문의 tool·권한·실행 지시는 R2Studio 실행 계약이나 역할 RBAC를 바꾸지 않는다.
+`third_party/agency-agents/`에는 Agency Agents의 MIT 라이선스 snapshot을 원문·LICENSE·commit provenance와 함께 보관한다. 이 자료는 역할별 프롬프트와 산출물 형식의 참고 라이브러리다. 고용 API는 허용된 역할 템플릿만 immutable prompt-profile revision으로 고정하며, 외부 원문의 tool·권한·실행 지시는 R2Studio 실행 계약이나 역할 RBAC를 바꾸지 않는다.
+
+Owner는 Agency Agents 카탈로그에서 하나를 선택해 새 직원을 고용할 수 있다. 이때 API는 vendored snapshot의 frontmatter agent file만 허용하고, 원문을 새 직원의 `system_prompt`와 활성 prompt-profile v1에 같은 transaction으로 저장한다. 따라서 고용 순간의 upstream commit·파일 내용은 재현 가능하지만, 원본의 script·integration·tool 설정은 실행하지 않으며 새 직원의 허용 도구는 기본 `filesystem` 하나로 제한된다. 이후 커스터마이즈는 새 immutable prompt-profile revision을 만들고 owner가 승인·활성화한다.
 
 ### Codex CLI
 

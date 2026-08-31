@@ -48,6 +48,8 @@ Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/members
 | `GET` | `/verifiers` | source-controlled verifier catalog 조회 |
 | `GET` | `/dashboard` | 회사, 직원, Task 집계, 기억 후보, 최근 실행 조회 |
 | `POST` | `/commands` | 자연어 지시를 LLM으로 Goal과 첫 Issue로 구조화 |
+| `GET` | `/agency-agent-templates` | vendored Agency Agents 고용 템플릿 목록 (owner) |
+| `POST` | `/agents` | Agency Agents 기본 프롬프트로 직원 고용 (owner) |
 
 `GET /health`는 `SELECT 1`이 성공하면 `200`과 `{ "ok": true, "now": "..." }`를 반환한다. migration 집합, usable 인증 주체, build revision은 검사하지 않는다.
 
@@ -95,6 +97,24 @@ Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/members
 API는 활성 직원의 ID·이름·역할만 Planner에 제공하고, 응답을 schema로 재검증한 다음 Goal 하나와 첫 Issue 하나를 같은 transaction으로 저장한다. Planner는 등록된 활성 직원에게만 배정할 수 있다. LLM은 실행 도구, 예산, 위험 등급을 결정하지 못한다. 서버는 생성 Issue에 `filesystem`만 허용하는 `low` / `evidence_only` 계약, 외부 action 0, 최대 2회·300초의 예산을 고정한다. 외부 발송·배포·결제·삭제·권한 변경은 이 endpoint로 실행되지 않는다.
 
 `OPENAI_API_KEY` 또는 `R2STUDIO_PLANNER_MODEL`이 없거나 모델 응답이 계약 형식과 맞지 않으면 API는 `503`으로 실패하며, 임의의 초안으로 대체하지 않는다.
+
+### Agency Agents 기반 직원 고용
+
+`GET /agency-agent-templates`는 vendored Agency Agents snapshot에서 frontmatter를 가진 역할 템플릿만 반환한다. `scripts`, `integrations`, `strategy`, `examples`는 실행 가능한 직원 템플릿으로 노출하지 않는다.
+
+`POST /agents`는 owner만 호출할 수 있다.
+
+```json
+{
+  "slug": "frontend-developer",
+  "name": "프론트엔드 직원",
+  "templateSlug": "engineering/engineering-frontend-developer",
+  "runtimeType": "codex_cli",
+  "model": "gpt-5.3-codex-spark"
+}
+```
+
+고용 transaction은 선택된 snapshot 원문을 직원의 `system_prompt`와 활성 prompt-profile v1에 함께 고정한다. 이후 원본 library가 변경되거나 업데이트되어도 기존 직원의 실행 프롬프트는 바뀌지 않는다. 고용 endpoint는 Skill·외부 도구·workspace 외 권한·실행 계약을 부여하지 않으며, Worker checkout은 기존 정책과 Issue 계약을 그대로 적용한다.
 
 ### Goal
 

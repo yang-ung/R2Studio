@@ -7,6 +7,7 @@ type PromptProfile = { id: string; version: number; status: "draft" | "approved"
 type AgentExecutionProfile = { id: string; name: string; role: string; status: string; allowedTools: string[]; workspaceConfigured: boolean };
 type Run = { id: string; agentId: string; status: string; summary: string | null; errorMessage: string | null; startedAt: string; finishedAt: string | null };
 type CompanyCommandResult = { goal: { id: string; title: string; status: string }; issue: { id: string; identifier: string; title: string }; assigneeAgentId: string; nextAction: string };
+type AgencyAgentTemplate = { slug: string; name: string; description: string; division: string; sourcePath: string };
 type Dashboard = { company: { name: string; mission: string }; agents: Agent[]; taskCounts: { status: string; count: number }[]; pendingMemoryProposals: number; recentRuns: Run[] };
 type Task = { id: string; title: string; objective: string; nextAction: string; status: string; priority: number; ownerAgentId: string | null; ownerName: string | null; ownerRole: string | null };
 type Proposal = { id: string; title: string; claim: string; evidence: string; reuseWhen: string; confidence: number; status: string; agentName: string; taskTitle: string | null };
@@ -85,10 +86,11 @@ export function App(): ReactElement {
   const [contractIssue, setContractIssue] = useState<Issue | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [access, setAccess] = useState<ApiAccess>(() => readApiAccess());
-  const [modal, setModal] = useState<"access" | "wiki" | "skill" | "goal" | "project" | "issue" | null>(null);
+  const [modal, setModal] = useState<"access" | "wiki" | "skill" | "goal" | "project" | "issue" | "hire" | null>(null);
   const [policyAgent, setPolicyAgent] = useState<AgentPolicy | null>(null);
   const [promptAgent, setPromptAgent] = useState<AgentPolicy | null>(null);
   const [assignmentSkill, setAssignmentSkill] = useState<Skill | null>(null);
+  const [agencyTemplates, setAgencyTemplates] = useState<AgencyAgentTemplate[]>([]);
 
   const saveAccess = (nextAccess: ApiAccess): void => {
     persistApiAccess(nextAccess);
@@ -104,7 +106,7 @@ export function App(): ReactElement {
     try {
       const sessionData = await get<CurrentSession>("/api/session");
       const capabilities = capabilitiesFor(sessionData.role);
-      const [dashboardData, taskData, proposalData, wikiData, checkpointData, approvalData, skillData, agentData, goalData, projectData, issueData, executionProfileData] = await Promise.all([
+      const [dashboardData, taskData, proposalData, wikiData, checkpointData, approvalData, skillData, agentData, goalData, projectData, issueData, executionProfileData, templateData] = await Promise.all([
         get<Dashboard>("/api/dashboard"),
         get<Task[]>("/api/tasks"),
         get<Proposal[]>("/api/memory-proposals"),
@@ -116,7 +118,8 @@ export function App(): ReactElement {
         get<Goal[]>("/api/goals"),
         get<Project[]>("/api/projects"),
         get<Issue[]>("/api/issues"),
-        capabilities.canOperate ? get<AgentExecutionProfile[]>("/api/agents/execution-profiles") : Promise.resolve<AgentExecutionProfile[]>([])
+        capabilities.canOperate ? get<AgentExecutionProfile[]>("/api/agents/execution-profiles") : Promise.resolve<AgentExecutionProfile[]>([]),
+        capabilities.canManageAgents ? get<AgencyAgentTemplate[]>("/api/agency-agent-templates") : Promise.resolve<AgencyAgentTemplate[]>([])
       ]);
       setSession(sessionData);
       setDashboard(dashboardData);
@@ -131,6 +134,7 @@ export function App(): ReactElement {
       setGoals(goalData);
       setProjects(projectData);
       setIssues(issueData);
+      setAgencyTemplates(templateData);
       setError(null);
     } catch (reason) {
       setSession(null);
@@ -168,7 +172,7 @@ export function App(): ReactElement {
     <section className="grid two"><Panel title="회사 목표" action={capabilities.canOperate ? <button onClick={() => setModal("goal")}>목표 추가</button> : null}><div className="proposal-list">{goals.map((goal) => <article key={goal.id}><span className={`badge ${goal.status}`}>{goal.status}</span><strong>{goal.title}</strong><p>{goal.description}</p><small>책임: {goal.ownerName ?? "미지정"} · Issue {goal.doneIssueCount}/{goal.issueCount} · 증거 {goal.workProductCount}건</small><small>달성 기준: {goal.acceptanceCriteria.join(" · ")}</small></article>)}</div></Panel><Panel title="프로젝트" action={capabilities.canOperate ? <button onClick={() => setModal("project")}>프로젝트 추가</button> : null}><div className="proposal-list">{projects.map((project) => <article key={project.id}><span className={`badge ${project.status}`}>{project.status}</span><strong>{project.name}</strong><p>{project.description}</p><small>{project.goalTitle ?? "연결된 목표 없음"}</small></article>)}</div></Panel></section>
     <section><Panel title="실행 업무 (Issue)" action={capabilities.canOperate ? <button onClick={() => setModal("issue")}>업무 추가</button> : null}><div className="tasks">{issues.map((issue) => <article key={issue.id}><div><span className="priority">P{issue.priority}</span><strong>{issue.identifier} · {issue.title}</strong><p>{issue.projectName ?? "프로젝트 없음"} · {issue.goalTitle ?? "목표 없음"}</p></div><div><span className={`badge ${issue.status}`}>{issue.status}</span><small>{issue.openBlockerCount > 0 ? `차단 ${issue.openBlockerCount}건` : issue.assigneeName ?? "미배정"}</small><small>{issue.executionReady ? `계약 r${issue.executionContractRevision ?? "-"} · ${issue.executionContract?.riskClass ?? "unknown"} · ${deliveryModeLabel(issue.executionContract?.deliveryMode ?? null)}` : "실행 계약 미등록"}</small><div className="actions"><button className="secondary" onClick={() => setSelectedIssue(issue)}>실행 기록</button>{capabilities.canOperate && isIssueConfigurationEditable(issue) && <><button className="secondary" onClick={() => setCriteriaIssue(issue)}>수락 기준</button><button className="secondary" onClick={() => setContractIssue(issue)}>실행 계약</button></>}{capabilities.canOperate && (issue.status === "blocked" || issue.status === "failed" || issue.status === "paused") && <button className="secondary" onClick={() => void resumeIssue(issue, runIssueAction)}>todo로 재개</button>}{capabilities.canOperate && issue.status !== "done" && issue.status !== "paused" && issue.status !== "cancelled" && <button className="secondary" onClick={() => void pauseIssue(issue, runIssueAction)}>일시정지</button>}{capabilities.canOperate && issue.status !== "done" && issue.status !== "cancelled" && <button className="secondary" onClick={() => void cancelIssue(issue, runIssueAction)}>취소</button>}{capabilities.canReview && issue.status === "in_review" && <><button onClick={() => void reviewIssue(issue, "approve", runIssueAction)}>완료 승인</button><button className="secondary" onClick={() => void reviewIssue(issue, "reject", runIssueAction)}>반려</button></>}</div></div></article>)}{issues.length === 0 && <p className="empty">첫 업무를 Issue로 등록하면 직원이 checkout합니다.</p>}</div></Panel></section>
     <section className="grid two">
-      <Panel title="직원별 현재 업무" action="업무와 마지막 실행 결과를 10초마다 갱신합니다."><EmployeeStatusPanel agents={dashboard.agents} issues={issues} runs={dashboard.recentRuns} policies={agentPolicies} canManageAgents={capabilities.canManageAgents} canOperate={capabilities.canOperate} onPrompt={setPromptAgent} onPolicy={setPolicyAgent} onWake={refresh} /></Panel>
+      <Panel title="직원별 현재 업무" action={capabilities.canManageAgents ? <button onClick={() => setModal("hire")}>직원 고용</button> : "업무와 마지막 실행 결과를 10초마다 갱신합니다."}><EmployeeStatusPanel agents={dashboard.agents} issues={issues} runs={dashboard.recentRuns} policies={agentPolicies} canManageAgents={capabilities.canManageAgents} canOperate={capabilities.canOperate} onPrompt={setPromptAgent} onPolicy={setPolicyAgent} onWake={refresh} /></Panel>
       <Panel title="최근 Heartbeat" action="실패는 자동으로 기록되며 직원 상태가 error로 바뀝니다."><div className="run-list">{dashboard.recentRuns.map((run) => <article key={run.id}><span className={`dot ${run.status}`} /><div><strong>{run.summary ?? run.errorMessage ?? "실행 중"}</strong><small>{new Date(run.startedAt).toLocaleString("ko-KR")}</small></div></article>)}</div></Panel>
     </section>
     <section className="grid two">
@@ -184,6 +188,7 @@ export function App(): ReactElement {
     {capabilities.canOperate && modal === "goal" && <GoalModal agents={dashboard.agents} onClose={() => setModal(null)} onCreated={refresh} />}
     {capabilities.canOperate && modal === "project" && <ProjectModal goals={goals} onClose={() => setModal(null)} onCreated={refresh} />}
     {capabilities.canOperate && modal === "issue" && <IssueModal goals={goals} projects={projects} agents={executionProfiles} onClose={() => setModal(null)} onCreated={refresh} />}
+    {capabilities.canManageAgents && modal === "hire" && <HireAgentModal templates={agencyTemplates} onClose={() => setModal(null)} onCreated={refresh} />}
     {selectedIssue && <IssueActivityDialog issue={selectedIssue} onClose={() => setSelectedIssue(null)} />}
     {capabilities.canOperate && criteriaIssue && <IssueCriteriaModal issue={criteriaIssue} onClose={() => setCriteriaIssue(null)} onSaved={refresh} />}
     {capabilities.canOperate && contractIssue && <IssueContractModal issue={contractIssue} onClose={() => setContractIssue(null)} onSaved={refresh} />}
@@ -257,6 +262,14 @@ function CommandPanel({ agents, onCreated }: { agents: Agent[]; onCreated: () =>
 
 function EmployeeStatusPanel({ agents, issues, runs, policies, canManageAgents, canOperate, onPrompt, onPolicy, onWake }: { agents: Agent[]; issues: Issue[]; runs: Run[]; policies: AgentPolicy[]; canManageAgents: boolean; canOperate: boolean; onPrompt: (agent: AgentPolicy | null) => void; onPolicy: (agent: AgentPolicy | null) => void; onWake: () => Promise<void> }): ReactElement {
   return <div className="agent-list">{agents.map((agent) => { const policy = policies.find((item) => item.id === agent.id) ?? null; const issue = issues.find((item) => item.assigneeName === agent.name && !["done", "paused", "cancelled"].includes(item.status)); const run = runs.find((item) => item.agentId === agent.id); const state = issue?.status === "blocked" || run?.status === "failed" ? "blocked" : issue?.status === "in_progress" || !run?.finishedAt ? "in_progress" : agent.status; const detail = issue ? `${issue.identifier} · ${issue.title}` : run?.summary ?? run?.errorMessage ?? "배정된 업무가 없습니다."; return <article className="agent employee-status" key={agent.id}><div><div className="employee-heading"><strong>{agent.name}</strong><span className={`badge ${state}`}>{state === "in_progress" ? "진행 중" : state === "blocked" ? "차단됨" : "대기"}</span></div><span>{agent.role}</span><p>{detail}</p>{policy?.activePromptProfileVersion && <small>프롬프트 v{policy.activePromptProfileVersion} · {policy.activePromptProfileDigest?.slice(0, 12)}…</small>}</div><div><small>{run ? `최근 실행: ${new Date(run.startedAt).toLocaleString("ko-KR")}` : agent.lastHeartbeatAt ? `마지막 heartbeat: ${new Date(agent.lastHeartbeatAt).toLocaleString("ko-KR")}` : "아직 실행 전"}</small>{canManageAgents && <><button className="secondary" onClick={() => onPrompt(policy)}>프롬프트</button><button className="secondary" onClick={() => onPolicy(policy)}>정책</button></>}{canOperate && <button className="secondary" onClick={() => void wakeAgent(agent.id, onWake)}>지금 깨우기</button>}</div></article>; })}</div>;
+}
+
+function HireAgentModal({ templates, onClose, onCreated }: { templates: AgencyAgentTemplate[]; onClose: () => void; onCreated: () => Promise<void> }): ReactElement {
+  const [templateSlug, setTemplateSlug] = useState(templates[0]?.slug ?? ""); const [name, setName] = useState(""); const [slugValue, setSlugValue] = useState(""); const [error, setError] = useState<string | null>(null);
+  const selected = templates.find((template) => template.slug === templateSlug);
+  const selectTemplate = (next: string): void => { const template = templates.find((item) => item.slug === next); setTemplateSlug(next); if (template) { setName(template.name); setSlugValue(template.slug.split("/").at(-1)?.replace(/^(engineering|marketing|product|sales|research|design|testing|security)-/, "") ?? ""); } };
+  const hire = async (): Promise<void> => { try { setError(null); await post("/api/agents", { slug: slugValue.trim(), name: name.trim(), templateSlug, runtimeType: "codex_cli", model: "gpt-5.3-codex-spark" }); await onCreated(); onClose(); } catch (reason) { setError(reason instanceof Error ? reason.message : "직원을 고용하지 못했습니다."); } };
+  return <Dialog title="Agency Agents 직원 고용" onClose={onClose}><p>선택한 원본 프롬프트가 이 직원의 활성 v1 프로필로 고정됩니다. 실행 권한은 별도 정책과 Issue 계약이 계속 제한합니다.</p><form onSubmit={(event) => { event.preventDefault(); void hire(); }}><select required value={templateSlug} onChange={(event) => selectTemplate(event.target.value)}>{templates.map((template) => <option key={template.slug} value={template.slug}>{template.division} · {template.name}</option>)}</select>{selected && <small>{selected.description}<br />원본: {selected.sourcePath}</small>}<input required placeholder="직원 표시 이름" value={name} onChange={(event) => setName(event.target.value)} /><input required pattern="[a-z0-9][a-z0-9-]{1,80}" placeholder="직원 slug" value={slugValue} onChange={(event) => setSlugValue(event.target.value)} /><small>기본 Runtime: Codex CLI · gpt-5.3-codex-spark. 고용 뒤 정책에서 변경할 수 있습니다.</small>{error && <p className="error">{error}</p>}<button disabled={!selected}>이 직원 고용</button></form></Dialog>;
 }
 
 function GoalModal({ agents, onClose, onCreated }: { agents: Agent[]; onClose: () => void; onCreated: () => Promise<void> }): ReactElement { const [form, setForm] = useState({ title: "", description: "", criteria: "", ownerAgentId: agents[0]?.id ?? "" }); return <Dialog title="회사 목표" onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); void post("/api/goals", { title: form.title, description: form.description, acceptanceCriteria: form.criteria.split("\n").map((item) => item.trim()).filter(Boolean), ownerAgentId: form.ownerAgentId || null, parentGoalId: null, targetAt: null }).then(onCreated).then(onClose); }}><input required placeholder="달성할 결과" value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} /><textarea required placeholder="왜, 무엇을 검증해야 하는지" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} /><textarea required placeholder="달성 기준 (줄마다 하나)" value={form.criteria} onChange={(event) => setForm({ ...form, criteria: event.target.value })} /><select value={form.ownerAgentId} onChange={(event) => setForm({ ...form, ownerAgentId: event.target.value })}>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select><button>목표 생성</button></form></Dialog>; }

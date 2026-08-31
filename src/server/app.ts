@@ -16,6 +16,7 @@ import { createBoundedRateLimitMiddleware, createCorsAllowlistMiddleware, loadAp
 import { unconfiguredApiRuntimeConfig } from "./runtime-config.js";
 import { promptProfileContentSha256, type PromptProfileStatus } from "../shared/prompt-profile.js";
 import { createCompanyPlan, PlannerUnavailableError, type PlannerAgent } from "./company-planner.js";
+import { listAgencyAgentTemplates, loadAgencyAgentTemplate } from "./agency-agent-library.js";
 
 const taskInput = z.object({
   title: z.string().min(3).max(180),
@@ -40,6 +41,7 @@ const taskStatusInput = z.object({ status: z.enum(["todo", "in_progress", "block
 const decisionInput = z.object({ decisionNote: z.string().min(3).max(2_000) });
 const skillInput = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), title: z.string().min(3).max(180), description: z.string().min(10).max(1_000), contentMarkdown: z.string().min(20).max(50_000), scope: z.enum(["company", "department", "agent", "project"]), scopeRef: z.string().max(100).nullable() });
 const agentPolicyInput = z.object({ runtimeType: z.enum(["deterministic", "openai_responses", "codex_cli", "http"]), model: z.string().max(120).nullable(), wakeIntervalSeconds: z.number().int().min(60).max(86_400), maxRuntimeSeconds: z.number().int().min(30).max(7_200), maxMonthlyCents: z.number().int().min(0), estimatedRunCents: z.number().int().min(0).max(1_000_000), allowedTools: z.array(z.enum(["filesystem", "git", "test", "web"])).max(8), status: z.enum(["active", "paused"]), workspace: z.unknown().nullable().optional() });
+const agentHireInput = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().trim().min(2).max(180), templateSlug: z.string().trim().min(3).max(500), runtimeType: z.enum(["deterministic", "openai_responses", "codex_cli", "http"]).default("codex_cli"), model: z.string().trim().max(120).nullable().default(null) }).strict();
 const promptProfileInput = z.object({
   roleTemplateName: z.string().trim().min(2).max(120),
   roleTemplateMarkdown: z.string().trim().min(10).max(50_000),
@@ -471,6 +473,40 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     requireAnyRole("owner");
     const result = await pool.query("SELECT a.id, a.slug, a.name, a.role, a.runtime_type AS \"runtimeType\", a.model, a.wake_interval_seconds AS \"wakeIntervalSeconds\", a.max_runtime_seconds AS \"maxRuntimeSeconds\", a.max_monthly_cents AS \"maxMonthlyCents\", a.monthly_spend_cents AS \"monthlySpendCents\", a.estimated_run_cents AS \"estimatedRunCents\", a.allowed_tools AS \"allowedTools\", a.workspace_root_key AS \"workspaceRootKey\", a.workspace_relative_path AS \"workspaceRelativePath\", a.status, profile.id AS \"activePromptProfileId\", profile.version AS \"activePromptProfileVersion\", profile.content_sha256 AS \"activePromptProfileDigest\" FROM agents a LEFT JOIN agent_prompt_profiles profile ON profile.id = a.active_prompt_profile_id WHERE a.company_id = $1 ORDER BY a.role", [currentCompanyId()]);
     response.json(result.rows);
+  });
+
+  app.get("/api/agency-agent-templates", async (_request, response) => {
+    requireAnyRole("owner");
+    response.json(await listAgencyAgentTemplates());
+  });
+
+  app.post("/api/agents", async (request, response) => {
+    requireAnyRole("owner");
+    const input = agentHireInput.parse(request.body);
+    const template = await loadAgencyAgentTemplate(input.templateSlug);
+    const created = await withTransaction(pool, async (client) => {
+      const agent = await client.query<{ id: string; slug: string; name: string; role: string }>(
+        `INSERT INTO agents (company_id, slug, name, role, system_prompt, runtime_type, model, allowed_tools, wake_interval_seconds, workspace_root_key, workspace_relative_path)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, '["filesystem"]', 300, 'agents', $2 || '/workspace')
+         RETURNING id, slug, name, role`,
+        [currentCompanyId(), input.slug, input.name, template.name, template.prompt, input.runtimeType, input.model]
+      );
+      const employee = agent.rows[0];
+      if (!employee) throw new Error("고용한 직원을 읽지 못했습니다.");
+      const profileInput = { roleTemplateName: `agency-agents/${template.slug}`, roleTemplateMarkdown: template.prompt, agentOverlayMarkdown: "" };
+      const profile = await client.query<{ id: string; version: number; contentSha256: string }>(
+        `INSERT INTO agent_prompt_profiles (company_id, agent_id, version, status, role_template_name, role_template_markdown, agent_overlay_markdown, content_sha256, approved_at, activated_at)
+         VALUES ($1, $2, 1, 'active', $3, $4, '', $5, now(), now())
+         RETURNING id, version, content_sha256 AS "contentSha256"`,
+        [currentCompanyId(), employee.id, profileInput.roleTemplateName, profileInput.roleTemplateMarkdown, promptProfileContentSha256(profileInput)]
+      );
+      const activeProfile = profile.rows[0];
+      if (!activeProfile) throw new Error("기본 Agency Agents 프롬프트 프로필을 만들지 못했습니다.");
+      await client.query("UPDATE agents SET active_prompt_profile_id = $1 WHERE id = $2 AND company_id = $3", [activeProfile.id, employee.id, currentCompanyId()]);
+      await audit(client, "human", null, "agent.hired.from_agency_template", { agentId: employee.id, templateSlug: template.slug, sourcePath: template.sourcePath, promptProfileVersion: activeProfile.version, contentSha256: activeProfile.contentSha256 });
+      return { ...employee, templateSlug: template.slug, promptProfileVersion: activeProfile.version };
+    });
+    response.status(201).json(created);
   });
 
   app.get("/api/agents/execution-profiles", async (_request, response) => {
