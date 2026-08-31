@@ -40,7 +40,7 @@ const wikiInput = z.object({
 const taskStatusInput = z.object({ status: z.enum(["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed"]), nextAction: z.string().min(3).max(1_000) });
 const decisionInput = z.object({ decisionNote: z.string().min(3).max(2_000) });
 const skillInput = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), title: z.string().min(3).max(180), description: z.string().min(10).max(1_000), contentMarkdown: z.string().min(20).max(50_000), scope: z.enum(["company", "department", "agent", "project"]), scopeRef: z.string().max(100).nullable() });
-const agentPolicyInput = z.object({ runtimeType: z.enum(["deterministic", "openai_responses", "codex_cli", "http"]), model: z.string().max(120).nullable(), wakeIntervalSeconds: z.number().int().min(60).max(86_400), maxRuntimeSeconds: z.number().int().min(30).max(7_200), maxMonthlyCents: z.number().int().min(0), estimatedRunCents: z.number().int().min(0).max(1_000_000), allowedTools: z.array(z.enum(["filesystem", "git", "test", "web"])).max(8), status: z.enum(["active", "paused"]), workspace: z.unknown().nullable().optional() });
+const agentPolicyInput = z.object({ runtimeType: z.enum(["deterministic", "openai_responses", "codex_cli", "http"]), model: z.string().max(120).nullable(), heartbeatMode: z.enum(["task_assigned", "executive"]), wakeIntervalSeconds: z.number().int().min(60).max(86_400), maxRuntimeSeconds: z.number().int().min(30).max(7_200), maxMonthlyCents: z.number().int().min(0), estimatedRunCents: z.number().int().min(0).max(1_000_000), allowedTools: z.array(z.enum(["filesystem", "git", "test", "web"])).max(8), status: z.enum(["active", "paused"]), workspace: z.unknown().nullable().optional() });
 const agentHireInput = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().trim().min(2).max(180), templateSlug: z.string().trim().min(3).max(500), runtimeType: z.enum(["deterministic", "openai_responses", "codex_cli", "http"]).default("codex_cli"), model: z.string().trim().max(120).nullable().default(null) }).strict();
 const collaborationHandoffInput = z.object({ issueId: z.string().uuid(), fromAgentId: z.string().uuid(), toAgentId: z.string().uuid(), kind: z.enum(["review", "reuse", "consultation"]), message: z.string().trim().min(3).max(2_000) }).strict();
 const collaborationHandoffStatusInput = z.object({ status: z.enum(["accepted", "completed", "cancelled"]) }).strict();
@@ -159,7 +159,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
   app.get("/api/dashboard", async (_request, response) => {
     const [company, agents, tasks, proposals, runs] = await Promise.all([
       pool.query("SELECT id, name, mission FROM companies WHERE id = $1", [currentCompanyId()]),
-      pool.query("SELECT id, slug, name, role, status, wake_interval_seconds AS \"wakeIntervalSeconds\", last_heartbeat_at AS \"lastHeartbeatAt\" FROM agents WHERE company_id = $1 ORDER BY role", [currentCompanyId()]),
+      pool.query("SELECT id, slug, name, role, status, heartbeat_mode AS \"heartbeatMode\", wake_interval_seconds AS \"wakeIntervalSeconds\", last_heartbeat_at AS \"lastHeartbeatAt\" FROM agents WHERE company_id = $1 ORDER BY heartbeat_mode DESC, role", [currentCompanyId()]),
       pool.query("SELECT status, count(*)::int AS count FROM tasks WHERE company_id = $1 GROUP BY status", [currentCompanyId()]),
       pool.query("SELECT count(*)::int AS count FROM memory_proposals WHERE company_id = $1 AND status = 'pending'", [currentCompanyId()]),
       pool.query("SELECT id, agent_id AS \"agentId\", status, summary, error_message AS \"errorMessage\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM heartbeat_runs WHERE company_id = $1 ORDER BY started_at DESC LIMIT 12", [currentCompanyId()])
@@ -473,7 +473,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
 
   app.get("/api/agents", async (_request, response) => {
     requireAnyRole("owner");
-    const result = await pool.query("SELECT a.id, a.slug, a.name, a.role, a.runtime_type AS \"runtimeType\", a.model, a.wake_interval_seconds AS \"wakeIntervalSeconds\", a.max_runtime_seconds AS \"maxRuntimeSeconds\", a.max_monthly_cents AS \"maxMonthlyCents\", a.monthly_spend_cents AS \"monthlySpendCents\", a.estimated_run_cents AS \"estimatedRunCents\", a.allowed_tools AS \"allowedTools\", a.workspace_root_key AS \"workspaceRootKey\", a.workspace_relative_path AS \"workspaceRelativePath\", a.status, profile.id AS \"activePromptProfileId\", profile.version AS \"activePromptProfileVersion\", profile.content_sha256 AS \"activePromptProfileDigest\" FROM agents a LEFT JOIN agent_prompt_profiles profile ON profile.id = a.active_prompt_profile_id WHERE a.company_id = $1 ORDER BY a.role", [currentCompanyId()]);
+    const result = await pool.query("SELECT a.id, a.slug, a.name, a.role, a.runtime_type AS \"runtimeType\", a.model, a.heartbeat_mode AS \"heartbeatMode\", a.wake_interval_seconds AS \"wakeIntervalSeconds\", a.max_runtime_seconds AS \"maxRuntimeSeconds\", a.max_monthly_cents AS \"maxMonthlyCents\", a.monthly_spend_cents AS \"monthlySpendCents\", a.estimated_run_cents AS \"estimatedRunCents\", a.allowed_tools AS \"allowedTools\", a.workspace_root_key AS \"workspaceRootKey\", a.workspace_relative_path AS \"workspaceRelativePath\", a.status, profile.id AS \"activePromptProfileId\", profile.version AS \"activePromptProfileVersion\", profile.content_sha256 AS \"activePromptProfileDigest\" FROM agents a LEFT JOIN agent_prompt_profiles profile ON profile.id = a.active_prompt_profile_id WHERE a.company_id = $1 ORDER BY a.heartbeat_mode DESC, a.role", [currentCompanyId()]);
     response.json(result.rows);
   });
 
@@ -608,28 +608,40 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
         : configuredWorkspaceReference(input.workspace);
     const workspaceChanged = workspace !== undefined;
     const result = await withTransaction(pool, async (client) => {
+      if (input.heartbeatMode === "executive" && input.status !== "active") {
+        throw new BadRequestError("전체총괄은 active 상태여야 합니다.");
+      }
+      if (input.heartbeatMode === "executive") {
+        const existing = await client.query<{ id: string }>("SELECT id FROM agents WHERE company_id = $1 AND heartbeat_mode = 'executive' AND id <> $2 FOR UPDATE", [currentCompanyId(), request.params.id]);
+        if (existing.rowCount) throw new BadRequestError("회사 전체총괄은 한 명만 지정할 수 있습니다.");
+      } else {
+        const existing = await client.query<{ id: string }>("SELECT id FROM agents WHERE company_id = $1 AND heartbeat_mode = 'executive' AND id <> $2 FOR UPDATE", [currentCompanyId(), request.params.id]);
+        if (!existing.rowCount) throw new BadRequestError("전체총괄을 먼저 다른 직원에게 지정해야 합니다.");
+      }
       const updated = await client.query(
         `UPDATE agents
          SET runtime_type = $1,
              model = $2,
-             wake_interval_seconds = $3,
-             max_runtime_seconds = $4,
-             max_monthly_cents = $5,
-             estimated_run_cents = $6,
-             allowed_tools = $7,
-             status = $8,
-             workspace_path = CASE WHEN $9 THEN NULL ELSE workspace_path END,
-             workspace_root_key = CASE WHEN $9 THEN $10 ELSE workspace_root_key END,
-             workspace_relative_path = CASE WHEN $9 THEN $11 ELSE workspace_relative_path END
-         WHERE id = $12 AND company_id = $13
-         RETURNING id, runtime_type AS "runtimeType", model, status,
+             heartbeat_mode = $3,
+             wake_interval_seconds = $4,
+             max_runtime_seconds = $5,
+             max_monthly_cents = $6,
+             estimated_run_cents = $7,
+             allowed_tools = $8,
+             status = $9,
+             workspace_path = CASE WHEN $10 THEN NULL ELSE workspace_path END,
+             workspace_root_key = CASE WHEN $10 THEN $11 ELSE workspace_root_key END,
+             workspace_relative_path = CASE WHEN $10 THEN $12 ELSE workspace_relative_path END
+         WHERE id = $13 AND company_id = $14
+         RETURNING id, runtime_type AS "runtimeType", model, heartbeat_mode AS "heartbeatMode", status,
                    workspace_root_key AS "workspaceRootKey", workspace_relative_path AS "workspaceRelativePath"`,
-        [input.runtimeType, input.model, input.wakeIntervalSeconds, input.maxRuntimeSeconds, input.maxMonthlyCents, input.estimatedRunCents, JSON.stringify(input.allowedTools), input.status, workspaceChanged, workspace?.rootKey ?? null, workspace?.relativePath ?? null, request.params.id, currentCompanyId()]
+        [input.runtimeType, input.model, input.heartbeatMode, input.wakeIntervalSeconds, input.maxRuntimeSeconds, input.maxMonthlyCents, input.estimatedRunCents, JSON.stringify(input.allowedTools), input.status, workspaceChanged, workspace?.rootKey ?? null, workspace?.relativePath ?? null, request.params.id, currentCompanyId()]
       );
       if (updated.rowCount) {
         await audit(client, "human", null, "agent.policy.updated", {
           agentId: request.params.id,
           runtimeType: input.runtimeType,
+          heartbeatMode: input.heartbeatMode,
           allowedTools: input.allowedTools,
           workspaceChanged,
           workspace: workspaceChanged ? workspace ?? null : "unchanged"
@@ -641,16 +653,6 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     response.json(result.rows[0]);
   });
 
-  app.post("/api/agents/:id/wake", async (request, response) => {
-    requireAnyRole("owner", "operator");
-    const result = await withTransaction(pool, async (client) => {
-      const updated = await client.query("UPDATE agents SET last_heartbeat_at = NULL, status = 'active' WHERE id = $1 AND company_id = $2 RETURNING id, name", [request.params.id, currentCompanyId()]);
-      if (updated.rowCount) await audit(client, "human", null, "agent.wake.requested", { agentId: request.params.id });
-      return updated;
-    });
-    if (!result.rowCount) return response.status(404).json({ error: "직원을 찾을 수 없습니다." });
-    response.status(202).json(result.rows[0]);
-  });
 
   app.get("/api/tasks", async (request, response) => {
     const status = typeof request.query.status === "string" ? request.query.status : undefined;

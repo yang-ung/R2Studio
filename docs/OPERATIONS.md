@@ -371,7 +371,7 @@ docker compose exec -T postgres pg_dump -U postgres -d r2studio -Fc > r2studio.d
 ### 실행이 시작되지 않음
 
 - Agent가 `active`인지 확인한다.
-- wake interval과 `last_heartbeat_at`을 확인한다.
+- 일반 직원은 wake interval을 사용하지 않는다. 배정된 runnable Issue(Reviewer는 미검증 `in_review` Issue)가 있는지 확인한다. 회사 전체총괄 한 명만 wake interval과 `last_heartbeat_at`을 사용한다.
 - 담당 Issue가 `todo|in_progress`이고 dependency가 해제되었는지 확인한다. `blocked` Issue는 운영자가 재개 전이를 결정해야 한다.
 - execution lock의 만료 시각을 확인한다.
 - 유효 실행 workspace(Project logical workspace가 있으면 그것, 없으면 Issue 담당 Agent workspace 또는 `agents/<slug>/workspace`)가 `{ rootKey, relativePath }` 형식을 지키고 raw legacy `workspace_path`가 아닌지 확인한다. 실제 directory·`realpath` containment·stage/source freshness는 Worker가 아니라 trusted runner batch가 fail-closed로 판정한다.

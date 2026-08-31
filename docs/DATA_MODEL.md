@@ -150,6 +150,8 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 
 `026_agent_collaboration_handoffs.sql`은 Issue와 두 Agent를 같은 company 복합 FK로 결속한 협업 요청을 추가한다. API runtime만 상태를 만들거나 전이하고 Worker는 pending/accepted 요청을 prompt context로 읽기만 한다. 새 table은 별도 RLS policy와 API/Worker 최소 SELECT grant를 가진다.
 
+`027_agent_heartbeat_policy.sql`은 `agents.heartbeat_mode`를 `task_assigned | executive`으로 추가한다. 회사별 partial unique index가 `executive`를 최대 한 명으로 제한한다. `task_assigned` 직원은 배정된 runnable Issue·legacy Task 또는 Reviewer의 미검증 `in_review` Issue가 있을 때만 scheduler 후보가 되고, 빈 idle heartbeat를 남기지 않는다. `executive` 한 명만 `wake_interval_seconds`에 따라 전체 점검을 실행한다.
+
 ## 알려진 데이터 위험
 
 - `022_worker_failure_metadata.sql`은 `heartbeat_runs`, `task_checkpoints`, `issue_checkpoints`에 nullable `error_class`와 64자리 SHA-256 `error_fingerprint`를 additive하게 추가한다. 실패 기록 경로는 redaction 뒤 오류 class·source·UUID/SHA/numeric value를 정규화한 message digest를 같은 transaction으로 저장한다. 기존 실패 행은 무리한 backfill 없이 `NULL`로 남는다. fingerprint는 동일한 구조의 실패를 묶는 관측 key일 뿐 자동 재개·backoff·stale lease 회수를 수행하지 않는다.

@@ -40,6 +40,7 @@ const issueSelectColumns = `i.id, i.title, i.description, i.status::text AS stat
   owner.slug AS "assigneeSlug", owner.workspace_path AS "assigneeWorkspacePath", owner.workspace_root_key AS "assigneeWorkspaceRootKey", owner.workspace_relative_path AS "assigneeWorkspaceRelativePath"`;
 
 interface AgentRow extends RuntimeAgent {
+  heartbeatMode: "task_assigned" | "executive";
   promptProfileId: string;
   promptProfileVersion: number;
   promptProfileSha256: string;
@@ -191,7 +192,7 @@ export class CompanyWorker {
   private async tickForCompany(): Promise<number> {
     await this.recoverStaleHeartbeatRuns();
     const due = await this.pool.query<AgentRow>(
-      `SELECT a.id, a.slug, a.name, a.role, profile.id AS "promptProfileId", profile.version AS "promptProfileVersion", profile.content_sha256 AS "promptProfileSha256", profile.role_template_name AS "roleTemplateName", profile.role_template_markdown AS "roleTemplateMarkdown", profile.agent_overlay_markdown AS "agentOverlayMarkdown", a.allowed_actions, a.runtime_type AS "runtimeType", a.model,
+      `SELECT a.id, a.slug, a.name, a.role, a.heartbeat_mode AS "heartbeatMode", profile.id AS "promptProfileId", profile.version AS "promptProfileVersion", profile.content_sha256 AS "promptProfileSha256", profile.role_template_name AS "roleTemplateName", profile.role_template_markdown AS "roleTemplateMarkdown", profile.agent_overlay_markdown AS "agentOverlayMarkdown", a.allowed_actions, a.runtime_type AS "runtimeType", a.model,
               a.workspace_path AS "workspacePath", a.workspace_root_key AS "workspaceRootKey", a.workspace_relative_path AS "workspaceRelativePath", a.codex_home_path AS "codexHomePath", a.max_runtime_seconds AS "maxRuntimeSeconds",
               a.max_monthly_cents AS "maxMonthlyCents", a.monthly_spend_cents AS "monthlySpendCents",
               a.estimated_run_cents AS "estimatedRunCents", a.allowed_tools AS "allowedTools",
@@ -200,8 +201,41 @@ export class CompanyWorker {
        LEFT JOIN departments d ON d.id = a.department_id
        JOIN agent_prompt_profiles profile ON profile.id = a.active_prompt_profile_id AND profile.status = 'active'
        WHERE a.company_id = $1 AND a.status = 'active'
-         AND (a.last_heartbeat_at IS NULL OR a.last_heartbeat_at + a.wake_interval_seconds * interval '1 second' <= now())
-       ORDER BY a.last_heartbeat_at NULLS FIRST`,
+         AND (
+           (a.heartbeat_mode = 'executive'
+             AND (a.last_heartbeat_at IS NULL OR a.last_heartbeat_at + a.wake_interval_seconds * interval '1 second' <= now()))
+           OR
+           (a.heartbeat_mode = 'task_assigned' AND (
+             EXISTS (
+               SELECT 1 FROM issues i
+               WHERE i.company_id = a.company_id AND i.assignee_agent_id = a.id
+                 AND i.status IN ('todo', 'in_progress')
+                 AND (i.execution_lock_id IS NULL OR i.execution_lock_expires_at <= now())
+                 AND NOT EXISTS (
+                   SELECT 1 FROM issue_dependencies dependency
+                   JOIN issues blocker ON blocker.id = dependency.blocker_issue_id
+                   WHERE dependency.issue_id = i.id AND blocker.status <> 'done'
+                 )
+             )
+             OR EXISTS (
+               SELECT 1 FROM tasks t
+               WHERE t.company_id = a.company_id AND t.owner_agent_id = a.id
+                 AND t.status IN ('todo', 'in_progress')
+             )
+             OR (a.role = 'Reviewer' AND EXISTS (
+               SELECT 1 FROM issues i
+               WHERE i.company_id = a.company_id AND i.status = 'in_review'
+                 AND (i.execution_lock_id IS NULL OR i.execution_lock_expires_at <= now())
+                 AND NOT EXISTS (
+                   SELECT 1 FROM issue_verification_runs verification
+                   WHERE verification.issue_id = i.id AND verification.source = 'reviewer'
+                     AND verification.criteria_revision = i.criteria_revision
+                     AND verification.issue_status_version = i.status_version
+                 )
+             ))
+           ))
+         )
+       ORDER BY CASE WHEN a.heartbeat_mode = 'task_assigned' THEN 0 ELSE 1 END, a.last_heartbeat_at NULLS FIRST`,
       [COMPANY_ID]
     );
     for (const agent of due.rows) {
@@ -281,7 +315,7 @@ export class CompanyWorker {
       await this.executeTask(agent, task);
       return;
     }
-    await this.recordIdleHeartbeat(agent);
+    if (agent.heartbeatMode === "executive") await this.recordIdleHeartbeat(agent);
   }
 
   private async recordIdleHeartbeat(agent: AgentRow): Promise<void> {
