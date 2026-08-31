@@ -90,14 +90,16 @@ test("웹은 검토 진입 증거 정책을 계약으로 표시하고 새 조사
   assert.match(app, /변경 증거 비필수/);
   assert.match(app, /레거시 계약 · 후보 요구 미기록/);
   assert.match(app, /function JiraIssueDetail/);
-  assert.match(app, /실행 및 검증 기술 기록/);
+  assert.match(app, /실행 및 검증 기록/);
   assert.match(app, /verificationTargetLabel\(run\.verificationTargetKind\)/);
 });
 
-test("업무 상세는 Jira식 속성과 활동을 분리하고 사람 댓글을 남긴다", async () => {
+test("업무 상세는 Shadcn식 탭으로 속성·활동·기술 기록을 분리하고 사람 댓글을 남긴다", async () => {
   const app = await readFile(appPath, "utf8");
 
-  assert.match(app, /업무 속성/);
+  assert.match(app, /setTab\("overview"\)/);
+  assert.match(app, /setTab\("activity"\)/);
+  assert.match(app, /setTab\("technical"\)/);
   assert.match(app, /담당자/);
   assert.match(app, /최근 직원 보고/);
   assert.match(app, /운영자 댓글/);

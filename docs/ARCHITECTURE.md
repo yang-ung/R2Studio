@@ -66,6 +66,8 @@ Web 대시보드는 운영 데이터를 읽는 데 집중한 compact shadcn-styl
 
 ## 업무 실행 흐름
 
+Web 업무 상세는 Shadcn식 `개요`·`활동`·`실행 기록` 탭으로 업무 내용과 최신 판단, 운영자 댓글·직원 보고, 기술 기록을 분리한다. 상단에는 Issue 식별자·상태·담당자·우선순위·차단 수만 고정해 보여주며, 원문 실행 기록은 기본 개요에 중복하지 않는다.
+
 1. Worker가 `active`이고 wake interval이 지난 직원을 조회한다.
 2. Builder 또는 Reviewer는 후보 Issue를 transaction 안에서 `FOR UPDATE SKIP LOCKED`로 선택한다. Builder는 `todo`·`in_progress`, Reviewer는 아직 현재 revision evidence가 없는 `in_review` Issue만 고른다.
 3. 현재 실행 계약 revision과 SHA-256 snapshot을 읽고 checkout preflight를 수행한다. Builder는 계약 누락·무결성 실패, `candidate_required`에 필요한 trusted receipt provider 부재, Agent 도구 불일치, 고위험, `web` 도구, 외부 action 예산, Issue 반복·실패·예약 비용 상한, Agent 월 예산 부족, Codex 또는 등록 criterion이 있을 때 runner URL/token·인증된 `/v1/health`의 `ready`/`codex`·`verification_batch` capability를 Runtime 전에 확인한다. candidate provider 부재는 `candidate_receipt_provider_unavailable`으로, 나머지 하나라도 맞지 않으면 heartbeat run·lease·비용 예약 없이 `blocked` checkpoint/activity를 남긴다. Reviewer도 `verification_batch` capability를 verifier 시작 전에 확인한다.
