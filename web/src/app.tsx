@@ -235,14 +235,14 @@ function IssueActivityDialog({ issue, onClose }: { issue: Issue; onClose: () => 
     <Dialog title={`${issue.identifier} · 직원 실행 대화`} onClose={onClose}>
       {error && <p className="error">{error}</p>}
       {!activity && !error && <p className="empty">실행 기록을 불러오는 중…</p>}
-      {activity && <div className="run-list">
-        <h3>실행 계약 이력</h3>
+      {activity && <div className="run-list activity-dialog">
+        <h3 className="activity-section-title">실행 계약</h3>
         {activity.executionContracts.map((contract) => <article key={contract.executionContractRevision}>
           <strong>r{contract.executionContractRevision} · {deliveryModeLabel(contract.deliveryMode)}</strong>
           <small>{contract.riskClass} · sha256 {contract.executionContractDigest.slice(0, 12)}…</small>
         </article>)}
         {activity.executionContracts.length === 0 && <p className="empty">저장된 실행 계약이 없습니다.</p>}
-        <h3>직원 응답</h3>
+        <h3 className="activity-section-title">직원 결과</h3>
         {activity.runs.map((run) => <article key={run.id}>
           <strong>{run.status}</strong>
           <small>{new Date(run.startedAt).toLocaleString("ko-KR")}</small>
@@ -250,7 +250,7 @@ function IssueActivityDialog({ issue, onClose }: { issue: Issue; onClose: () => 
           <p>{run.summary ?? run.errorMessage ?? "응답 대기 중"}</p>
         </article>)}
         {activity.runs.length === 0 && <p className="empty">아직 실행된 대화가 없습니다.</p>}
-        <h3>독립 verifier</h3>
+        <h3 className="activity-section-title">검증 상태</h3>
         {activity.verificationRuns.map((run) => {
           const contract = activity.executionContracts.find((item) => item.executionContractRevision === run.executionContractRevision);
           return <article key={run.id}>
@@ -261,7 +261,7 @@ function IssueActivityDialog({ issue, onClose }: { issue: Issue; onClose: () => 
           </article>;
         })}
         {activity.verificationRuns.length === 0 && <p className="empty">등록 verifier 실행 기록이 없습니다.</p>}
-        <h3>누적 체크포인트</h3>
+        <h3 className="activity-section-title">결과와 다음 판단</h3>
         {activity.checkpoints.map((checkpoint) => <article key={checkpoint.id}>
           <p>{checkpoint.summary}</p>
           <small>다음: {checkpoint.nextAction}</small>
