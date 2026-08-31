@@ -83,7 +83,7 @@ Web 대시보드는 운영 데이터를 읽는 데 집중한 light shadcn-style 
 13. `in_review` Issue는 Reviewer Worker가 pin된 Builder exact target·local verifier image ID·logical workspace·generation에서 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 verifier를 별도 heartbeat에서 재실행한다. Reviewer batch는 Builder의 target/image, generation·workspace fingerprint 및 control profile 네 필드가 정확히 같고 자신의 baseline receipt도 그 target/generation/fingerprint에 결속돼야 하며, raw source의 현재 상태는 Reviewer 판정에 사용하지 않는다. target/image/candidate provenance가 없는 legacy·partial `in_review` Issue는 fail-closed로 `blocked`다. PASS 뒤 같은 회사의 인증된 `owner` 또는 `reviewer` review action이 `done`을 확정한다.
 14. Agent lease를 해제하고 다음 scheduler tick을 기다린다.
 
-할당 업무가 없는 직원은 `last_heartbeat_at`만 갱신하며 LLM 호출과 heartbeat run을 만들지 않는다.
+일반 직원은 배정된 runnable Issue·Task 또는 Reviewer 검토 대상이 없으면 scheduler 후보가 되지 않는다. 회사 전체총괄 한 명만 주기 점검에서 유휴 상태를 기록할 수 있다.
 
 ## 상태 전이와 Gate
 
@@ -111,9 +111,9 @@ Web 대시보드는 운영 데이터를 읽는 데 집중한 light shadcn-style 
 1. 작업 기억: Issue/Task 상태, 다음 행동, checkpoint
 2. 실행 기억: heartbeat run과 activity/audit event
 3. 후보 지식: 근거·재사용 조건·신뢰도를 가진 memory proposal
-4. 장기 지식: 사람 승인 후 Wiki로 승격된 문서
+4. 장기 지식: 사람 승인 후 공용 Wiki 또는 해당 Agent의 개인 Wiki로 승격된 문서
 
-Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범위와 현재 업무 관련성을 함께 적용한다. 만료 문서는 Runtime 컨텍스트에서 제외한다.
+Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범위와 현재 업무 관련성을 함께 적용한다. Runtime은 공용 Wiki와 자신의 Agent scope Wiki만 읽고, 다른 직원의 개인 Wiki는 포함하지 않는다. 만료 문서는 Runtime 컨텍스트에서 제외한다.
 
 ## Runtime 경계
 

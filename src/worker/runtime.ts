@@ -13,7 +13,7 @@ export const runtimeResultSchema = z.object({
   summary: z.string().min(1).max(10_000),
   taskPatch: z.object({ status: z.enum(["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed"]).optional(), nextAction: z.string().min(3).max(1_000).optional() }).optional(),
   checkpoint: z.object({ artifacts: z.array(z.string().min(1).max(500).refine(isSafeCheckpointArtifactReference, "checkpoint artifact는 안전한 workspace 상대 경로 또는 query 없는 HTTPS URL이어야 합니다.")).max(30).default([]), verification: z.array(z.string().min(1).max(1_000)).max(30).default([]), blockers: z.array(z.string().min(1).max(1_000)).max(20).default([]), nextAction: z.string().min(3).max(1_000) }).optional(),
-  memoryCandidates: z.array(z.object({ title: z.string().min(3).max(180), claim: z.string().min(10).max(5_000), evidence: z.string().min(5).max(5_000), reuseWhen: z.string().min(5).max(2_000), confidence: z.number().min(0).max(1) })).max(8).optional()
+  memoryCandidates: z.array(z.object({ title: z.string().min(3).max(180), claim: z.string().min(10).max(5_000), evidence: z.string().min(5).max(5_000), reuseWhen: z.string().min(5).max(2_000), confidence: z.number().min(0).max(1), visibility: z.enum(["personal", "shared"]).default("personal") })).max(8).optional()
 });
 export type RuntimeResult = z.infer<typeof runtimeResultSchema>;
 export interface RuntimeAgent { id: string; slug: string; name: string; role: string; runtimeType: "deterministic" | "openai_responses" | "codex_cli" | "http"; model: string | null; workspacePath: string | null; workspaceRootKey?: string | null; workspaceRelativePath?: string | null; codexHomePath: string | null; maxRuntimeSeconds: number; maxMonthlyCents: number; monthlySpendCents: number; estimatedRunCents: number; allowedTools: string[]; }
@@ -403,7 +403,7 @@ function toJsonSchema(): object {
       summary: text,
       taskPatch: { type: "object", additionalProperties: false, required: ["status", "nextAction"], properties: { status: { type: "string", enum: ["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed"] }, nextAction: text } },
       checkpoint: { type: "object", additionalProperties: false, required: ["artifacts", "verification", "blockers", "nextAction"], properties: { artifacts: textList, verification: textList, blockers: textList, nextAction: text } },
-      memoryCandidates: { type: "array", items: { type: "object", additionalProperties: false, required: ["title", "claim", "evidence", "reuseWhen", "confidence"], properties: { title: text, claim: text, evidence: text, reuseWhen: text, confidence: { type: "number" } } } }
+      memoryCandidates: { type: "array", items: { type: "object", additionalProperties: false, required: ["title", "claim", "evidence", "reuseWhen", "confidence", "visibility"], properties: { title: text, claim: text, evidence: text, reuseWhen: text, confidence: { type: "number" }, visibility: { type: "string", enum: ["personal", "shared"] } } } }
     }
   };
 }

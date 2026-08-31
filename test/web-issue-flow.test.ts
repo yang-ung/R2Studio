@@ -7,7 +7,8 @@ const appPath = new URL("../web/src/app.tsx", import.meta.url);
 test("웹의 신규 업무 경로는 Issue만 생성하고 legacy Task 생성 호출을 두지 않는다", async () => {
   const app = await readFile(appPath, "utf8");
 
-  assert.match(app, /title="실행 업무 \(Issue\)"/);
+  assert.match(app, /title="업무 보드"/);
+  assert.match(app, /function IssueBoard/);
   assert.match(app, /setModal\("issue"\)}>업무 추가<\/button>/);
   assert.doesNotMatch(app, /setModal\("task"\)/);
   assert.doesNotMatch(app, /post\("\/api\/tasks"/);

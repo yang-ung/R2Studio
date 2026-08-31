@@ -728,7 +728,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
 
   app.get("/api/memory-proposals", async (_request, response) => {
     const result = await pool.query(
-      `SELECT m.id, m.title, m.claim, m.evidence, m.reuse_when AS "reuseWhen", m.confidence::float AS confidence, m.status, m.created_at AS "createdAt", a.name AS "agentName", t.title AS "taskTitle"
+      `SELECT m.id, m.title, m.claim, m.evidence, m.reuse_when AS "reuseWhen", m.confidence::float AS confidence, m.visibility, m.status, m.created_at AS "createdAt", a.name AS "agentName", a.slug AS "agentSlug", t.title AS "taskTitle"
        FROM memory_proposals m JOIN agents a ON a.id = m.source_agent_id LEFT JOIN tasks t ON t.id = m.task_id
        WHERE m.company_id = $1 ORDER BY CASE m.status WHEN 'pending' THEN 0 ELSE 1 END, m.created_at DESC`, [currentCompanyId()]
     );
@@ -823,11 +823,15 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
       const proposal = await client.query("UPDATE memory_proposals SET status = 'approved', decision_note = $1, decided_at = now() WHERE id = $2 AND company_id = $3 AND status = 'pending' RETURNING *", [input.decisionNote, request.params.id, currentCompanyId()]);
       const item = proposal.rows[0];
       if (!item) return undefined;
-      const path = `company/knowledge/${slug(item.title)}-${item.id.slice(0, 8)}`;
+      const agent = await client.query<{ slug: string }>("SELECT slug FROM agents WHERE id = $1 AND company_id = $2", [item.source_agent_id, currentCompanyId()]);
+      const sourceSlug = agent.rows[0]?.slug;
+      if (!sourceSlug) throw new Error("기억을 만든 직원을 찾을 수 없습니다.");
+      const isPersonal = item.visibility === "personal";
+      const path = isPersonal ? `agents/${sourceSlug}/memory/${slug(item.title)}-${item.id.slice(0, 8)}` : `company/knowledge/${slug(item.title)}-${item.id.slice(0, 8)}`;
       await client.query(
-        `INSERT INTO wiki_pages (company_id, path, title, body_markdown, category, source, source_agent_id)
-         VALUES ($1, $2, $3, $4, 'knowledge', 'approved_agent', $5)`,
-        [currentCompanyId(), path, item.title, renderKnowledge(item), item.source_agent_id]
+        `INSERT INTO wiki_pages (company_id, path, title, body_markdown, category, scope, scope_ref, source, source_agent_id)
+         VALUES ($1, $2, $3, $4, 'knowledge', $5, $6, 'approved_agent', $7)`,
+        [currentCompanyId(), path, item.title, renderKnowledge(item), isPersonal ? "agent" : "company", isPersonal ? sourceSlug : null, item.source_agent_id]
       );
       await audit(client, "human", null, "memory.approved", { proposalId: item.id, path });
       return { id: item.id, path };

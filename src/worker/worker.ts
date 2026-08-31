@@ -1076,10 +1076,10 @@ export class CompanyWorker {
     return { runtime: this.fallbackRuntime ?? selectRuntime(executionAgent, this.runnerClient), prompt, wiki: selectedWiki, skills: skills.rows };
   }
 
-  private async persistMemoryCandidates(client: pg.PoolClient, agentId: string, taskId: string | null, candidates: readonly { title: string; claim: string; evidence: string; reuseWhen: string; confidence: number }[] | undefined): Promise<void> {
+  private async persistMemoryCandidates(client: pg.PoolClient, agentId: string, taskId: string | null, candidates: readonly { title: string; claim: string; evidence: string; reuseWhen: string; confidence: number; visibility: "personal" | "shared" }[] | undefined): Promise<void> {
     for (const memory of candidates ?? []) {
       if (memory.confidence < 0.8) continue;
-      await client.query("INSERT INTO memory_proposals (company_id, source_agent_id, task_id, title, claim, evidence, reuse_when, confidence) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [COMPANY_ID, agentId, taskId, redactText(memory.title), redactText(memory.claim), redactText(memory.evidence), redactText(memory.reuseWhen), memory.confidence]);
+      await client.query("INSERT INTO memory_proposals (company_id, source_agent_id, task_id, title, claim, evidence, reuse_when, confidence, visibility) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)", [COMPANY_ID, agentId, taskId, redactText(memory.title), redactText(memory.claim), redactText(memory.evidence), redactText(memory.reuseWhen), memory.confidence, memory.visibility]);
     }
   }
 

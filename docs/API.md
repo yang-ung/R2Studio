@@ -16,6 +16,8 @@ token 원문은 DB에 저장하지 않고 SHA-256 hash만 저장한다. API 시�
 
 `owner`는 모든 endpoint를 수행할 수 있다. `operator`는 Goal/Project/Issue/Task 변경과 Skill 제안을 수행하고, `reviewer`는 Issue review, `approver`는 Wiki·memory·Skill·Legacy Approval 결정을 수행한다. `viewer`는 역할 제한이 없는 조회만 수행한다. 모든 resource query는 선택된 company ID로 application-level filter를 적용하고, request transaction의 DB context와 `r2studio_api` tenant RLS가 같은 company row만 허용한다. API runtime role은 auth table을 직접 읽거나 쓰지 않는다. DB credential 탈취 시 임의 context 설정을 막는 user-to-DB identity는 아직 없다.
 
+`GET /memory-proposals`는 후보의 `visibility: "personal" | "shared"`와 생성 Agent 정보를 반환한다. 승인 endpoint는 `personal` 후보를 해당 Agent의 개인 Wiki(`scope: "agent"`, `scopeRef: agent slug`)로, `shared` 후보를 공용 Wiki로 승격한다. Wiki 생성 시 `scope: "agent"`와 해당 직원 slug를 `scopeRef`로 지정하면 그 직원 Runtime에만 문서가 주입된다.
+
 대시보드는 `GET /session`의 서버 확정 역할을 먼저 읽고, owner 전용 `/agents`와 owner·approver 전용 `/approvals` 요청 및 조작 버튼을 해당 역할에서만 사용한다. 클라이언트의 이 분기는 UX를 위한 것이며, 권한의 최종 경계는 각 API endpoint의 서버 검사다.
 
 Bearer 누락·형식 오류·무효 token은 `401`, 비활성 principal/membership 또는 역할 거부는 `403`, 비허용 browser origin은 `403` (`CORS_ORIGIN_DENIED`), 복수 membership에서 회사 header를 생략하거나 잘못된 header 형식은 `400`이다. JSON 256 KiB 초과는 `413` (`REQUEST_BODY_TOO_LARGE`), socket peer 요청 한도 초과는 `429` (`RATE_LIMITED`, `Retry-After` 포함), Zod 입력 검증 실패는 `400`, 존재하지 않는 자원은 `404`, 상태 불변조건 위반은 `409`, 예상하지 못한 오류는 `500`을 반환한다. 오류 응답의 기본 형태는 다음과 같다.

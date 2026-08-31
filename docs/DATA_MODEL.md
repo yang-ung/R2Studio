@@ -51,8 +51,8 @@ Company
 | `issue_checkpoints` | 반복 간 구조화 상태 | summary, artifacts, verification 관찰 메모, blockers, next action; 자동 완료 근거는 아님 |
 | `issue_comments` | 상태·리뷰 근거 | agent actor 또는 human `actor_principal_id`와 Markdown 의견을 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `work_products` | 검토 가능한 산출물 | file/url/commit/test_report/document/other |
-| `wiki_pages` | 승인된 장기 지식 | 회사 내 path 고유, version 증가 |
-| `memory_proposals` | 에이전트가 제안한 기억 | confidence 0–1, 승인 전 Wiki에서 제외 |
+| `wiki_pages` | 승인된 장기 지식 | 회사 내 path 고유, `company` 공용 또는 `agent` 개인 scope, version 증가 |
+| `memory_proposals` | 에이전트가 제안한 기억 | confidence 0–1, `personal | shared` 승격 의도와 함께 승인 전 Wiki에서 제외 |
 | `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능 |
 | `approvals` | 고위험/완료/예산/Skill 승인 | pending/approved/rejected |
 | `activity_events` | Issue 중심 활동 기록 | agent actor 또는 human `actor_principal_id`, 상태 version, review decision·checkout blocker payload를 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
@@ -112,7 +112,7 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 
 1. Runtime 결과가 `memory_proposals` 후보를 만든다.
 2. evidence, reuse condition, confidence가 필수이며 confidence 0.8 미만은 저장하지 않는다.
-3. 사람이 승인하면 `wiki_pages`에 `approved_agent` 출처로 승격한다.
+3. 사람이 승인하면 `personal` 후보는 해당 Agent scope의 Wiki로, `shared` 후보는 company scope Wiki로 `approved_agent` 출처와 함께 승격한다.
 4. Runtime은 승인 상태, scope, authority, expiry, 관련도를 적용해 최대 12개 문서를 선택한다.
 5. 원본 대화나 모델의 비공개 추론은 장기기억으로 저장하지 않는다.
 
@@ -151,6 +151,8 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 `026_agent_collaboration_handoffs.sql`은 Issue와 두 Agent를 같은 company 복합 FK로 결속한 협업 요청을 추가한다. API runtime만 상태를 만들거나 전이하고 Worker는 pending/accepted 요청을 prompt context로 읽기만 한다. 새 table은 별도 RLS policy와 API/Worker 최소 SELECT grant를 가진다.
 
 `027_agent_heartbeat_policy.sql`은 `agents.heartbeat_mode`를 `task_assigned | executive`으로 추가한다. 회사별 partial unique index가 `executive`를 최대 한 명으로 제한한다. `task_assigned` 직원은 배정된 runnable Issue·legacy Task 또는 Reviewer의 미검증 `in_review` Issue가 있을 때만 scheduler 후보가 되고, 빈 idle heartbeat를 남기지 않는다. `executive` 한 명만 `wake_interval_seconds`에 따라 전체 점검을 실행한다.
+
+`028_agent_memory_visibility.sql`은 `memory_proposals.visibility`를 `personal | shared`로 추가한다. 기존 후보는 공유 지식으로 보존한다. 새 LLM 후보의 기본값은 개인 기억이며, 승인 시 원본 Agent slug를 `wiki_pages.scope_ref`로 저장해 다른 Agent prompt에 섞이지 않게 한다.
 
 ## 알려진 데이터 위험
 
