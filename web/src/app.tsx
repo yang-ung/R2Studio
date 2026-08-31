@@ -247,7 +247,7 @@ function IssueActivityDialog({ issue, onClose }: { issue: Issue; onClose: () => 
           <strong>{run.status}</strong>
           <small>{new Date(run.startedAt).toLocaleString("ko-KR")}</small>
           {run.promptProfileVersion && <small>프롬프트 v{run.promptProfileVersion} · profile {run.promptProfileDigest?.slice(0, 12)}… · effective {run.effectivePromptDigest?.slice(0, 12) ?? "생성 전"}…</small>}
-          <p>{run.summary ?? run.errorMessage ?? "응답 대기 중"}</p>
+          <OperationalReport content={run.summary ?? run.errorMessage ?? "응답 대기 중"} />
         </article>)}
         {activity.runs.length === 0 && <p className="empty">아직 실행된 대화가 없습니다.</p>}
         <h3 className="activity-section-title">검증 상태</h3>
@@ -263,7 +263,7 @@ function IssueActivityDialog({ issue, onClose }: { issue: Issue; onClose: () => 
         {activity.verificationRuns.length === 0 && <p className="empty">등록 verifier 실행 기록이 없습니다.</p>}
         <h3 className="activity-section-title">결과와 다음 판단</h3>
         {activity.checkpoints.map((checkpoint) => <article key={checkpoint.id}>
-          <p>{checkpoint.summary}</p>
+          <OperationalReport content={checkpoint.summary} />
           <small>다음: {checkpoint.nextAction}</small>
           {checkpoint.artifacts.length > 0 && <small>산출물: {checkpoint.artifacts.join(", ")}</small>}
           {checkpoint.verification.length > 0 && <small>관찰 메모: {checkpoint.verification.join(", ")}</small>}
@@ -276,6 +276,14 @@ function IssueActivityDialog({ issue, onClose }: { issue: Issue; onClose: () => 
 }
 
 function Metric({ label, value }: { label: string; value: string }): ReactElement { return <article className="metric"><span>{label}</span><strong>{value}</strong></article>; }
+function OperationalReport({ content }: { content: string }): ReactElement {
+  const sections = ["결론", "확인한 사실", "다음 판단", "제한 사항"].map((title) => {
+    const match = new RegExp(`^## ${title}\\n([\\s\\S]*?)(?=^## |$)`, "m").exec(content);
+    return { title, body: match?.[1]?.trim() ?? "" };
+  }).filter((section) => section.body.length > 0);
+  if (sections.length === 0) return <p>{content}</p>;
+  return <div className="operational-report">{sections.map((section) => <section key={section.title}><span>{section.title}</span><p>{section.body}</p></section>)}</div>;
+}
 function TabButton({ view, label, activeView, onChange, count }: { view: WorkspaceView; label: string; activeView: WorkspaceView; onChange: (view: WorkspaceView) => void; count?: number }): ReactElement { return <button type="button" className={`workspace-tab ${activeView === view ? "active" : ""}`} aria-current={activeView === view ? "page" : undefined} onClick={() => onChange(view)}>{label}{count !== undefined && <span>{count}</span>}</button>; }
 function Panel({ title, action, children }: { title: string; action: ReactNode; children: ReactNode }): ReactElement { return <article className="panel"><div className="panel-head"><h2>{title}</h2><div>{action}</div></div>{children}</article>; }
 

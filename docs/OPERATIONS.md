@@ -247,6 +247,7 @@ DB migration, scheduler, 상태 저장 흐름 확인 전용이다. 실제 산출
 - Runtime의 완료 요청: 최대 `in_review`
 - `evidence_only` 조사 Issue가 legacy 사람 검토 기준만 가지고 checkpoint를 남긴 경우에는 Worker가 verifier 실패로 기록하지 않고 `blocked` 검토 대기로 전환한다. 이 상태의 next action은 사람의 결과 검토 또는 등록 verifier를 포함한 criteria revision 보강이며, 자동 `in_review`/`done` 전환 근거는 아니다.
 - 기본 Issue 입력은 자연어 지시·기대 결과·담당 직원만으로 `evidence_only`/`filesystem` 조사 계약을 만든다. 코드 변경·명령 verifier·외부 action은 고급 실행 설정에서 명시적으로 계약을 바꾸고, 현재 local OAuth Worker에서는 자동 실행되지 않는다.
+- 직원별 결과 포맷은 승인된 Markdown Skill로 관리한다. Worker는 해당 Skill을 실행 prompt에 포함하며, `summary`와 `checkpoint.summary`가 `결론 → 확인한 사실 → 다음 판단 → 제한 사항` 순서를 따르도록 강제한다.
 - Issue `done`: Builder PASS batch와 source run pin → Builder original logical workspace·generation·workspace fingerprint의 Reviewer 재실행 PASS batch → 같은 회사의 인증된 `owner` 또는 `reviewer` review action 순서로 확정. legacy/무효 pin이면 Reviewer는 `review_generation_pin_missing`으로 `blocked`, approve는 `409`이다. endpoint role 검사는 application level이고, DB tenant row boundary와 direct auth-table 차단은 별도 role/RLS 경계가 적용된다.
 - Goal `achieved`: 모든 Issue `done`과 work product 존재 필요
 - confidence 0.8 미만 또는 evidence 없는 기억: 자동 폐기
