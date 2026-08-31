@@ -81,7 +81,8 @@ async function templateFromFile(path: string): Promise<AgencyAgentTemplate | nul
     division,
     divisionLabel: profile.label,
     koreanDescription: `${profile.label} 분야의 ${name} 역할입니다. ${profile.capabilities.join("·")} 관점에서 업무를 수행하고, 검토 가능한 결과를 정리합니다.`,
-    capabilities: profile.capabilities,
+    // 응답 redaction은 순환 참조 방지를 위해 객체 identity를 추적하므로, 카탈로그 상수 배열을 공유하지 않는다.
+    capabilities: [...profile.capabilities],
     sourcePath
   };
 }
