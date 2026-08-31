@@ -30,6 +30,17 @@ test("운영 화면은 업무 맥락을 탭으로 분리하고 기본 화면을 
   assert.match(app, /activeView === "operations"/);
 });
 
+test("업무 보드는 빈 상태와 담당자 중심 카드 정보를 분리해 표시한다", async () => {
+  const app = await readFile(appPath, "utf8");
+
+  assert.match(app, /아직 배정된 업무가 없습니다/);
+  assert.match(app, /function IssueBoardCard/);
+  assert.match(app, /const assignee = issue\.assigneeName \?\? "미배정"/);
+  assert.match(app, /issue\.openBlockerCount > 0/);
+  assert.match(app, /issue\.executionReady \? "실행 준비" : "계약 확인"/);
+  assert.match(app, /const visibleColumns = columns\.filter/);
+});
+
 test("대시보드는 세션 스냅샷을 먼저 복원해 갱신 중 기존 업무 화면을 유지한다", async () => {
   const app = await readFile(appPath, "utf8");
 
