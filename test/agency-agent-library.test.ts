@@ -11,6 +11,9 @@ test("Agency Agents vendored snapshot은 고용 가능한 프롬프트 카탈로
     name: "Frontend Developer",
     description: "Expert frontend developer specializing in modern web technologies, React/Vue/Angular frameworks, UI implementation, and performance optimization",
     division: "engineering",
+    divisionLabel: "엔지니어링",
+    koreanDescription: "엔지니어링 분야의 Frontend Developer 역할입니다. 소프트웨어 구현·코드 품질 검토·테스트·성능 개선 관점에서 업무를 수행하고, 검토 가능한 결과를 정리합니다.",
+    capabilities: ["소프트웨어 구현", "코드 품질 검토", "테스트·성능 개선"],
     sourcePath: "engineering/engineering-frontend-developer.md"
   });
   assert.equal(templates.some((template) => template.sourcePath.startsWith("scripts/")), false);

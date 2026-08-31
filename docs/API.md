@@ -100,7 +100,7 @@ API는 활성 직원의 ID·이름·역할만 Planner에 제공하고, 응답을
 
 ### Agency Agents 기반 직원 고용
 
-`GET /agency-agent-templates`는 vendored Agency Agents snapshot에서 frontmatter를 가진 역할 템플릿만 반환한다. `scripts`, `integrations`, `strategy`, `examples`는 실행 가능한 직원 템플릿으로 노출하지 않는다.
+`GET /agency-agent-templates`는 vendored Agency Agents snapshot에서 frontmatter를 가진 역할 템플릿만 반환한다. 각 항목에는 원본 영문 설명과 함께 부서의 한국어 이름, 한국어 역할 설명, 프롬프트 기반 핵심 역량 목록을 제공한다. 이 역량은 역할 프롬프트의 전문 분야를 고르기 위한 메타데이터이며 R2Studio Skill 객체·실행 권한을 뜻하지 않는다. `scripts`, `integrations`, `strategy`, `examples`는 실행 가능한 직원 템플릿으로 노출하지 않는다.
 
 `POST /agents`는 owner만 호출할 수 있다.
 

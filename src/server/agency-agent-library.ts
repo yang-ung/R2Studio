@@ -4,11 +4,35 @@ import { join, relative, sep } from "node:path";
 const libraryRoot = join(process.cwd(), "third_party", "agency-agents");
 const MAX_PROMPT_BYTES = 50_000;
 
+const divisionCatalog: Record<string, { label: string; capabilities: string[] }> = {
+  academic: { label: "학술", capabilities: ["문헌 조사", "연구 설계", "학술 글쓰기"] },
+  design: { label: "디자인", capabilities: ["사용자 경험 설계", "디자인 시스템", "화면·프로토타입 검토"] },
+  engineering: { label: "엔지니어링", capabilities: ["소프트웨어 구현", "코드 품질 검토", "테스트·성능 개선"] },
+  finance: { label: "재무", capabilities: ["재무 분석", "예산·지표 관리", "리스크 검토"] },
+  "game-development": { label: "게임 개발", capabilities: ["게임 기획·구현", "게임 밸런싱", "플레이 테스트"] },
+  gis: { label: "공간 정보", capabilities: ["공간 데이터 분석", "지도·시각화", "GIS 워크플로"] },
+  healthcare: { label: "헬스케어", capabilities: ["의료 도메인 분석", "임상 워크플로", "규정 고려"] },
+  marketing: { label: "마케팅", capabilities: ["시장·고객 분석", "캠페인 기획", "성과 측정"] },
+  "paid-media": { label: "유료 매체", capabilities: ["광고 캠페인 설계", "매체 최적화", "성과 분석"] },
+  product: { label: "프로덕트", capabilities: ["제품 전략", "요구사항 정의", "사용자 가치 검증"] },
+  "project-management": { label: "프로젝트 관리", capabilities: ["일정·범위 관리", "의존성 조율", "리스크·상태 보고"] },
+  research: { label: "리서치", capabilities: ["정성·정량 조사", "인사이트 도출", "근거 기반 보고"] },
+  sales: { label: "세일즈", capabilities: ["고객 발굴", "영업 전략", "파이프라인 관리"] },
+  security: { label: "보안", capabilities: ["보안 점검", "위협 모델링", "취약점 대응"] },
+  "spatial-computing": { label: "공간 컴퓨팅", capabilities: ["XR 경험 설계", "공간 인터랙션", "3D 워크플로"] },
+  specialized: { label: "전문 직무", capabilities: ["전문 도메인 분석", "업무 절차 설계", "검토 가능한 산출물 작성"] },
+  support: { label: "고객 지원", capabilities: ["고객 문제 해결", "지원 프로세스", "지식 문서화"] },
+  testing: { label: "테스트", capabilities: ["테스트 설계", "품질 검증", "결함 분석"] }
+};
+
 export interface AgencyAgentTemplate {
   slug: string;
   name: string;
   description: string;
   division: string;
+  divisionLabel: string;
+  koreanDescription: string;
+  capabilities: string[];
   sourcePath: string;
 }
 
@@ -48,5 +72,16 @@ async function templateFromFile(path: string): Promise<AgencyAgentTemplate | nul
   const name = /^name:\s*(.+)$/m.exec(frontmatter ?? "")?.[1]?.trim();
   const description = /^description:\s*(.+)$/m.exec(frontmatter ?? "")?.[1]?.trim();
   if (!name || !description || Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES) return null;
-  return { slug: sourcePath.replace(/\.md$/, "").replaceAll(sep, "/"), name, description, division: segments[0] ?? "specialized", sourcePath };
+  const division = segments[0] ?? "specialized";
+  const profile = divisionCatalog[division] ?? { label: "전문 직무", capabilities: ["전문 도메인 분석", "업무 절차 설계", "검토 가능한 산출물 작성"] };
+  return {
+    slug: sourcePath.replace(/\.md$/, "").replaceAll(sep, "/"),
+    name,
+    description,
+    division,
+    divisionLabel: profile.label,
+    koreanDescription: `${profile.label} 분야의 ${name} 역할입니다. ${profile.capabilities.join("·")} 관점에서 업무를 수행하고, 검토 가능한 결과를 정리합니다.`,
+    capabilities: profile.capabilities,
+    sourcePath
+  };
 }
