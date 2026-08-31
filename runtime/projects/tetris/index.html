@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Neon Stack — Tetris</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main class="game-shell">
+      <header><div><p class="eyebrow">R2 GAME STUDIO · PLAYABLE 01</p><h1>NEON STACK</h1></div><button id="start-btn" type="button">게임 시작</button></header>
+      <section class="game-layout" aria-label="테트리스 게임">
+        <canvas id="game" width="300" height="600" aria-label="테트리스 플레이 영역"></canvas>
+        <aside><div class="stat"><span>점수</span><strong id="score">000000</strong></div><div class="stat"><span>레벨</span><strong id="level">01</strong></div><div class="stat"><span>줄</span><strong id="lines">00</strong></div><div class="next"><span>다음 블록</span><canvas id="next" width="120" height="120"></canvas></div><p class="controls">← → 이동<br />↑ 회전 · ↓ 낙하<br />Space 하드 드롭 · R 재시작</p></aside>
+      </section>
+      <p id="message" class="message">시작 버튼을 눌러 플레이하세요.</p>
+    </main>
+    <script type="module" src="./game.js"></script>
+  </body>
+</html>

@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "
 import test from "node:test";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { CodexCliRuntime, LocalCodexOauthReadOnlyRuntime, codexRunDirectoryPrefix, localCodexOauthExperimentalEnabled, runtimeResultSchema, workspaceReferenceForAgent, type RuntimeAgent } from "../src/worker/runtime.js";
+import { CodexCliRuntime, LocalCodexOauthReadOnlyRuntime, codexRunDirectoryPrefix, localCodexOauthExperimentalEnabled, localCodexOauthWorkspaceWriteExperimentalEnabled, runtimeResultSchema, workspaceReferenceForAgent, type RuntimeAgent } from "../src/worker/runtime.js";
 import { WorkspacePolicyError } from "../src/worker/workspace-policy.js";
 
 type SettledResult<T> =
@@ -158,6 +158,8 @@ test("로컬 OAuth Codex runtime은 host OAuth 위치를 바꾸지 않고 read-o
 test("로컬 OAuth 실험 플래그는 정확히 1일 때만 켜진다", () => {
   assert.equal(localCodexOauthExperimentalEnabled({ R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL: "1" }), true);
   assert.equal(localCodexOauthExperimentalEnabled({ R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL: "true" }), false);
+  assert.equal(localCodexOauthWorkspaceWriteExperimentalEnabled({ R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL: "1", R2STUDIO_LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_EXPERIMENTAL: "1" }), true);
+  assert.equal(localCodexOauthWorkspaceWriteExperimentalEnabled({ R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL: "1", R2STUDIO_LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_EXPERIMENTAL: "true" }), false);
 });
 
 test("Codex 실패 run도 schema와 result 임시 디렉터리를 정리한다", async () => {

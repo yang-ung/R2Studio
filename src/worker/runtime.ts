@@ -23,6 +23,7 @@ export interface LlmRuntime { run(input: RuntimeInvocation): Promise<RuntimeResu
 const CODEX_TERMINATION_GRACE_MS = 250;
 const CODEX_CLOSE_GRACE_MS = 1_000;
 const LOCAL_CODEX_OAUTH_FLAG = "R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL";
+const LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_FLAG = "R2STUDIO_LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_EXPERIMENTAL";
 const LOCAL_CODEX_OAUTH_DEFAULT_MODEL = "gpt-5.3-codex-spark";
 
 export function codexRunDirectoryPrefix(slug: string): string {
@@ -140,8 +141,8 @@ export class CodexCliRuntime implements LlmRuntime {
 
 /**
  * 이 경로는 host의 로그인 세션을 container/runner로 복사하지 않고, 명시적으로 켠
- * 개발 workstation에서만 조사 업무를 수행한다. 쓰기와 네트워크는 어떤 Agent 정책도
- * 이 경로에서 확장할 수 없게 고정한다.
+ * 개발 workstation에서만 host OAuth를 사용한다. 기본은 read-only이며, 별도 write
+ * 플래그를 명시한 경우에도 Codex sandbox가 현재 논리 workspace 밖 쓰기를 막는다.
  */
 export class LocalCodexOauthReadOnlyRuntime implements LlmRuntime {
   public constructor(private readonly executable = process.env.CODEX_EXECUTABLE ?? "codex") {}
@@ -156,7 +157,7 @@ export class LocalCodexOauthReadOnlyRuntime implements LlmRuntime {
       await writeFile(schemaPath, JSON.stringify(toJsonSchema()), "utf8");
       const args = [
         "exec", "--ephemeral", "--ignore-user-config", "--json", "--cd", workspace,
-        "--sandbox", "read-only", "--output-schema", schemaPath, "--output-last-message", outputPath,
+        "--sandbox", localCodexOauthWorkspaceWriteExperimentalEnabled() ? "workspace-write" : "read-only", "--output-schema", schemaPath, "--output-last-message", outputPath,
         "--skip-git-repo-check", "--model", input.agent.model ?? LOCAL_CODEX_OAUTH_DEFAULT_MODEL, input.prompt
       ];
       let stdout = "";
@@ -263,6 +264,9 @@ export function selectRuntime(agent: RuntimeAgent, runnerClient: RunnerClient = 
 }
 export function localCodexOauthExperimentalEnabled(environment: NodeJS.ProcessEnv = process.env): boolean {
   return environment[LOCAL_CODEX_OAUTH_FLAG] === "1";
+}
+export function localCodexOauthWorkspaceWriteExperimentalEnabled(environment: NodeJS.ProcessEnv = process.env): boolean {
+  return localCodexOauthExperimentalEnabled(environment) && environment[LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_FLAG] === "1";
 }
 export function localCodexOauthReadOnlyPolicyError(allowedTools: readonly string[]): string | undefined {
   const forbidden = allowedTools.filter((tool) => tool !== "filesystem");
