@@ -344,7 +344,7 @@ DATABASE_URL="$R2STUDIO_BOOTSTRAP_DATABASE_URL" R2STUDIO_AUTH_MODE=bootstrap R2S
 4. migrator DSN으로 현재 migration 집합까지 적용한다. 새 pre-`016` 상태에서 `016` direct-ACL preflight가 실패하면 파일 단위 transaction이 rollback되므로 `016_runtime_roles_rls.sql` marker와 `r2studio_worker_service_identities` table이 남지 않아야 한다. `017`은 알려진 초기 auth helper PUBLIC ACL만 수복하고, unknown definer 또는 그 밖의 expected function ACL drift가 있으면 자신의 marker를 남기지 않는다. `019`은 owner 외 grant 또는 grant option default ACL이 있으면 marker 없이 rollback하며, 운영자가 해당 `ALTER DEFAULT PRIVILEGES` grant를 명시적으로 회수한 뒤에만 재시도한다. 승인된 remediation 뒤에만 다시 실행한다.
 5. legacy shared/superuser credential이 API/Worker/runtime DSN에 남지 않았는지 확인하고, 폐기·회전·격리 또는 남은 break-glass 예외를 승인·기록한다. break-glass identity는 RLS runtime 경계 밖이다.
 6. staging에서 migration 및 통합 테스트를 실행한다.
-7. API/Worker를 전용 runtime DSN으로 배포하고 `/api/health`와 `/api/ready`를 각각 확인한다. API ready는 Worker readiness가 아니므로 Worker run/lease 및 runner preflight는 별도로 점검한다.
+7. API/Worker를 전용 runtime DSN으로 배포하고 `/api/health`와 `/api/ready`를 각각 확인한다. API ready는 Worker readiness가 아니므로 Worker run/lease 및 runner preflight는 별도로 점검한다. `037_executive_project_goal_completion.sql` 이후에는 대표 Worker만 `projects.status`와 `goals.status`를 갱신할 수 있다. 이 권한은 같은 회사 RLS 정책 아래에서만 적용되며, 대표는 연결 Issue 전체 `done` 및 work product 존재를 transaction에서 다시 확인한 뒤에만 `active → completed|achieved`로 전이한다.
 8. 대표 Issue를 deterministic 또는 제한된 실제 Runtime으로 실행한 뒤 오류율, lock, 비용 예약, checkpoint를 확인한다.
 
 자동 down migration은 없다. destructive migration은 별도의 수동 rollback SQL과 복구 시점을 반드시 갖는다.

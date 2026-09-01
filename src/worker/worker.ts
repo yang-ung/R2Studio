@@ -342,7 +342,54 @@ export class CompanyWorker {
       await this.executeTask(agent, task);
       return;
     }
-    if (agent.heartbeatMode === "executive") await this.runExecutiveMeeting(agent);
+    if (agent.heartbeatMode === "executive") {
+      await this.runExecutiveMeeting(agent);
+      await this.reconcileCompletedProjectsAndGoals(agent);
+    }
+  }
+
+  /**
+   * 대표만 완료 상태를 통합한다. 모든 Issue와 독립 검증 산출물이 이미 존재할 때만
+   * Project/Goal을 닫으므로, 모델의 완료 선언이나 진행 중 Issue를 근거로 승격하지 않는다.
+   */
+  private async reconcileCompletedProjectsAndGoals(agent: AgentRow): Promise<void> {
+    await withTransaction(this.pool, async (client) => {
+      const projects = await client.query<{ id: string; name: string; goalId: string | null }>(
+        `SELECT project.id, project.name, project.goal_id AS "goalId"
+           FROM projects project
+          WHERE project.company_id = $1 AND project.status = 'active'
+            AND EXISTS (SELECT 1 FROM issues issue WHERE issue.project_id = project.id)
+            AND NOT EXISTS (SELECT 1 FROM issues issue WHERE issue.project_id = project.id AND issue.status <> 'done')
+            AND EXISTS (SELECT 1 FROM work_products product JOIN issues issue ON issue.id = product.issue_id WHERE issue.project_id = project.id)
+          ORDER BY project.updated_at ASC
+          FOR UPDATE OF project SKIP LOCKED`,
+        [COMPANY_ID]
+      );
+      for (const project of projects.rows) {
+        const updated = await client.query("UPDATE projects SET status = 'completed' WHERE id = $1 AND company_id = $2 AND status = 'active'", [project.id, COMPANY_ID]);
+        if (!updated.rowCount) continue;
+        await client.query("INSERT INTO activity_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'project.completed', $3)", [COMPANY_ID, agent.id, JSON.stringify({ projectId: project.id, projectName: project.name, goalId: project.goalId })]);
+        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'project.completed', $3)", [COMPANY_ID, agent.id, JSON.stringify({ projectId: project.id, projectName: project.name, goalId: project.goalId })]);
+      }
+
+      const goals = await client.query<{ id: string; title: string }>(
+        `SELECT goal.id, goal.title
+           FROM goals goal
+          WHERE goal.company_id = $1 AND goal.status = 'active'
+            AND EXISTS (SELECT 1 FROM issues issue WHERE issue.goal_id = goal.id)
+            AND NOT EXISTS (SELECT 1 FROM issues issue WHERE issue.goal_id = goal.id AND issue.status <> 'done')
+            AND EXISTS (SELECT 1 FROM work_products product JOIN issues issue ON issue.id = product.issue_id WHERE issue.goal_id = goal.id)
+          ORDER BY goal.updated_at ASC
+          FOR UPDATE OF goal SKIP LOCKED`,
+        [COMPANY_ID]
+      );
+      for (const goal of goals.rows) {
+        const updated = await client.query("UPDATE goals SET status = 'achieved' WHERE id = $1 AND company_id = $2 AND status = 'active'", [goal.id, COMPANY_ID]);
+        if (!updated.rowCount) continue;
+        await client.query("INSERT INTO activity_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'goal.achieved', $3)", [COMPANY_ID, agent.id, JSON.stringify({ goalId: goal.id, goalTitle: goal.title, decision: 'all_issues_done_with_work_products' })]);
+        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'goal.achieved', $3)", [COMPANY_ID, agent.id, JSON.stringify({ goalId: goal.id, goalTitle: goal.title, decision: 'all_issues_done_with_work_products' })]);
+      }
+    });
   }
 
   /**

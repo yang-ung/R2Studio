@@ -145,6 +145,8 @@ Owner는 Agency Agents 카탈로그에서 하나를 선택해 새 직원을 고�
 
 대표(`heartbeat_mode=executive`)는 일반 구현을 직접 수행하지 않는다. 매 heartbeat에서 아직 후속 업무가 없는 pending handoff 하나를 선택해 수신 직원에게 부모 Issue 기반 후속 업무를 생성하고, handoff를 `accepted`로 전이한다. `consultation`·`review`는 `review.md` 존재 verifier를 가진 독립 검토 업무로, `reuse`는 `index.html`·`game.js`·`implementation.md` 존재 verifier를 모두 가진 실제 구현 업무로 전환한다. 구현 지시는 `review.md`가 있을 때만 이를 반영하고, 항상 프로젝트 기획 문서도 근거로 사용한다. 모든 후속 업무는 수신 직원의 기본 `filesystem` 도구만 쓰는 low-risk·외부 action 0 실행 계약을 사용한다. 이 대표 결정은 원 Issue의 `executive.meeting.decision` activity와 Markdown comment로 남는다. pending handoff가 없을 때는 직원의 heartbeat 시각만 갱신하며 회의·감사 이벤트를 남기지 않는다. 배포·외부 발송·결제·삭제·권한 확대·예산 또는 scope 확장은 이 경로에서 생성할 수 없으며 사용자 승인 흐름으로 이관해야 한다.
 
+대표 heartbeat는 `active` Project/Goal도 통합한다. 해당 Project 또는 Goal에 연결된 Issue가 하나 이상 있고 모두 `done`이며 work product가 하나 이상일 때만 Project를 `completed`, Goal을 `achieved`로 전이하고 근거를 activity/audit에 남긴다. 이 상태 전이는 외부 action이 아닌 내부 완료 정리이며, 미완료·차단·취소 Issue나 산출물 없는 Goal을 자동으로 승격하지 않는다.
+
 ### Codex CLI
 
 `codex_cli` 선택은 `RunnerCodexRuntime`으로 연결된다. Worker는 Codex binary를 설치하거나 `spawn`하지 않고, logical workspace·축소된 Agent 정책·redacted prompt만 `RunnerClient`의 trusted runner job API로 전달한다. `R2STUDIO_RUNNER_URL`/token, 인증된 `GET /v1/health`의 `ready=true`, `codex` capability가 모두 필요하며 하나라도 없으면 Builder와 Legacy Task는 heartbeat run, lease, 비용 예약 전에 `isolated_runner_unavailable`으로 `blocked`된다. 현재 bundled `runner` profile은 `codex`, candidate receipt, candidate writer capability를 제공하지 않는다. P0-4b.2는 preconfigured internal receipt consumer/evidence path만 제공하며 live candidate producer, Codex credential·egress는 P0-4c 승인 후 범위다. `task`, Wiki, Skill의 별도 객체와 raw canonical workspace path, Codex home, DB/API credential은 runner payload에 포함하지 않는다.

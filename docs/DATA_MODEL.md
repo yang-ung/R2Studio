@@ -38,8 +38,8 @@ Company
 | `departments` | 조직 정책 범위 | 회사 내 slug 고유 |
 | `agents` | 역할·Runtime·예산·실행 정책 | 회사 내 slug 고유, wake ≥ 60초, runtime ≤ 7200초, logical workspace pair 또는 legacy raw path, active prompt profile 참조 |
 | `agent_prompt_profiles` | 직원별 역할 템플릿과 추가 지침의 append-only revision | `(company, agent, version)` 고유, draft→approved→active→retired, 직원당 active 1개 |
-| `goals` | 수락 조건을 가진 성과 목표 | 상태는 draft부터 achieved/cancelled까지 |
-| `projects` | logical workspace와 Goal 연결 | 회사 내 slug 고유, `{workspace_root_key, workspace_relative_path}`는 함께 설정 |
+| `goals` | 수락 조건을 가진 성과 목표 | 상태는 draft부터 achieved/cancelled까지. 대표는 연결 Issue가 하나 이상이고 모두 `done`이며 work product가 있을 때만 `active → achieved`로 집계한다. |
+| `projects` | logical workspace와 Goal 연결 | 회사 내 slug 고유, `{workspace_root_key, workspace_relative_path}`는 함께 설정. 대표는 같은 근거에서만 `active → completed`로 집계한다. |
 | `issues` | 현재 기본 실행 단위 | PostgreSQL sequence로 할당한 회사 내 identifier 고유, 비어 있지 않은 호환용 문자열 배열, `criteria_revision`, nullable `execution_contract_revision`, priority 1–5, `status_version` CAS, nullable `review_source_verification_run_id` |
 | `issue_acceptance_criteria` | Issue 수락 조건의 revision별 권위 계약 | `(issue, revision, criterion_id)`와 position 고유; legacy row는 verifier가 없어 PASS 불가 |
 | `issue_execution_contracts` | Issue 실행 범위·도구·완료 산출 방식·위험·예산·중단·복구·이관의 revision snapshot | `(issue, execution_contract_revision)` PK, 정규화한 계약의 SHA-256 digest 보존; v2 row는 `delivery_mode`를 기록하고 API는 기존 row를 수정하지 않고 새 revision만 insert |
@@ -54,7 +54,7 @@ Company
 | `wiki_pages` | 장기 지식 | 자율 지식은 Project/repository에 결속된 `project` scope, 중요 지식만 승인 후 저장 |
 | `memory_proposals` | 중요 지식 승인 후보 | confidence 0–1, Project가 없거나 외부·권한·보안 관련 후보만 pending |
 | `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능 |
-| `approvals` | 고위험/완료/예산/Skill 승인 | pending/approved/rejected |
+| `approvals` | 고위험/완료/예산/Skill 승인 | pending/approved/rejected. Project/Goal의 저위험 내부 완료 집계에는 Approval을 만들지 않는다. |
 | `activity_events` | Issue 중심 활동 기록 | agent actor 또는 human `actor_principal_id`, 상태 version, review decision·checkout blocker payload를 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `audit_events` | 회사 중심 상태 변경 감사 | agent actor 또는 human `actor_principal_id`와 event type 저장 |
 
