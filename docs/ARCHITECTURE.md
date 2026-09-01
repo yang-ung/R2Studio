@@ -141,7 +141,7 @@ Owner는 Agency Agents 카탈로그에서 하나를 선택해 새 직원을 고�
 
 대표가 handoff를 수락하면 `agent_meetings`에 안건을 열고, 요청자의 최초 제안·수신 직원의 checkpoint·Reviewer 결과를 `agent_meeting_contributions`로 분리해 남긴다. 표준 회의는 제안 → 독립 검토 → 원 제안자의 반론 순서로 진행되며, 반론 업무에는 앞선 회의록 전문을 전달한다. Issue 상세의 회의 탭은 안건, 참여자별 제안/검토/이견/권고, 대표 결정을 보여 준다. 마지막 반론 Issue가 low-risk `evidence_only` 계약에서 독립 verifier PASS를 받아야만 대표 결정이 자동 기록된다. 그 밖의 위험도, 외부 action, 또는 근거 부족은 `needs_approval`로 남아 사용자 판단을 요구한다.
 
-대표(`heartbeat_mode=executive`)는 일반 구현을 직접 수행하지 않는다. 매 heartbeat에서 아직 후속 업무가 없는 pending handoff 하나를 선택해 수신 직원에게 부모 Issue 기반의 독립 검토 Issue를 생성하고, handoff를 `accepted`로 전이한다. 새 Issue는 `review.md` 존재 verifier, 수신 직원의 기본 `filesystem` 도구만 쓰는 low-risk·외부 action 0 실행 계약을 사용한다. 이 대표 결정은 원 Issue의 `executive.meeting.decision` activity와 Markdown comment로 남는다. 배포·외부 발송·결제·삭제·권한 확대·예산 또는 scope 확장은 이 경로에서 생성할 수 없으며 사용자 승인 흐름으로 이관해야 한다.
+대표(`heartbeat_mode=executive`)는 일반 구현을 직접 수행하지 않는다. 매 heartbeat에서 아직 후속 업무가 없는 pending handoff 하나를 선택해 수신 직원에게 부모 Issue 기반의 독립 검토 Issue를 생성하고, handoff를 `accepted`로 전이한다. 새 Issue는 `review.md` 존재 verifier, 수신 직원의 기본 `filesystem` 도구만 쓰는 low-risk·외부 action 0 실행 계약을 사용한다. 이 대표 결정은 원 Issue의 `executive.meeting.decision` activity와 Markdown comment로 남는다. pending handoff가 없을 때는 직원의 heartbeat 시각만 갱신하며 회의·감사 이벤트를 남기지 않는다. 배포·외부 발송·결제·삭제·권한 확대·예산 또는 scope 확장은 이 경로에서 생성할 수 없으며 사용자 승인 흐름으로 이관해야 한다.
 
 ### Codex CLI
 

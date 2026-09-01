@@ -423,7 +423,9 @@ export class CompanyWorker {
         await client.query("INSERT INTO issue_comments (issue_id, actor_type, actor_id, body_markdown) VALUES ($1, 'agent', $2, $3)", [handoff.issueId, agent.id, `## 대표 회의 개시\n\n안건: ${handoff.message}\n\n${handoff.toAgentName}에게 ${issue.identifier} ${followUpKind} 업무를 배정했습니다. 제안·검토 근거가 모일 때까지 자동 결론을 내리지 않습니다.`]);
       }
       await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
-      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'executive.meeting.completed', $3)", [COMPANY_ID, agent.id, JSON.stringify({ outcome: handoff ? "collaboration_follow_up_created" : "no_decision_needed", handoffId: handoff?.handoffId ?? null })]);
+      if (handoff) {
+        await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'executive.meeting.completed', $3)", [COMPANY_ID, agent.id, JSON.stringify({ outcome: "collaboration_follow_up_created", handoffId: handoff.handoffId })]);
+      }
     });
   }
 
