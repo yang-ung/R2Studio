@@ -153,6 +153,34 @@ Planner credential이나 모델 응답을 Wiki, checkpoint, activity payload, �
 
 macOS host의 Codex OAuth를 사용할 경우에는 `R2STUDIO_PLANNER_BRIDGE_TOKEN`에 32자 이상 무작위 값을 넣고 `R2STUDIO_PLANNER_BRIDGE_URL=http://host.docker.internal:3004`를 API에 설정한다. host에서는 같은 token과 선택적 `R2STUDIO_PLANNER_CODEX_MODEL`을 설정한 뒤 `npm run planner-bridge`를 실행한다. 브리지는 `127.0.0.1`만 listen해야 하며, Cloudflare Tunnel이나 public port로 노출하지 않는다.
 
+### Host Codex 실행 bridge
+
+저위험 `evidence_only` Issue(기획, 리서치, 게임 플레이 QA)는 호스트의 ChatGPT Codex OAuth로 실제 실행할 수 있다. Docker에 OAuth 파일을 복사하지 않는다. `.env`에 다음 두 실행 값을 넣고 Worker를 재생성한다.
+
+```dotenv
+R2STUDIO_CODEX_EXECUTION_BRIDGE_URL=http://host.docker.internal:3004/v1/runtime
+R2STUDIO_CODEX_EXECUTION_BRIDGE_TOKEN=<32 byte 이상 무작위 token>
+```
+
+host에서는 같은 token을 `R2STUDIO_PLANNER_BRIDGE_TOKEN`에도 설정하고, host 경로를 가리키는 workspace root만 명시해 실행한다.
+
+```bash
+R2STUDIO_PLANNER_BRIDGE_TOKEN="$R2STUDIO_CODEX_EXECUTION_BRIDGE_TOKEN" \
+R2STUDIO_WORKSPACE_ROOTS_JSON='{"agents":"/absolute/path/to/R2Studio/runtime/agents","projects":"/absolute/path/to/R2Studio/runtime/projects"}' \
+npm run codex-bridge
+```
+
+macOS에서 Project가 `Documents` 아래에 있다면 LaunchAgent는 privacy 권한 때문에 workspace를 읽지 못할 수 있다. 이 경우 LaunchAgent가 아니라 로그인 사용자의 Terminal 세션에서 `npm run codex-bridge:host`를 실행한다. 이 스크립트는 `~/.config/r2studio/planner-bridge.env`만 읽고 bridge token을 command line에 노출하지 않는다.
+
+일부 macOS 환경은 Codex의 `workspace-write` sandbox에서도 `Documents` 읽기를 막는다. 사용자 승인으로 로컬 개발 workstation의 저위험 evidence-only 업무만 실행할 때에 한해 host bridge env에 아래 두 값을 함께 둘 수 있다. 이 opt-in은 source apply, candidate receipt, 외부 action을 허용하지 않으며 bridge prompt와 Worker execution contract의 기존 차단은 그대로 적용된다.
+
+```dotenv
+R2STUDIO_CODEX_EXECUTION_BRIDGE_SANDBOX=danger-full-access
+R2STUDIO_CODEX_EXECUTION_BRIDGE_ALLOW_DANGER_FULL_ACCESS=1
+```
+
+bridge는 `127.0.0.1`에서 `/v1/plan`, `/v1/runtime`만 제공하고 bearer token·고정 local URL·workspace reference를 검증한다. `codex_cli` 직원은 bridge가 설정되면 runner의 `codex` capability 대신 이 health check를 먼저 통과해야 한다. `candidate_required` 코드 변경, 배포, 외부 행동에는 이 경로를 쓰지 않으며 기존 sealed candidate/provider gate가 계속 차단한다.
+
 ### Command verifier runner
 
 1. 직원의 logical workspace `{ rootKey, relativePath }`가 허용 root를 가리키는지 확인한다. Project workspace가 있으면 우선하며, 없으면 담당 Agent workspace(없으면 `agents/<slug>/workspace`)를 사용한다. legacy raw workspace는 실행 전 차단된다.

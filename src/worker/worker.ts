@@ -6,7 +6,7 @@ import { clearIssueReviewSource, loadIssueCriteria, loadPinnedReviewSource, pers
 import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
 import { compilePrompt, selectWiki, type CheckpointContext, type CollaboratorContext, type SkillContext, type WikiContext } from "./prompt.js";
 import { createRunnerClientFromEnvironment, type IsolatedRunnerOperation, type RunnerClient } from "./runner-client.js";
-import { localCodexOauthExperimentalEnabled, localCodexOauthReadOnlyPolicyError, runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
+import { codexExecutionBridgeConfigured, localCodexOauthExperimentalEnabled, localCodexOauthReadOnlyPolicyError, preflightCodexExecutionBridge, runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
 import { VERIFIER_REGISTRY_DIGEST, criteriaFromInput, evaluateVerificationBatch, getVerifierDefinition, hasResolvedVerificationTarget, hasVerificationGeneration, isCompletePassingBatch, sameResolvedVerificationTarget, type IssueCriterionContract, type VerificationBatch } from "./verifiers.js";
 import { insertIssueCriteria } from "../server/issue-verification.js";
 import { validateWorkspaceReference, WorkspacePolicyError } from "./workspace-policy.js";
@@ -696,7 +696,7 @@ export class CompanyWorker {
       // 로컬 Codex가 raw workspace에 만든 산출물은 기존 immutable stage에 없으므로,
       // verifier 직전에 raw source mount를 가진 trusted stager에게 새 generation을 요청한다.
       // Worker는 source 경로나 bytes를 읽지 않으며 Runner가 인증된 control endpoint만 연다.
-      if (canEvaluate && requiresRunnerVerification && workspace && localCodexOauthExperimentalEnabled() && agent.runtimeType === "codex_cli") {
+      if (canEvaluate && requiresRunnerVerification && workspace && agent.runtimeType === "codex_cli" && (localCodexOauthExperimentalEnabled() || codexExecutionBridgeConfigured())) {
         if (!this.runnerClient.republishStage) throw new Error("현재 Runner client는 stage 재발행 capability를 제공하지 않습니다.");
         await this.runnerClient.republishStage();
       }
@@ -1216,6 +1216,18 @@ export class CompanyWorker {
     }
     const localOauthPolicyError = this.localCodexOauthPolicyError(agent, contract.contract.allowedTools);
     if (localOauthPolicyError) return localOauthPolicyError;
+    if (agent.runtimeType === "codex_cli" && codexExecutionBridgeConfigured()) {
+      try {
+        await preflightCodexExecutionBridge();
+      } catch (error: unknown) {
+        const detail = redactText(error instanceof Error ? error.message : String(error));
+        return {
+          code: "local_codex_execution_bridge_unavailable",
+          message: `호스트 Codex OAuth 실행 bridge가 준비되지 않았습니다: ${detail}`,
+          nextAction: "host의 localhost-only Codex bridge를 기동하고 URL·token·workspace root 설정을 확인한 뒤 Issue를 todo로 재개하십시오."
+        };
+      }
+    }
     const runnerBlocker = await this.runnerPreflightBlocker(agent, criteria, this.fallbackRuntime === undefined);
     if (runnerBlocker) return runnerBlocker;
     if (policy.monthlySpendCents + policy.estimatedRunCents > policy.maxMonthlyCents) return { code: "agent_monthly_budget_exhausted", message: "담당 Agent의 월 실행 예산이 다음 실행 예약 비용을 감당하지 못합니다.", nextAction: "Agent 월 예산 또는 예약 비용을 조정한 뒤 Issue를 todo로 재개하십시오." };
@@ -1246,7 +1258,7 @@ export class CompanyWorker {
     requireCodexRunner: boolean
   ): Promise<CheckoutBlocker | undefined> {
     const operations = new Set<IsolatedRunnerOperation>();
-    if (requireCodexRunner && agent.runtimeType === "codex_cli" && !localCodexOauthExperimentalEnabled()) operations.add("codex");
+    if (requireCodexRunner && agent.runtimeType === "codex_cli" && !localCodexOauthExperimentalEnabled() && !codexExecutionBridgeConfigured()) operations.add("codex");
     if (criteria.some((criterion) => criterion.verifierKey !== null && getVerifierDefinition(criterion.verifierKey) !== undefined)) operations.add("verification_batch");
     for (const operation of operations) {
       try {

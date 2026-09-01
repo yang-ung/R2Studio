@@ -199,9 +199,10 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 - [ ] Issue가 Goal/Project와 연결되어 있다.
 - [ ] 수락 조건이 PASS/FAIL 가능하다.
 - [ ] workspace `{ rootKey, relativePath }`가 `R2STUDIO_WORKSPACE_ROOTS_JSON` allowlist 안에 있고 허용 도구가 최소 범위다.
-- [ ] `R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL=1`을 쓰는 경우에는 조사·분석·검증만 `evidence_only`로 등록하고 `allowedTools`를 `filesystem`만으로 제한했다. 이 모드의 host OAuth는 code writer/candidate receipt/source apply 승인 근거가 아니다.
+- [ ] `R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL=1` 또는 host Codex 실행 bridge를 쓰는 경우에는 조사·분석·검증만 `evidence_only`로 등록하고 `allowedTools`를 `filesystem`만으로 제한했다. 이 경로의 host OAuth는 candidate receipt/source apply 승인 근거가 아니다.
 - [ ] verifier와 artifact 위치가 정해져 있다.
 - [ ] command criterion이면 Builder current generation이 포함된 sanitized tree와 일치하고, 재publish 필요 여부를 확인했다.
+- [ ] host Codex bridge 또는 local OAuth가 verifier artifact를 만들었다면 verifier batch 전에 trusted runner stage가 새 raw workspace generation을 재발행했다.
 - [ ] 코드 변경 Issue라면 `candidate_required`를 선택했고, trusted provider가 현재 계약 binding의 sealed receipt를 낼 수 있는지 확인했다. 조사·분석 업무만 `evidence_only`를 선택했다.
 - [ ] `in_review` 검토라면 Builder run의 exact target·local verifier image ID·original logical workspace·generation·workspace fingerprint pin이 있고, Reviewer 설정 변경이 이를 대체하지 않음을 확인했다.
 - [ ] 반복·시간·비용 상한과 이관 담당자가 있다.

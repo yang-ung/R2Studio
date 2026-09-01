@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "
 import test from "node:test";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { CodexCliRuntime, LocalCodexOauthReadOnlyRuntime, codexRunDirectoryPrefix, localCodexOauthExperimentalEnabled, localCodexOauthWorkspaceWriteExperimentalEnabled, runtimeResultSchema, workspaceReferenceForAgent, type RuntimeAgent } from "../src/worker/runtime.js";
+import { CodexCliRuntime, LocalCodexOauthReadOnlyRuntime, codexExecutionBridgeConfigured, codexRunDirectoryPrefix, loadCodexExecutionBridgeConfig, localCodexOauthExperimentalEnabled, localCodexOauthWorkspaceWriteExperimentalEnabled, runtimeResultJsonSchema, runtimeResultSchema, workspaceReferenceForAgent, type RuntimeAgent } from "../src/worker/runtime.js";
 import { WorkspacePolicyError } from "../src/worker/workspace-policy.js";
 
 type SettledResult<T> =
@@ -160,6 +160,24 @@ test("로컬 OAuth 실험 플래그는 정확히 1일 때만 켜진다", () => {
   assert.equal(localCodexOauthExperimentalEnabled({ R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL: "true" }), false);
   assert.equal(localCodexOauthWorkspaceWriteExperimentalEnabled({ R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL: "1", R2STUDIO_LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_EXPERIMENTAL: "1" }), true);
   assert.equal(localCodexOauthWorkspaceWriteExperimentalEnabled({ R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL: "1", R2STUDIO_LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_EXPERIMENTAL: "true" }), false);
+});
+
+test("호스트 Codex 실행 bridge는 local runtime endpoint와 token을 함께 요구한다", () => {
+  assert.equal(codexExecutionBridgeConfigured({}), false);
+  assert.equal(codexExecutionBridgeConfigured({ R2STUDIO_CODEX_EXECUTION_BRIDGE_URL: "http://host.docker.internal:3004/v1/runtime" }), true);
+  assert.throws(() => loadCodexExecutionBridgeConfig({ R2STUDIO_CODEX_EXECUTION_BRIDGE_URL: "http://host.docker.internal:3004/v1/runtime" }), /함께 설정/);
+  assert.throws(() => loadCodexExecutionBridgeConfig({ R2STUDIO_CODEX_EXECUTION_BRIDGE_URL: "https://runtime.example.test/v1/runtime", R2STUDIO_CODEX_EXECUTION_BRIDGE_TOKEN: "a".repeat(32) }), /host\.docker\.internal/);
+  assert.deepEqual(loadCodexExecutionBridgeConfig({ R2STUDIO_CODEX_EXECUTION_BRIDGE_URL: "http://host.docker.internal:3004/v1/runtime", R2STUDIO_CODEX_EXECUTION_BRIDGE_TOKEN: "a".repeat(32) }), {
+    endpoint: "http://host.docker.internal:3004/v1/runtime",
+    healthEndpoint: "http://host.docker.internal:3004/health",
+    token: "a".repeat(32)
+  });
+});
+
+test("Codex 결과 schema는 협업 요청 배열을 명시한다", () => {
+  const schema = runtimeResultJsonSchema() as { required?: string[]; properties?: Record<string, unknown> };
+  assert.ok(schema.required?.includes("collaborationRequests"));
+  assert.ok(schema.properties?.collaborationRequests);
 });
 
 test("Codex 실패 run도 schema와 result 임시 디렉터리를 정리한다", async () => {

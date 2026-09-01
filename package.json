@@ -22,6 +22,8 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p web/tsconfig.json",
     "build": "vite build --config web/vite.config.ts",
     "planner-bridge": "tsx src/planner-bridge.ts",
+    "codex-bridge": "npm run planner-bridge",
+    "codex-bridge:host": "./scripts/run-host-codex-bridge.sh",
     "test": "tsx --test test/*.test.ts",
     "test:e2e:runner": "tsx scripts/runner-compose-e2e.ts",
     "test:e2e:compose-ready": "tsx scripts/compose-readiness-e2e.ts",

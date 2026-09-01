@@ -30,6 +30,9 @@ const CODEX_CLOSE_GRACE_MS = 1_000;
 const LOCAL_CODEX_OAUTH_FLAG = "R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL";
 const LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_FLAG = "R2STUDIO_LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_EXPERIMENTAL";
 const LOCAL_CODEX_OAUTH_DEFAULT_MODEL = "gpt-5.3-codex-spark";
+export const CODEX_EXECUTION_BRIDGE_URL_ENV = "R2STUDIO_CODEX_EXECUTION_BRIDGE_URL";
+export const CODEX_EXECUTION_BRIDGE_TOKEN_ENV = "R2STUDIO_CODEX_EXECUTION_BRIDGE_TOKEN";
+const CODEX_EXECUTION_BRIDGE_TOKEN_MIN_BYTES = 32;
 
 export function codexRunDirectoryPrefix(slug: string): string {
   // DB 외부 입력이 임시 디렉터리의 부모를 바꾸지 못하게 ASCII basename으로 축소한다.
@@ -113,7 +116,7 @@ export class CodexCliRuntime implements LlmRuntime {
     let executionFailure: unknown;
     try {
       const schemaPath = join(runDirectory, "heartbeat.schema.json"); const outputPath = join(runDirectory, "result.json");
-      await writeFile(schemaPath, JSON.stringify(toJsonSchema()), "utf8");
+      await writeFile(schemaPath, JSON.stringify(runtimeResultJsonSchema()), "utf8");
       const args = ["exec", "--ignore-user-config", "--json", "--cd", workspace, "--sandbox", sandboxFor(input.agent.allowedTools), "--output-schema", schemaPath, "--output-last-message", outputPath, "--skip-git-repo-check"];
       // 네트워크는 명시적으로 web 권한을 받은 조사 업무에만 열어, 파일 작업 권한이 곧 외부 접근 권한이 되지 않게 한다.
       if (input.agent.allowedTools.includes("web")) args.push("-c", "sandbox_workspace_write.network_access=true");
@@ -159,7 +162,7 @@ export class LocalCodexOauthReadOnlyRuntime implements LlmRuntime {
     try {
       const schemaPath = join(runDirectory, "heartbeat.schema.json");
       const outputPath = join(runDirectory, "result.json");
-      await writeFile(schemaPath, JSON.stringify(toJsonSchema()), "utf8");
+      await writeFile(schemaPath, JSON.stringify(runtimeResultJsonSchema()), "utf8");
       const args = [
         "exec", "--ephemeral", "--ignore-user-config", "--json", "--cd", workspace,
         "--sandbox", localCodexOauthWorkspaceWriteExperimentalEnabled() ? "workspace-write" : "read-only", "--output-schema", schemaPath, "--output-last-message", outputPath,
@@ -233,6 +236,70 @@ export class HttpLlmRuntime implements LlmRuntime {
   }
 }
 
+/**
+ * macOS host의 OAuth를 Docker Worker로 복사하지 않고, loopback 전용 bridge에만
+ * 실행 요청을 넘긴다. 이 경로는 저위험 evidence-only 업무에만 쓰며 일반 HTTP
+ * runtime의 public egress allowlist를 우회하는 용도로 사용할 수 없다.
+ */
+export class HostCodexOauthBridgeRuntime implements LlmRuntime {
+  public constructor(private readonly config = loadCodexExecutionBridgeConfig()) {}
+
+  public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
+    const response = await fetch(this.config.endpoint, {
+      method: "POST",
+      headers: { authorization: `Bearer ${this.config.token}`, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(redactValue(httpRuntimePayload(input))),
+      redirect: "error",
+      signal: runtimeAbortSignal(input)
+    });
+    if (!response.ok) throw new Error(`로컬 Codex 실행 bridge HTTP ${response.status}`);
+    return runtimeResultSchema.parse(redactValue(await response.json()));
+  }
+}
+
+interface CodexExecutionBridgeConfig {
+  endpoint: string;
+  healthEndpoint: string;
+  token: string;
+}
+
+export function codexExecutionBridgeConfigured(environment: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  return environment[CODEX_EXECUTION_BRIDGE_URL_ENV] !== undefined || environment[CODEX_EXECUTION_BRIDGE_TOKEN_ENV] !== undefined;
+}
+
+export function loadCodexExecutionBridgeConfig(environment: Readonly<Record<string, string | undefined>> = process.env): CodexExecutionBridgeConfig {
+  const rawEndpoint = environment[CODEX_EXECUTION_BRIDGE_URL_ENV]?.trim();
+  const token = environment[CODEX_EXECUTION_BRIDGE_TOKEN_ENV]?.trim();
+  if (!rawEndpoint || !token) throw new Error(`${CODEX_EXECUTION_BRIDGE_URL_ENV}과 ${CODEX_EXECUTION_BRIDGE_TOKEN_ENV}을 함께 설정해야 합니다.`);
+  if (Buffer.byteLength(token, "utf8") < CODEX_EXECUTION_BRIDGE_TOKEN_MIN_BYTES) throw new Error(`${CODEX_EXECUTION_BRIDGE_TOKEN_ENV}은 최소 ${CODEX_EXECUTION_BRIDGE_TOKEN_MIN_BYTES} byte의 무작위 값이어야 합니다.`);
+  let endpoint: URL;
+  try { endpoint = new URL(rawEndpoint); } catch { throw new Error(`${CODEX_EXECUTION_BRIDGE_URL_ENV}이 올바른 URL이 아닙니다.`); }
+  const host = endpoint.hostname.toLowerCase().replace(/\.$/u, "");
+  if (endpoint.protocol !== "http:" || !["host.docker.internal", "localhost", "127.0.0.1"].includes(host)
+    || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== "/v1/runtime") {
+    throw new Error(`${CODEX_EXECUTION_BRIDGE_URL_ENV}은 query 없는 http://host.docker.internal:<port>/v1/runtime 또는 local loopback endpoint여야 합니다.`);
+  }
+  if (!endpoint.port || !Number.isSafeInteger(Number(endpoint.port)) || Number(endpoint.port) < 1024 || Number(endpoint.port) > 65_535) {
+    throw new Error(`${CODEX_EXECUTION_BRIDGE_URL_ENV}에는 1024~65535 포트가 필요합니다.`);
+  }
+  const health = new URL(endpoint);
+  health.pathname = "/health";
+  return { endpoint: endpoint.toString(), healthEndpoint: health.toString(), token };
+}
+
+export async function preflightCodexExecutionBridge(environment: Readonly<Record<string, string | undefined>> = process.env): Promise<void> {
+  const config = loadCodexExecutionBridgeConfig(environment);
+  let response: Response;
+  try {
+    response = await fetch(config.healthEndpoint, { headers: { authorization: `Bearer ${config.token}`, accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(5_000) });
+  } catch (error: unknown) {
+    throw new Error(`로컬 Codex 실행 bridge health 요청 실패: ${redactText(error instanceof Error ? error.message : String(error))}`);
+  }
+  if (!response.ok) throw new Error(`로컬 Codex 실행 bridge health HTTP ${response.status}`);
+  const payload = await response.json().catch(() => null) as { ok?: unknown } | null;
+  if (!payload || payload.ok !== true) throw new Error("로컬 Codex 실행 bridge health 응답이 올바르지 않습니다.");
+}
+
 function httpRuntimePayload(input: RuntimeInvocation): Record<string, unknown> {
   const workspace = workspaceReferenceForAgent(input.agent);
   return {
@@ -263,7 +330,7 @@ export class DeterministicRuntime implements LlmRuntime {
 
 export function selectRuntime(agent: RuntimeAgent, runnerClient: RunnerClient = createRunnerClientFromEnvironment()): LlmRuntime {
   if (agent.runtimeType === "openai_responses") return new OpenAIResponsesRuntime();
-  if (agent.runtimeType === "codex_cli") return localCodexOauthExperimentalEnabled() ? new LocalCodexOauthReadOnlyRuntime() : new RunnerCodexRuntime(runnerClient);
+  if (agent.runtimeType === "codex_cli") return codexExecutionBridgeConfigured() ? new HostCodexOauthBridgeRuntime() : localCodexOauthExperimentalEnabled() ? new LocalCodexOauthReadOnlyRuntime() : new RunnerCodexRuntime(runnerClient);
   if (agent.runtimeType === "http") { if (!process.env.LLM_RUNTIME_URL) throw new Error("LLM_RUNTIME_URL이 필요합니다."); return new HttpLlmRuntime(validateHttpRuntimeEndpoint(process.env.LLM_RUNTIME_URL), process.env.LLM_RUNTIME_TOKEN); }
   return new DeterministicRuntime();
 }
@@ -404,15 +471,16 @@ function extractJsonObject(stdout: string): unknown | undefined {
   const start = stdout.lastIndexOf("{"); if (start < 0) return undefined; try { return JSON.parse(stdout.slice(start)); } catch { return undefined; }
 }
 function completeCodexResult(result: RuntimeResult, input: RuntimeInvocation): RuntimeResult { const task = input.task as { title?: string } | null; return { ...result, taskPatch: result.taskPatch ?? (task ? { status: "in_progress", nextAction: "산출물과 검증 근거를 다음 checkpoint에 보강한다." } : undefined), checkpoint: result.checkpoint ?? (task ? { artifacts: [], verification: [], blockers: [], nextAction: "산출물과 검증 근거를 다음 checkpoint에 보강한다." } : undefined) }; }
-function toJsonSchema(): object {
+export function runtimeResultJsonSchema(): object {
   const text = { type: "string" };
   const textList = { type: "array", items: text };
   return {
-    type: "object", additionalProperties: false, required: ["summary", "taskPatch", "checkpoint", "memoryCandidates"], properties: {
+    type: "object", additionalProperties: false, required: ["summary", "taskPatch", "checkpoint", "memoryCandidates", "collaborationRequests"], properties: {
       summary: text,
       taskPatch: { type: "object", additionalProperties: false, required: ["status", "nextAction"], properties: { status: { type: "string", enum: ["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed"] }, nextAction: text } },
       checkpoint: { type: "object", additionalProperties: false, required: ["artifacts", "verification", "blockers", "nextAction"], properties: { artifacts: textList, verification: textList, blockers: textList, nextAction: text } },
-      memoryCandidates: { type: "array", items: { type: "object", additionalProperties: false, required: ["title", "claim", "evidence", "reuseWhen", "confidence", "visibility"], properties: { title: text, claim: text, evidence: text, reuseWhen: text, confidence: { type: "number" }, visibility: { type: "string", enum: ["personal", "shared"] } } } }
+      memoryCandidates: { type: "array", items: { type: "object", additionalProperties: false, required: ["title", "claim", "evidence", "reuseWhen", "confidence", "visibility"], properties: { title: text, claim: text, evidence: text, reuseWhen: text, confidence: { type: "number" }, visibility: { type: "string", enum: ["personal", "shared"] } } } },
+      collaborationRequests: { type: "array", items: { type: "object", additionalProperties: false, required: ["toAgentSlug", "kind", "message"], properties: { toAgentSlug: text, kind: { type: "string", enum: ["review", "reuse", "consultation"] }, message: text } } }
     }
   };
 }

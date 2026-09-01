@@ -131,6 +131,12 @@ Web의 한 줄 지시는 API의 `POST /api/commands`로 들어간다. API는 활
 
 OpenAI API key가 없을 때에는 macOS host의 `planner-bridge`가 localhost-only로 실행하는 Codex OAuth 경로를 사용할 수 있다. Compose API는 `host.docker.internal`의 브리지와 token으로만 통신하며, 브리지는 `codex exec --ephemeral --ignore-user-config --sandbox read-only`를 고정한다. 브리지는 DB·API session·Runner credential을 받지 않고 plan JSON만 반환한다.
 
+동일 host bridge는 `R2STUDIO_CODEX_EXECUTION_BRIDGE_URL`이 설정된 경우 `codex_cli` 직원의 저위험 `evidence_only` 실행도 수행한다. Worker는 고정된 `http://host.docker.internal:<port>/v1/runtime`과 bearer token만 사용하며 bridge는 host의 승인된 logical workspace를 다시 resolve한 뒤 `workspace-write` sandbox를 해당 workspace 하나에 한정한다. 결과는 Runtime JSON schema로 검증되어 checkpoint·협업 요청·project 지식 후보로만 DB에 기록된다. OAuth credential·DB credential·runner token은 서로 전달하지 않는다. 이 bridge는 live candidate writer/provider나 source apply 권한이 아니므로 `candidate_required` 계약의 sealed receipt gate를 대체하지 않는다.
+
+bridge가 verifier artifact를 workspace에 남긴 경우 Worker는 verifier batch 직전에 trusted runner stage 재발행을 요청한다. 따라서 raw workspace를 직접 읽는 것은 stager뿐이며 runner job은 새 immutable generation에서만 artifact를 확인한다.
+
+macOS Documents TCC와 Codex sandbox가 결합해 read-only QA artifact조차 열지 못하는 local workstation에는, 사용자 승인 하의 `danger-full-access` bridge opt-in이 있다. 이 값은 bridge process의 Codex shell sandbox만 확장하며 Worker 계약·candidate gate·외부 action gate를 해제하지 않는다. 운영 배포나 `candidate_required` source 변경에는 사용할 수 없다.
+
 Planner는 실행 계약을 생성할 권한이 없다. API가 조사·계획 전용 `evidence_only`, `filesystem`, `low`, 외부 action 0 계약을 고정한다. 따라서 한 줄 지시는 운영 계획을 만들고 기존 Worker에게 checkout 가능한 첫 업무를 제공하지만, 외부 행동이나 source 변경 권한을 자동으로 넓히지 않는다. 실제 수행 가능 여부는 직원 Runtime·workspace·runner preflight가 별도로 판정한다.
 
 ## Third-party prompt library
