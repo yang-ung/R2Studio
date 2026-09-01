@@ -1644,7 +1644,7 @@ export class CompanyWorker {
       const path = `projects/${projectSlug}/knowledge/${knowledgePathSegment(title)}-${randomUUID().slice(0, 8)}`;
       await client.query(
         "INSERT INTO wiki_pages (company_id, path, title, body_markdown, category, scope, scope_ref, tags, authority, source, source_agent_id, source_project_id) VALUES ($1, $2, $3, $4, 'knowledge', 'project', $5, $6, 'learned', 'agent_autonomous', $7, $8)",
-        [COMPANY_ID, path, title, `## 주장\n\n${claim}\n\n## 근거\n\n${evidence}\n\n## 재사용 조건\n\n${reuseWhen}`, projectSlug, knowledgeTags(title, claim, evidence, reuseWhen), agentId, projectId]
+        [COMPANY_ID, path, title, `## 주장\n\n${claim}\n\n## 근거\n\n${evidence}\n\n## 재사용 조건\n\n${reuseWhen}`, projectSlug, JSON.stringify(knowledgeTags(title, claim, evidence, reuseWhen)), agentId, projectId]
       );
     }
   }

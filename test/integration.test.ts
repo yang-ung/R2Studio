@@ -76,6 +76,7 @@ interface AgentSnapshot {
   id: string;
   status: string;
   runtimeType: "deterministic" | "openai_responses" | "codex_cli" | "http";
+  heartbeatMode: "task_assigned" | "executive";
   lastHeartbeatAt: Date | null;
   workspacePath: string | null;
   workspaceRootKey: string | null;
@@ -426,7 +427,7 @@ test("API readiness는 공개 liveness와 달리 migration·인증·build revisi
     reasons: string[];
   };
   assert.equal(body.ready, true);
-  assert.equal(body.authMode, "preprovisioned");
+  assert.equal(body.authMode, process.env.R2STUDIO_AUTH_MODE ?? "bootstrap");
   assert.notEqual(body.buildRevision, "development-unverified");
   assert.equal(body.expectedBuildRevision, body.buildRevision);
   if (process.env.R2STUDIO_BUILD_REVISION) assert.equal(body.buildRevision, process.env.R2STUDIO_BUILD_REVISION);
@@ -1391,8 +1392,10 @@ test("게임 개발 지식은 Project Wiki에 태그와 함께 저장되고 후�
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const priorAgents = await snapshotAgents(pool);
   const title = `NEON FALL 하드 드롭 지식 ${randomUUID()}`;
+  const projectSlug = `integration-core-${randomUUID().replaceAll("-", "")}`;
   let firstTaskId: string | undefined;
   let secondTaskId: string | undefined;
+  let projectId: string | undefined;
   let savedPath: string | undefined;
   const observedWiki: unknown[][] = [];
   const runtime: LlmRuntime = {
@@ -1416,7 +1419,10 @@ test("게임 개발 지식은 Project Wiki에 태그와 함께 저장되고 후�
   try {
     await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
     await activateAgentForWorker(pool, builderAgentId, ["filesystem", "test"]);
-    const first = await pool.query<{ id: string }>("INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, project_slug, priority, requires_review) VALUES ($1, $2, $3, $4, $5, 'core', 1, false) RETURNING id", [COMPANY_ID, builderAgentId, "네온 테트리스 하드 드롭 구현", "브라우저 게임에서 하드 드롭 조작과 점수를 검증한다.", "스페이스 입력을 실행한다."]);
+    const project = await pool.query<{ id: string }>("INSERT INTO projects (company_id, slug, name, description) VALUES ($1, $2, $3, $4) RETURNING id", [COMPANY_ID, projectSlug, "Integration Core Game", "Project Wiki 범위와 재주입을 검증하는 격리 프로젝트입니다."]);
+    projectId = project.rows[0]?.id;
+    assert.ok(projectId);
+    const first = await pool.query<{ id: string }>("INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, project_slug, priority, requires_review) VALUES ($1, $2, $3, $4, $5, $6, 1, false) RETURNING id", [COMPANY_ID, builderAgentId, "네온 테트리스 하드 드롭 구현", "브라우저 게임에서 하드 드롭 조작과 점수를 검증한다.", "스페이스 입력을 실행한다.", projectSlug]);
     firstTaskId = first.rows[0]?.id;
     assert.ok(firstTaskId);
     assert.equal(await workerWithTestRunner(pool, runtime).tick(), 1);
@@ -1424,16 +1430,16 @@ test("게임 개발 지식은 Project Wiki에 태그와 함께 저장되고 후�
     const saved = await pool.query<{ path: string; tags: string[]; scope: string; scopeRef: string | null; sourceProjectId: string | null }>("SELECT path, tags, scope::text AS scope, scope_ref AS \"scopeRef\", source_project_id AS \"sourceProjectId\" FROM wiki_pages WHERE company_id = $1 AND title = $2", [COMPANY_ID, title]);
     assert.equal(saved.rowCount, 1);
     savedPath = saved.rows[0]?.path;
-    assert.match(savedPath ?? "", /^projects\/core\/knowledge\//u);
+    assert.match(savedPath ?? "", new RegExp(`^projects/${projectSlug}/knowledge/`, "u"));
     assert.equal(saved.rows[0]?.scope, "project");
-    assert.equal(saved.rows[0]?.scopeRef, "core");
+    assert.equal(saved.rows[0]?.scopeRef, projectSlug);
     assert.ok(saved.rows[0]?.sourceProjectId);
     assert.ok(saved.rows[0]?.tags.includes("하드"));
     assert.ok(saved.rows[0]?.tags.includes("드롭"));
 
     await pool.query("UPDATE tasks SET status = 'done' WHERE id = $1", [firstTaskId]);
     await pool.query("UPDATE agents SET last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
-    const second = await pool.query<{ id: string }>("INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, project_slug, priority, requires_review) VALUES ($1, $2, $3, $4, $5, 'core', 1, false) RETURNING id", [COMPANY_ID, builderAgentId, "하드 드롭 점수 회귀", "저장된 하드 드롭 조작 지식으로 점수 회귀를 확인한다.", "스페이스 입력을 재현한다."]);
+    const second = await pool.query<{ id: string }>("INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, project_slug, priority, requires_review) VALUES ($1, $2, $3, $4, $5, $6, 1, false) RETURNING id", [COMPANY_ID, builderAgentId, "하드 드롭 점수 회귀", "저장된 하드 드롭 조작 지식으로 점수 회귀를 확인한다.", "스페이스 입력을 재현한다.", projectSlug]);
     secondTaskId = second.rows[0]?.id;
     assert.ok(secondTaskId);
     assert.equal(await workerWithTestRunner(pool, runtime).tick(), 1);
@@ -1446,6 +1452,7 @@ test("게임 개발 지식은 Project Wiki에 태그와 함께 저장되고 후�
       await pool.query("DELETE FROM heartbeat_runs WHERE task_id = ANY($1::uuid[])", [taskIds]);
       await pool.query("DELETE FROM tasks WHERE id = ANY($1::uuid[])", [taskIds]);
     }
+    if (projectId) await pool.query("DELETE FROM projects WHERE id = $1", [projectId]);
     await restoreAgents(pool, priorAgents);
     await pool.end();
   }
@@ -1519,6 +1526,7 @@ test("owner API는 legacy Agent를 logical workspace로 전환해 Worker 실행�
     const updated = await request<{ workspaceRootKey: string | null; workspaceRelativePath: string | null }>(`/api/agents/${builderAgentId}/policy`, "PATCH", {
       runtimeType: builder.runtimeType,
       model: builder.model,
+      heartbeatMode: "task_assigned",
       wakeIntervalSeconds: builder.wakeIntervalSeconds,
       maxRuntimeSeconds: builder.maxRuntimeSeconds,
       maxMonthlyCents: builder.maxMonthlyCents,
@@ -2486,7 +2494,7 @@ test("Reviewer verifier도 같은 run·계약·agent lock이 유지될 때만 le
     ]);
     assert.equal(reviewerLeaseExtended, true);
     assert.equal(reviewerRun.rows[0]?.status, "succeeded");
-    assert.deepEqual(state.rows[0], { status: "in_review", lockId: null });
+    assert.deepEqual(state.rows[0], { status: "done", lockId: null });
   } finally {
     if (issueId) {
       await pool.query("DELETE FROM issue_verification_runs WHERE issue_id = $1", [issueId]);
@@ -2821,7 +2829,7 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
     await writeFile(report, "verified report", "utf8");
     await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
     await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, basename(workspace), JSON.stringify(["filesystem", "git", "test"])]);
-    const candidate = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Registry PASS Issue", description: "Worker와 Reviewer가 동일 registry를 독립 실행합니다.", acceptanceCriteria: [workspaceCriterion("report", "report.md")], executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 8, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 3, maxExternalActions: 0 } }), priority: 1 });
+    const candidate = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Registry PASS Issue", description: "Worker와 Reviewer가 동일 registry를 독립 실행합니다.", acceptanceCriteria: [workspaceCriterion("report", "report.md")], executionContract: executionContract({ allowedTools: ["filesystem"], riskClass: "medium", budget: { maxIterations: 8, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 3, maxExternalActions: 0 } }), priority: 1 });
     issueIds.push(candidate.id);
     const runtimeCheckpoint = { artifacts: ["https://example.com/untrusted"], verification: [`sh -c touch ${sentinel}`], blockers: [], nextAction: "검토 요청" };
     const firstRuntime = new FixedRuntime(runtimeCheckpoint);
@@ -2889,7 +2897,7 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
     const rejectedAfterPass = await request<{ status: string; statusVersion: number }>(`/api/issues/${candidate.id}/review`, "POST", { decision: "reject", expectedStatusVersion: builderState.rows[0]?.statusVersion, comment: "동일 계약의 재실행과 Reviewer freshness를 검증하기 위해 반려한다." });
     assert.equal(rejectedAfterPass.status, "blocked");
     assert.equal(rejectedAfterPass.statusVersion, 4);
-    const revisedContract = await request<{ statusVersion: number; executionContractRevision: number }>(`/api/issues/${candidate.id}/execution-contract`, "PUT", { expectedStatusVersion: rejectedAfterPass.statusVersion, executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 8, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 3, maxExternalActions: 0 } }), comment: "Reviewer 반려 뒤 새 execution contract revision을 등록한다." });
+    const revisedContract = await request<{ statusVersion: number; executionContractRevision: number }>(`/api/issues/${candidate.id}/execution-contract`, "PUT", { expectedStatusVersion: rejectedAfterPass.statusVersion, executionContract: executionContract({ allowedTools: ["filesystem"], riskClass: "medium", budget: { maxIterations: 8, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 3, maxExternalActions: 0 } }), comment: "Reviewer 반려 뒤 새 execution contract revision을 등록한다." });
     assert.equal(revisedContract.executionContractRevision, 2);
     assert.equal(revisedContract.statusVersion, 5);
     const resumed = await request<{ status: string; statusVersion: number }>(`/api/issues/${candidate.id}/status`, "PATCH", { status: "todo", expectedStatusVersion: revisedContract.statusVersion, comment: "새 execution contract revision으로 재실행한다." });
@@ -2966,14 +2974,14 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
   }
 });
 
-test("할당 업무가 없는 직원은 LLM 실행을 만들지 않고 idle heartbeat만 남긴다", { skip: integrationSkip }, async () => {
+test("할당 업무가 없는 직원은 LLM 실행이나 heartbeat를 만들지 않는다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const priorAgents = await snapshotAgents(pool);
   try {
     await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
     await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
     const before = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE agent_id = $1", [builderAgentId]);
-    assert.equal(await workerWithTestRunner(pool, new DeterministicRuntime()).tick(), 1);
+    assert.equal(await workerWithTestRunner(pool, new DeterministicRuntime()).tick(), 0);
     const after = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE agent_id = $1", [builderAgentId]);
     assert.equal(after.rows[0]?.count, before.rows[0]?.count);
   } finally {
@@ -3315,22 +3323,22 @@ function quoteSqlLiteral(value: string): string {
 }
 
 async function snapshotAgents(pool: pg.Pool): Promise<AgentSnapshot[]> {
-  const result = await pool.query<AgentSnapshot>("SELECT id, status, runtime_type AS \"runtimeType\", last_heartbeat_at AS \"lastHeartbeatAt\", workspace_path AS \"workspacePath\", workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\", monthly_spend_cents AS \"monthlySpendCents\", allowed_tools AS \"allowedTools\" FROM agents WHERE company_id = $1", [COMPANY_ID]);
+  const result = await pool.query<AgentSnapshot>("SELECT id, status, runtime_type AS \"runtimeType\", heartbeat_mode AS \"heartbeatMode\", last_heartbeat_at AS \"lastHeartbeatAt\", workspace_path AS \"workspacePath\", workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\", monthly_spend_cents AS \"monthlySpendCents\", allowed_tools AS \"allowedTools\" FROM agents WHERE company_id = $1", [COMPANY_ID]);
   return result.rows;
 }
 
 async function restoreAgents(pool: pg.Pool, agents: readonly AgentSnapshot[]): Promise<void> {
   for (const agent of agents) {
     await pool.query(
-      "UPDATE agents SET status = $1, runtime_type = $2, last_heartbeat_at = $3, workspace_path = $4, workspace_root_key = $5, workspace_relative_path = $6, monthly_spend_cents = $7, allowed_tools = $8 WHERE id = $9",
-      [agent.status, agent.runtimeType, agent.lastHeartbeatAt, agent.workspacePath, agent.workspaceRootKey, agent.workspaceRelativePath, agent.monthlySpendCents, JSON.stringify(agent.allowedTools), agent.id]
+      "UPDATE agents SET status = $1, runtime_type = $2, heartbeat_mode = $3, last_heartbeat_at = $4, workspace_path = $5, workspace_root_key = $6, workspace_relative_path = $7, monthly_spend_cents = $8, allowed_tools = $9 WHERE id = $10",
+      [agent.status, agent.runtimeType, agent.heartbeatMode, agent.lastHeartbeatAt, agent.workspacePath, agent.workspaceRootKey, agent.workspaceRelativePath, agent.monthlySpendCents, JSON.stringify(agent.allowedTools), agent.id]
     );
   }
 }
 
 async function activateAgentForWorker(pool: pg.Pool, agentId: string, allowedTools: readonly string[]): Promise<void> {
   await pool.query(
-    "UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1",
+    "UPDATE agents SET status = 'active', heartbeat_mode = 'task_assigned', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1",
     [agentId, sharedWorkerWorkspaceRelativePath, JSON.stringify(allowedTools)]
   );
 }

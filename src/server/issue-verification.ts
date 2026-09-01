@@ -421,9 +421,12 @@ async function isStoredRunCompletePassing(client: Queryable, criteria: readonly 
     !target
     || !hasRunGeneration(run)
   ) return false;
-  if (requiresControlProfile && (
-    !controlProfileReceipt
-    || !controlProfileVerifierDigest
+  if (requiresControlProfile && !controlProfileReceipt) return false;
+  // receipt가 존재하는 순간 어떤 criterion 조합이든 저장된 run의 immutable target에
+  // 다시 결속해야 한다. workspace.file 전용 batch라는 이유로 이 결속을 건너뛰면
+  // DB 사후 변조 receipt가 사람 승인 경로를 통과할 수 있다.
+  if (controlProfileReceipt && (
+    !controlProfileVerifierDigest
     || controlProfileReceipt.verifierDefinitionDigest !== controlProfileVerifierDigest
     || controlProfileReceipt.workspaceFingerprint !== run.workspaceFingerprint
     || controlProfileReceipt.generation.generationId !== run.generationId

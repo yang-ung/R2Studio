@@ -81,6 +81,11 @@ services:
       R2STUDIO_PLANNER_BRIDGE_URL: ${R2STUDIO_PLANNER_BRIDGE_URL:-}
       R2STUDIO_PLANNER_BRIDGE_TOKEN: ${R2STUDIO_PLANNER_BRIDGE_TOKEN:-}
       R2STUDIO_WORKSPACE_ROOTS_JSON: '${R2STUDIO_WORKSPACE_ROOTS_JSON:-{"agents":"/app/runtime/agents","projects":"/app/runtime/projects"}}'
+    volumes:
+      # Project 생성은 logical workspace를 검증한 뒤 이 root 안에만 디렉터리를 만든다.
+      # runner-stage가 같은 host source를 읽으므로 API가 만든 Project를 다음 stage에서
+      # 즉시 관찰할 수 있어야 한다.
+      - ${R2STUDIO_PROJECT_WORKSPACE_HOST_PATH:-./runtime/projects}:/app/runtime/projects:rw
     ports: ["127.0.0.1:${R2STUDIO_API_PORT-3001}:3001"]
     depends_on:
       bootstrap: { condition: service_completed_successfully }

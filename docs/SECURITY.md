@@ -62,6 +62,7 @@ HTTP allowlist는 fetch 직전 URL 검증일 뿐 DNS pinning, hostname 재해석
 - `019`은 `pg_default_acl`의 global·public scope와 relation/sequence/function/type/schema default를 검사한다. owner 자신 외 grant 또는 owner에게도 부여된 grant option은 허용하지 않는다. global ACL 행이 없는 PostgreSQL 기본 `PUBLIC EXECUTE`도 effective ACL로 계산해 runtime startup에서 차단한다. 반면 fresh init과 bootstrap의 표준 baseline 설정 전에는 그 암묵값만 허용해 두 owner의 global PUBLIC default를 revoke하고, 명시 default-ACL drift는 자동 회수하지 않는다.
 - tenant 및 tenant-derived relation은 RLS policy를 사용하고, company ID가 있는 관계는 tenant-qualified composite FK로, company ID가 없는 파생 관계는 schema-owner `SECURITY DEFINER` trigger로 같은-company를 강제한다. `018`은 기존 위반 row를 preflight에서 보고하고 transaction 전체를 중단한다. API/Worker role의 context 없는 query, foreign direct/indirect write, auth table direct select는 PostgreSQL integration verifier가 거부를 확인한다. `FORCE ROW LEVEL SECURITY`는 controlled maintenance 경로가 없으므로 아직 적용하지 않았다.
 - Zod 기반 API 및 Runtime 출력 검증
+- 사람의 Issue 완료 승인 경로는 Reviewer control-profile receipt가 존재하면 criterion 종류와 무관하게 verifier digest, workspace fingerprint, immutable generation ID/content hash/stage format을 다시 대조한다. workspace-file 전용 batch도 receipt 사후 변조를 완료 근거로 사용할 수 없다.
 - 실행 시간과 월 예산 예약 상한, Agent/Issue lease, `FOR UPDATE SKIP LOCKED`, lease 상실 결과의 `superseded` 보존
 - append-only 실행 계약 revision/SHA-256 snapshot과 계약·도구·예산·고위험 preflight fail-closed
 - runner-side `workspace.file.v1`의 일반 파일, symlink 거부, 10 MiB 상한, streaming SHA-256 artifact manifest
