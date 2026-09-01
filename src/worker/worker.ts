@@ -6,7 +6,7 @@ import { clearIssueReviewSource, loadIssueCriteria, loadPinnedReviewSource, pers
 import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
 import { compilePrompt, selectWiki, type CheckpointContext, type CollaboratorContext, type SkillContext, type WikiContext } from "./prompt.js";
 import { createRunnerClientFromEnvironment, type IsolatedRunnerOperation, type RunnerClient } from "./runner-client.js";
-import { codexExecutionBridgeConfigured, localCodexOauthExperimentalEnabled, localCodexOauthReadOnlyPolicyError, preflightCodexExecutionBridge, runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
+import { codexExecutionBridgeConfigured, collectHostGameplayQaEvidence, localCodexOauthExperimentalEnabled, localCodexOauthReadOnlyPolicyError, preflightCodexExecutionBridge, runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
 import { VERIFIER_REGISTRY_DIGEST, criteriaFromInput, evaluateVerificationBatch, getVerifierDefinition, hasResolvedVerificationTarget, hasVerificationGeneration, isCompletePassingBatch, sameResolvedVerificationTarget, type IssueCriterionContract, type VerificationBatch } from "./verifiers.js";
 import { insertIssueCriteria } from "../server/issue-verification.js";
 import { validateWorkspaceReference, WorkspacePolicyError } from "./workspace-policy.js";
@@ -433,13 +433,16 @@ export class CompanyWorker {
       const next = sequence.rows[0]?.next;
       if (!next) throw new Error("게임 플레이 QA Issue 식별자를 생성하지 못했습니다.");
       const criteria = criteriaFromInput([
+        { id: "gameplay-qa-scenario", description: "실제 browser QA에 사용할 entrypoint와 제한된 입력 choreography를 명시한 gameplay-qa-scenario.json이 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "gameplay-qa-scenario.json" } },
+        { id: "gameplay-qa-evidence", description: "host browser가 실제 scenario를 실행한 상태·console 오류·screenshot hash를 기록한 gameplay-qa-evidence.json이 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "gameplay-qa-evidence.json" } },
+        { id: "gameplay-qa-screenshot", description: "실제 browser QA 실행에서 캡처한 gameplay-qa-screenshot.png가 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "gameplay-qa-screenshot.png" } },
         { id: "gameplay-qa-report", description: "실행 환경, 조작 시나리오, 난이도·재미 관찰, 재현 가능한 결함, 다음 권고를 정해진 제목으로 기록한 gameplay-qa-report.md가 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "gameplay-qa-report.md" } }
       ]);
       const created = await client.query<{ id: string; identifier: string; criteriaRevision: number; executionContractRevision: number }>(
         `INSERT INTO issues (company_id, project_id, goal_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority, execution_contract_revision)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 1)
          RETURNING id, identifier, criteria_revision AS "criteriaRevision", execution_contract_revision AS "executionContractRevision"`,
-        [COMPANY_ID, nextGate.projectId, nextGate.goalId, nextGate.assigneeId, `R2-${next}`, `[게임 플레이 QA] ${nextGate.projectName}`, `대표 생산 루프 지시: ${nextGate.projectName}의 실제 플레이 품질을 독립적으로 점검한다. 프로젝트 workspace의 게임 진입점과 구현·기획 문서를 읽고, gameplay-qa-report.md에 아래 Markdown 제목을 모두 작성한다.\n\n## 실행 환경\n## 조작 시나리오\n## 재미·난이도 관찰\n## 재현 가능한 결함\n## 출시 권고\n\n각 관찰은 시나리오·관측값·근거 파일을 연결한다. 브라우저 상호작용을 제공받지 못한 경우 추정으로 통과시키지 말고 제한 사항과 필요한 사람 플레이를 명시한다. 소스 변경, 배포, 외부 발송, 결제, 삭제, 권한 변경은 하지 않는다.`, JSON.stringify(criteria.map((criterion) => criterion.description))]
+        [COMPANY_ID, nextGate.projectId, nextGate.goalId, nextGate.assigneeId, `R2-${next}`, `[게임 플레이 QA] ${nextGate.projectName}`, `대표 생산 루프 지시: ${nextGate.projectName}의 실제 플레이 품질을 독립적으로 점검한다. 프로젝트 workspace에 gameplay-qa-scenario.json을 먼저 준비한다. 이 파일은 entrypoint와 실제 입력 choreography만 가지며, host browser가 별도로 실행해 gameplay-qa-evidence.json과 gameplay-qa-screenshot.png를 만든다. 직원은 이 evidence를 gameplay-qa-report.md의 아래 Markdown 제목에 반영한다.\n\n## 실행 환경\n## 조작 시나리오\n## 재미·난이도 관찰\n## 재현 가능한 결함\n## 출시 권고\n\n각 관찰은 시나리오·관측값·근거 파일을 연결한다. browser evidence가 없으면 추정으로 통과시키지 말고 blocker를 명시한다. 소스 변경, 배포, 외부 발송, 결제, 삭제, 권한 변경은 하지 않는다.`, JSON.stringify(criteria.map((criterion) => criterion.description))]
       );
       const issue = created.rows[0];
       if (!issue) throw new Error("게임 플레이 QA Issue를 생성하지 못했습니다.");
@@ -680,7 +683,7 @@ export class CompanyWorker {
       await this.pool.query("UPDATE heartbeat_runs SET effective_prompt_sha256 = $1 WHERE id = $2 AND status = 'started'", [effectivePromptSha256(context.prompt), runId]);
       // 직원 정책보다 Issue 계약의 실행 시간이 짧으면 계약을 우선해 무한 대기를 막는다.
       const boundedExecutionAgent = { ...executionAgent, maxRuntimeSeconds: Math.min(executionAgent.maxRuntimeSeconds, contract.contract.budget.maxRuntimeSeconds) };
-      const result = redactRuntimeResult(await this.runIssueRuntimeWithCancellationWatch(agent.id, claim, context.runtime, { prompt: context.prompt, agent: boundedExecutionAgent, task: work, wiki: context.wiki, skills: context.skills }));
+      let result = redactRuntimeResult(await this.runIssueRuntimeWithCancellationWatch(agent.id, claim, context.runtime, { prompt: context.prompt, agent: boundedExecutionAgent, task: work, wiki: context.wiki, skills: context.skills }));
       const requestedStatus = result.taskPatch?.status;
       const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
       // legacy criterion은 독립 verifier가 아닌 사람 검토 문장이다. 읽기 전용 조사 결과까지
@@ -693,6 +696,21 @@ export class CompanyWorker {
       const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
       const requiresRunnerVerification = criteria.some((criterion) => criterion.verifierKey !== null && getVerifierDefinition(criterion.verifierKey) !== undefined);
       const workspace = canEvaluate && requiresRunnerVerification ? this.logicalWorkspaceReference(executionAgent) : null;
+      const requiresGameplayEvidence = issue.title.startsWith("[게임 플레이 QA]") && criteria.some((criterion) => criterion.id === "gameplay-qa-evidence");
+      if (canEvaluate && requiresGameplayEvidence) {
+        if (!codexExecutionBridgeConfigured()) throw new Error("게임 플레이 QA는 host browser evidence bridge가 구성되어야 완료할 수 있습니다.");
+        const evidence = await collectHostGameplayQaEvidence(boundedExecutionAgent);
+        if (evidence.consoleErrors.length > 0) throw new Error("게임 플레이 QA browser에서 console 오류가 관찰되었습니다.");
+        if (!result.checkpoint) throw new Error("게임 플레이 QA 완료 후보에는 checkpoint가 필요합니다.");
+        result = {
+          ...result,
+          checkpoint: {
+            ...result.checkpoint,
+            artifacts: [...new Set([...result.checkpoint.artifacts, "gameplay-qa-evidence.json", "gameplay-qa-screenshot.png"])],
+            verification: [...new Set([...result.checkpoint.verification, `host browser QA evidence: ${evidence.scenarioSha256}`, `screenshot sha256: ${evidence.screenshot.sha256}`])]
+          }
+        };
+      }
       // 로컬 Codex가 raw workspace에 만든 산출물은 기존 immutable stage에 없으므로,
       // verifier 직전에 raw source mount를 가진 trusted stager에게 새 generation을 요청한다.
       // Worker는 source 경로나 bytes를 읽지 않으며 Runner가 인증된 control endpoint만 연다.

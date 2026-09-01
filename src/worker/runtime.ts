@@ -257,6 +257,40 @@ export class HostCodexOauthBridgeRuntime implements LlmRuntime {
   }
 }
 
+export interface GameplayQaEvidence {
+  schemaVersion: "gameplay-qa-evidence.v1";
+  entrypoint: string;
+  scenarioSha256: string;
+  state: unknown | null;
+  consoleErrors: unknown[];
+  screenshot: { path: "gameplay-qa-screenshot.png"; sha256: string; bytes: number };
+}
+
+const gameplayQaEvidenceSchema = z.object({
+  schemaVersion: z.literal("gameplay-qa-evidence.v1"),
+  entrypoint: z.string().min(1).max(240),
+  scenarioSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  state: z.unknown().nullable(),
+  consoleErrors: z.array(z.unknown()).max(100),
+  screenshot: z.object({ path: z.literal("gameplay-qa-screenshot.png"), sha256: z.string().regex(/^[a-f0-9]{64}$/), bytes: z.number().int().positive() }).strict()
+}).strict();
+
+/** host bridge가 승인된 logical workspace 안에서만 실제 browser QA evidence를 생성한다. */
+export async function collectHostGameplayQaEvidence(agent: RuntimeAgent): Promise<GameplayQaEvidence> {
+  const config = loadCodexExecutionBridgeConfig();
+  const endpoint = new URL(config.endpoint);
+  endpoint.pathname = "/v1/gameplay-evidence";
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: { authorization: `Bearer ${config.token}`, "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ workspace: workspaceReferenceForAgent(agent) }),
+    redirect: "error",
+    signal: AbortSignal.timeout(55_000)
+  });
+  if (!response.ok) throw new Error(`로컬 게임 QA bridge HTTP ${response.status}`);
+  return gameplayQaEvidenceSchema.parse(redactValue(await response.json()));
+}
+
 interface CodexExecutionBridgeConfig {
   endpoint: string;
   healthEndpoint: string;

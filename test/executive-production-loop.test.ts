@@ -43,7 +43,15 @@ test("대표 생산 루프는 웹 게임 QA Issue를 만들고 게이트를 실�
   assert.ok(issueInsert);
   assert.match(String(issueInsert.values?.[5]), /^\[게임 플레이 QA\]/);
   assert.match(String(issueInsert.values?.[6]), /## 실행 환경/);
-  assert.ok(queries.some((query) => query.text.startsWith("INSERT INTO issue_acceptance_criteria")));
+  assert.match(String(issueInsert.values?.[6]), /gameplay-qa-scenario\.json/);
+  const criteriaInserts = queries.filter((query) => query.text.startsWith("INSERT INTO issue_acceptance_criteria"));
+  assert.equal(criteriaInserts.length, 4);
+  assert.deepEqual(criteriaInserts.map((query) => query.values?.[2]), [
+    "gameplay-qa-scenario",
+    "gameplay-qa-evidence",
+    "gameplay-qa-screenshot",
+    "gameplay-qa-report"
+  ]);
   const gateUpdate = queries.find((query) => query.text.startsWith("UPDATE project_delivery_gates SET status = 'running'"));
   assert.deepEqual(gateUpdate?.values, ["qa-issue-1", "project-1", "00000000-0000-4000-8000-000000000001"]);
 });

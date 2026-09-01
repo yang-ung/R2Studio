@@ -172,6 +172,15 @@ npm run codex-bridge
 
 macOS에서 Project가 `Documents` 아래에 있다면 LaunchAgent는 privacy 권한 때문에 workspace를 읽지 못할 수 있다. 이 경우 LaunchAgent가 아니라 로그인 사용자의 Terminal 세션에서 `npm run codex-bridge:host`를 실행한다. 이 스크립트는 `~/.config/r2studio/planner-bridge.env`만 읽고 bridge token을 command line에 노출하지 않는다.
 
+게임 Project의 실제 플레이 QA도 동일한 localhost-only bridge에서 실행한다. host bridge 환경 파일에 Codex가 설치한 `develop-web-game` Playwright client와 전역 Playwright module 경로를 절대 경로로 설정한다. bridge는 프로젝트의 `gameplay-qa-scenario.json`만 읽고 browser 결과를 해당 workspace의 evidence·screenshot 파일로만 기록한다.
+
+```bash
+R2STUDIO_GAMEPLAY_QA_CLIENT_PATH=/Users/<user>/.codex/skills/develop-web-game/scripts/web_game_playwright_client.js
+R2STUDIO_GAMEPLAY_QA_NODE_PATH=/opt/homebrew/lib/node_modules
+```
+
+통합 테스트는 실행 중인 Compose의 admin 암호를 추정하지 않는다. `R2STUDIO_DATABASE_ADMIN_URL`을 현재 PostgreSQL admin 역할의 실제 localhost DSN으로 설정한 뒤 `npm run test:integration`을 실행한다. 이 값이 없으면 개발 기본 DSN을 시도하며, 이미 초기화된 volume의 암호가 다르면 인증 실패는 테스트 실패로 남는다.
+
 일부 macOS 환경은 Codex의 `workspace-write` sandbox에서도 `Documents` 읽기를 막는다. 사용자 승인으로 로컬 개발 workstation의 저위험 evidence-only 업무만 실행할 때에 한해 host bridge env에 아래 두 값을 함께 둘 수 있다. 이 opt-in은 source apply, candidate receipt, 외부 action을 허용하지 않으며 bridge prompt와 Worker execution contract의 기존 차단은 그대로 적용된다.
 
 ```dotenv

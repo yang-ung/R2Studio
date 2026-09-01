@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { spawn } from "node:child_process";
 import express from "express";
 import { z } from "zod";
@@ -17,6 +17,29 @@ const runtimeInputSchema = z.object({
     maxRuntimeSeconds: z.number().int().min(30).max(7_200), workspace: z.object({ rootKey: z.string(), relativePath: z.string() }).strict()
   }).strict(),
   task: z.unknown(), wiki: z.array(z.unknown()).max(300), skills: z.array(z.unknown()).max(300)
+}).strict();
+const gameplayScenarioStepSchema = z.object({
+  buttons: z.array(z.enum(["left_mouse_button", "right_mouse_button", "up", "down", "left", "right", "enter", "space", "a", "b"])).min(1).max(4),
+  frames: z.number().int().min(1).max(360).default(1),
+  mouse_x: z.number().finite().min(0).max(4_096).optional(),
+  mouse_y: z.number().finite().min(0).max(4_096).optional()
+}).strict();
+const gameplayScenarioSchema = z.object({
+  version: z.literal("gameplay-qa-scenario.v1"),
+  entrypoint: z.string().min(1).max(240).refine(isSafeRelativePath, "entrypoint는 안전한 workspace 상대 경로여야 합니다."),
+  steps: z.array(gameplayScenarioStepSchema).min(1).max(80),
+  pauseMs: z.number().int().min(0).max(5_000).default(250)
+}).strict();
+const gameplayEvidenceInputSchema = z.object({
+  workspace: z.object({ rootKey: z.string().min(1).max(120), relativePath: z.string().min(1).max(500) }).strict()
+}).strict();
+const gameplayEvidenceSchema = z.object({
+  schemaVersion: z.literal("gameplay-qa-evidence.v1"),
+  entrypoint: z.string(),
+  scenarioSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  state: z.unknown().nullable(),
+  consoleErrors: z.array(z.unknown()),
+  screenshot: z.object({ path: z.literal("gameplay-qa-screenshot.png"), sha256: z.string().regex(/^[a-f0-9]{64}$/), bytes: z.number().int().positive() }).strict()
 }).strict();
 const token = process.env.R2STUDIO_PLANNER_BRIDGE_TOKEN?.trim();
 const port = Number.parseInt(process.env.R2STUDIO_PLANNER_BRIDGE_PORT ?? "3004", 10);
@@ -53,6 +76,17 @@ app.post("/v1/runtime", async (request, response) => {
   } catch (error: unknown) {
     console.error(error instanceof Error ? error.message : "Codex runtime 실패");
     response.status(502).json({ error: "Codex 실행 bridge가 업무를 수행하지 못했습니다." });
+  }
+});
+app.post("/v1/gameplay-evidence", async (request, response) => {
+  if (!authorized(request)) return response.status(401).json({ error: "인증되지 않은 게임 QA bridge 요청입니다." });
+  const parsed = gameplayEvidenceInputSchema.safeParse(request.body);
+  if (!parsed.success) return response.status(400).json({ error: "게임 QA bridge 입력 형식이 올바르지 않습니다." });
+  try {
+    response.json(await runGameplayEvidence(parsed.data));
+  } catch (error: unknown) {
+    console.error(error instanceof Error ? error.message : "게임 QA evidence 실패");
+    response.status(502).json({ error: "게임 QA bridge가 실제 브라우저 evidence를 만들지 못했습니다." });
   }
 });
 app.listen(port, "127.0.0.1", () => console.log(`R2Studio Codex bridge listening on 127.0.0.1:${port}`));
@@ -103,6 +137,43 @@ async function runCodexRuntime(input: z.output<typeof runtimeInputSchema>): Prom
   }
 }
 
+/** 게임별 scenario를 고정해 실제 입력·렌더·상태 변화를 QA 근거로 남긴다. */
+async function runGameplayEvidence(input: z.output<typeof gameplayEvidenceInputSchema>): Promise<z.output<typeof gameplayEvidenceSchema>> {
+  const workspace = await resolveWorkspaceReference(input.workspace);
+  const scenarioPath = join(workspace.path, "gameplay-qa-scenario.json");
+  const scenarioText = await readFile(scenarioPath, "utf8");
+  const scenario = gameplayScenarioSchema.parse(JSON.parse(scenarioText));
+  const entrypointPath = safeWorkspaceFile(workspace.path, scenario.entrypoint);
+  await stat(entrypointPath);
+  const clientPath = process.env.R2STUDIO_GAMEPLAY_QA_CLIENT_PATH?.trim();
+  const nodePath = process.env.R2STUDIO_GAMEPLAY_QA_NODE_PATH?.trim();
+  if (!clientPath || !isAbsolute(clientPath)) throw new Error("R2STUDIO_GAMEPLAY_QA_CLIENT_PATH에 절대 경로 Playwright client를 설정해야 합니다.");
+  if (!nodePath || !isAbsolute(nodePath)) throw new Error("R2STUDIO_GAMEPLAY_QA_NODE_PATH에 Playwright를 포함한 절대 NODE_PATH를 설정해야 합니다.");
+  const directory = await mkdtemp(join(tmpdir(), "r2studio-gameplay-qa-"));
+  try {
+    await runProcess(process.execPath, [clientPath, "--url", new URL(`file://${entrypointPath}`).toString(), "--actions-json", JSON.stringify({ steps: scenario.steps }), "--iterations", "1", "--pause-ms", String(scenario.pauseMs), "--screenshot-dir", directory], workspace.path, { ...codexEnvironment(), NODE_PATH: nodePath }, 45_000);
+    const screenshotSource = join(directory, "shot-0.png");
+    const screenshotTarget = safeWorkspaceFile(workspace.path, "gameplay-qa-screenshot.png");
+    const stateText = await readOptionalFile(join(directory, "state-0.json"));
+    const errorsText = await readOptionalFile(join(directory, "errors-0.json"));
+    const screenshotInfo = await stat(screenshotSource);
+    if (!screenshotInfo.isFile() || screenshotInfo.size < 1) throw new Error("게임 QA screenshot이 비어 있습니다.");
+    await copyFile(screenshotSource, screenshotTarget);
+    const evidence = gameplayEvidenceSchema.parse({
+      schemaVersion: "gameplay-qa-evidence.v1",
+      entrypoint: scenario.entrypoint,
+      scenarioSha256: sha256(scenarioText),
+      state: parseJsonOrNull(stateText),
+      consoleErrors: parseJsonArray(errorsText),
+      screenshot: { path: "gameplay-qa-screenshot.png", sha256: sha256(await readFile(screenshotSource)), bytes: screenshotInfo.size }
+    });
+    await writeFile(safeWorkspaceFile(workspace.path, "gameplay-qa-evidence.json"), `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
+    return evidence;
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
 function resolveRuntimeSandbox(): "workspace-write" | "danger-full-access" {
   const requested = process.env.R2STUDIO_CODEX_EXECUTION_BRIDGE_SANDBOX?.trim() || "workspace-write";
   if (requested === "workspace-write") return requested;
@@ -127,6 +198,54 @@ async function runCodex(args: readonly string[], timeoutSeconds: number): Promis
       else reject(new Error(timedOut ? `Codex 실행 시간이 ${timeoutSeconds}초를 초과했습니다.` : `codex exec 종료 코드 ${code}: ${stderr}`));
     });
   });
+}
+
+async function runProcess(command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "ignore", "pipe"], detached: process.platform !== "win32" });
+    let stderr = "";
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGTERM"); else child.kill("SIGTERM");
+    }, timeoutMs);
+    child.stderr.on("data", (chunk: Buffer) => { stderr = `${stderr}${chunk.toString("utf8")}`.slice(-2_000); });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      if (!timedOut && code === 0) resolve();
+      else reject(new Error(timedOut ? `게임 QA browser 실행 시간이 ${timeoutMs}ms를 초과했습니다.` : `게임 QA browser 종료 코드 ${code}: ${stderr}`));
+    });
+  });
+}
+
+function isSafeRelativePath(value: string): boolean {
+  return !value.includes("\0") && !value.includes("\\") && !isAbsolute(value) && value.split("/").every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+function safeWorkspaceFile(workspace: string, relativePath: string): string {
+  if (!isSafeRelativePath(relativePath)) throw new Error("게임 QA artifact 경로가 안전하지 않습니다.");
+  const candidate = join(workspace, relativePath);
+  if (relative(workspace, candidate).startsWith("..")) throw new Error("게임 QA artifact 경로가 workspace 밖입니다.");
+  return candidate;
+}
+
+async function readOptionalFile(path: string): Promise<string | null> {
+  try { return await readFile(path, "utf8"); } catch { return null; }
+}
+
+function parseJsonOrNull(value: string | null): unknown | null {
+  if (!value) return null;
+  try { return JSON.parse(value); } catch { return null; }
+}
+
+function parseJsonArray(value: string | null): unknown[] {
+  const parsed = parseJsonOrNull(value);
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+function sha256(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
 }
 
 function authorized(request: express.Request): boolean {

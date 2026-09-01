@@ -81,6 +81,8 @@ command criterion이 하나라도 있는 `verification_batch`만 `r2studio.proje
 5. 결과가 나빠졌으면 변경을 확대하지 말고 원인을 분류한다.
 6. checkpoint를 저장한 뒤에만 다음 반복으로 넘어간다.
 
+`web_game` 플레이 QA는 `gameplay-qa-scenario.json`에 고정된 입력을 host browser에서 실제 재생하고 `gameplay-qa-evidence.json`·`gameplay-qa-screenshot.png`를 남긴다. 보고서만 있거나 browser console 오류가 있으면 수락 조건을 통과하지 못한다.
+
 Checkpoint는 다음을 포함한다.
 
 ```json
