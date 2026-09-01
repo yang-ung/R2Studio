@@ -50,13 +50,14 @@ const promptProfileInput = z.object({
   agentOverlayMarkdown: z.string().trim().max(50_000).default("")
 });
 const goalInput = z.object({ title: z.string().min(3).max(180), description: z.string().min(10).max(5_000), acceptanceCriteria: z.array(z.string().min(3).max(1_000)).min(1).max(30), ownerAgentId: z.string().uuid().nullable().default(null), parentGoalId: z.string().uuid().nullable().default(null), targetAt: z.string().datetime().nullable().default(null) });
-const projectInput = z.object({ goalId: z.string().uuid().nullable().default(null), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().min(3).max(180), description: z.string().max(5_000).default(""), workspace: z.unknown().nullable().default(null) }).strict();
+const projectInput = z.object({ goalId: z.string().uuid().nullable().default(null), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().min(3).max(180), description: z.string().max(5_000).default(""), deliveryProfile: z.enum(["standard", "web_game"]).default("standard"), workspace: z.unknown().nullable().default(null) }).strict();
 const issueInput = z.object({ projectId: z.string().uuid().nullable().default(null), goalId: z.string().uuid().nullable().default(null), parentIssueId: z.string().uuid().nullable().default(null), assigneeAgentId: z.string().uuid().nullable().default(null), title: z.string().min(3).max(180), description: z.string().min(10).max(10_000), acceptanceCriteria: issueAcceptanceCriteriaInputSchema, executionContract: executionContractInputSchema, priority: z.number().int().min(1).max(5).default(3) });
 const issueCriteriaUpdateInput = z.object({ acceptanceCriteria: issueAcceptanceCriteriaInputSchema, expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
 const issueExecutionContractUpdateInput = z.object({ executionContract: executionContractInputSchema, expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
 const issueStatusInput = z.object({ status: z.enum(["todo", "in_progress", "blocked", "failed", "paused", "cancelled"]), expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
 const issueReviewInput = z.object({ decision: z.enum(["approve", "reject"]), expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000) }).strict();
 const issueCommentInput = z.object({ bodyMarkdown: z.string().trim().min(1).max(5_000) }).strict();
+const gameplayQaDecisionInput = z.object({ decisionNote: z.string().trim().min(10).max(2_000) }).strict();
 const goalStatusInput = z.object({ status: z.enum(["draft", "active", "paused", "achieved", "cancelled"]), comment: z.string().min(3).max(5_000) });
 const companyCommandInput = z.object({ instruction: z.string().trim().min(10).max(5_000) }).strict();
 
@@ -291,12 +292,12 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     response.json(result.rows[0]);
   });
   app.get("/api/projects", async (_request, response) => {
-    const result = await pool.query("SELECT p.id, p.goal_id AS \"goalId\", p.slug, p.name, p.description, p.status, p.workspace_root_key AS \"workspaceRootKey\", p.workspace_relative_path AS \"workspaceRelativePath\", p.updated_at AS \"updatedAt\", g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.company_id = $1 ORDER BY p.updated_at DESC", [currentCompanyId()]);
+    const result = await pool.query("SELECT p.id, p.goal_id AS \"goalId\", p.slug, p.name, p.description, p.delivery_profile AS \"deliveryProfile\", p.status, p.workspace_root_key AS \"workspaceRootKey\", p.workspace_relative_path AS \"workspaceRelativePath\", p.updated_at AS \"updatedAt\", g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.company_id = $1 ORDER BY p.updated_at DESC", [currentCompanyId()]);
     response.json(result.rows);
   });
   app.get("/api/projects/:id/pipeline", async (request, response) => {
-    const projectResult = await pool.query<{ id: string; slug: string; name: string; description: string; status: string; goalTitle: string | null }>(
-      "SELECT p.id, p.slug, p.name, p.description, p.status, g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.id = $1 AND p.company_id = $2",
+    const projectResult = await pool.query<{ id: string; slug: string; name: string; description: string; deliveryProfile: "standard" | "web_game"; status: string; goalTitle: string | null }>(
+      "SELECT p.id, p.slug, p.name, p.description, p.delivery_profile AS \"deliveryProfile\", p.status, g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.id = $1 AND p.company_id = $2",
       [request.params.id, currentCompanyId()]
     );
     const project = projectResult.rows[0];
@@ -337,17 +338,24 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
         };
       })
       .filter((stage): stage is NonNullable<typeof stage> => stage !== null);
-    const gameProject = gameProjectPattern.test(`${project.slug} ${project.name} ${project.description}`);
+    const gateResult = await pool.query<{ status: "pending" | "running" | "needs_approval" | "passed" | "blocked"; qaIssueId: string | null; decisionNote: string | null; decidedAt: string | null }>(
+      "SELECT status, qa_issue_id AS \"qaIssueId\", decision_note AS \"decisionNote\", decided_at AS \"decidedAt\" FROM project_delivery_gates WHERE project_id = $1 AND company_id = $2 AND kind = 'gameplay_qa'",
+      [project.id, currentCompanyId()]
+    );
+    const gate = gateResult.rows[0];
+    const gameProject = project.deliveryProfile === "web_game" || gameProjectPattern.test(`${project.slug} ${project.name} ${project.description}`);
     const gameplayIssues = issues.rows.filter((issue) => pipelineStageForIssue(issue) === "gameplay_qa");
     const gameplayQa = !gameProject
       ? { applicable: false, status: "not_applicable", message: "게임 프로젝트가 아니므로 플레이 QA 게이트를 적용하지 않습니다.", issues: [] }
-      : gameplayIssues.length === 0
-        ? { applicable: true, status: "missing", message: "게임 플레이 QA Issue가 없습니다. 파일·릴리스 검증만으로 재미와 조작감은 통과 처리할 수 없습니다.", issues: [] }
+      : !gate
+        ? { applicable: true, status: "missing", message: "기존 게임에는 플레이 QA 게이트가 아직 생성되지 않았습니다. 대표 Worker가 다음 생산 루프에서 QA 업무를 만듭니다.", issues: gameplayIssues, decisionNote: null, decidedAt: null }
         : {
             applicable: true,
-            status: pipelineStageStatus(gameplayIssues),
-            message: "플레이 QA는 실제 조작 시나리오, 재미·난이도 관찰, 재현 가능한 증거가 모두 기록돼야 합니다.",
-            issues: gameplayIssues
+            status: gate.status,
+            message: gate.status === "pending" ? "대표가 QA 담당자와 수락 조건을 배정할 차례입니다." : gate.status === "running" ? "QA 담당자가 조작 시나리오·난이도·재미 관찰을 보고서와 검증 근거로 남기는 중입니다." : gate.status === "needs_approval" ? "QA 보고서와 독립 검증이 완료되었습니다. 실제 플레이 경험의 최종 수용 여부는 사용자 승인 대상입니다." : gate.status === "passed" ? "사용자가 플레이 QA 결과를 수용했습니다. 대표는 다른 완료 조건도 모두 충족될 때만 프로젝트를 닫습니다." : "QA 게이트가 차단되었습니다. Issue 상세의 근거와 blocker를 확인해야 합니다.",
+            issues: gameplayIssues,
+            decisionNote: gate.decisionNote,
+            decidedAt: gate.decidedAt
           };
     response.json({
       project,
@@ -375,13 +383,38 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     // 첫 업무가 존재하지 않는 workspace에서 막히지 않도록, 검증된 허용 root 안에서만 project directory를 준비한다.
     await ensureWorkspaceReference(workspace);
     const result = await withTransaction(pool, async (client) => {
-      const created = await client.query("INSERT INTO projects (company_id, goal_id, slug, name, description, workspace_root_key, workspace_relative_path) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, slug, name, status, workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\"", [currentCompanyId(), input.goalId, input.slug, input.name, input.description, workspace?.rootKey ?? null, workspace?.relativePath ?? null]);
+      const created = await client.query("INSERT INTO projects (company_id, goal_id, slug, name, description, delivery_profile, workspace_root_key, workspace_relative_path) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, slug, name, delivery_profile AS \"deliveryProfile\", status, workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\"", [currentCompanyId(), input.goalId, input.slug, input.name, input.description, input.deliveryProfile, workspace?.rootKey ?? null, workspace?.relativePath ?? null]);
       const project = created.rows[0];
       if (!project) throw new Error("생성한 Project를 읽지 못했습니다.");
+      if (input.deliveryProfile === "web_game") await client.query("INSERT INTO project_delivery_gates (project_id, company_id, kind) VALUES ($1, $2, 'gameplay_qa')", [project.id, currentCompanyId()]);
       await activity(client, null, "human", null, "project.created", { projectId: project.id });
       return project;
     });
     response.status(201).json(result);
+  });
+  app.post("/api/projects/:id/gameplay-qa/approve", async (request, response) => {
+    requireAnyRole("owner", "approver");
+    const input = gameplayQaDecisionInput.parse(request.body);
+    const result = await withTransaction(pool, async (client) => {
+      const updated = await client.query<{ projectId: string; status: string }>(
+        `UPDATE project_delivery_gates gate
+            SET status = 'passed', decision_note = $1, decided_by_actor_id = $2, decided_at = now()
+           FROM projects project
+          WHERE gate.project_id = project.id AND gate.project_id = $3 AND gate.company_id = $4
+            AND project.delivery_profile = 'web_game' AND gate.kind = 'gameplay_qa'
+            AND gate.status = 'needs_approval'
+            AND EXISTS (SELECT 1 FROM issues issue WHERE issue.id = gate.qa_issue_id AND issue.company_id = gate.company_id AND issue.status = 'done')
+          RETURNING gate.project_id AS "projectId", gate.status`,
+        [input.decisionNote, currentAuth().principalId, request.params.id, currentCompanyId()]
+      );
+      const gate = updated.rows[0];
+      if (!gate) return undefined;
+      await activity(client, null, "human", null, "project.gameplay_qa.approved", { projectId: gate.projectId, decisionNote: input.decisionNote });
+      await audit(client, "human", null, "project.gameplay_qa.approved", { projectId: gate.projectId, decisionNote: input.decisionNote });
+      return gate;
+    });
+    if (!result) return response.status(409).json({ error: "QA Issue의 독립 검증 완료 뒤에만 플레이 QA를 승인할 수 있습니다." });
+    response.json(result);
   });
   app.get("/api/issues", async (request, response) => {
     const projectId = z.string().uuid().optional().parse(request.query.projectId);

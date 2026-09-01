@@ -51,6 +51,7 @@ Company
 | `issue_checkpoints` | 반복 간 구조화 상태 | summary, artifacts, verification 관찰 메모, blockers, next action; 자동 완료 근거는 아님 |
 | `issue_comments` | 상태·리뷰 근거 | agent actor 또는 human `actor_principal_id`와 Markdown 의견을 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `work_products` | 검토 가능한 산출물 | file/url/commit/test_report/document/other |
+| `project_delivery_gates` | 제품 유형별 최종 납품 게이트 | `web_game`의 `gameplay_qa`는 pending/running/needs_approval/passed/blocked, QA Issue와 사용자 수용 메모를 결속 |
 | `wiki_pages` | 장기 지식 | 자율 지식은 Project/repository에 결속된 `project` scope, 중요 지식만 승인 후 저장 |
 | `memory_proposals` | 중요 지식 승인 후보 | confidence 0–1, Project가 없거나 외부·권한·보안 관련 후보만 pending |
 | `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능 |

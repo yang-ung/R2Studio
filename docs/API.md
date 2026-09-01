@@ -188,9 +188,9 @@ Project 생성 본문은 raw host path 대신 선택적인 logical workspace를 
 }
 ```
 
-`workspace`는 `null`일 수 있다. 설정하면 `rootKey`와 `relativePath`만 포함해야 하며, `relativePath`의 절대 경로, `..`, 역슬래시, 빈/`.` segment는 거부된다. `rootKey`는 API process의 `R2STUDIO_WORKSPACE_ROOTS_JSON`에 있어야 한다. 생성 API는 검증된 허용 root 안에서 project directory를 함께 준비한다. 실제 directory·`realpath` containment·symlink escape 검사는 Worker가 아닌 trusted runner stage에서 수행된다. 응답과 `GET /projects`는 `workspaceRootKey`, `workspaceRelativePath`를 반환한다. 이전 `workspacePath` 입력은 더 이상 허용하지 않는다.
+`workspace`는 `null`일 수 있다. 설정하면 `rootKey`와 `relativePath`만 포함해야 하며, `relativePath`의 절대 경로, `..`, 역슬래시, 빈/`.` segment는 거부된다. `rootKey`는 API process의 `R2STUDIO_WORKSPACE_ROOTS_JSON`에 있어야 한다. 생성 API는 검증된 허용 root 안에서 project directory를 함께 준비한다. 실제 directory·`realpath` containment·symlink escape 검사는 Worker가 아닌 trusted runner stage에서 수행된다. `deliveryProfile`은 `standard`(기본) 또는 `web_game`이다. `web_game` 생성은 영속 `gameplay_qa` 납품 게이트를 같이 만들며, 응답과 `GET /projects`는 `workspaceRootKey`, `workspaceRelativePath`, `deliveryProfile`을 반환한다. 이전 `workspacePath` 입력은 더 이상 허용하지 않는다.
 
-`GET /projects/:id/pipeline`은 Issue 제목·역할·부모 관계와 실제 DB evidence를 사용해 `기획`, `구현`, `독립 검증`, `릴리스 점검`, `후속 업무`를 분류한다. 각 단계는 Issue별 담당자·상태와 heartbeat run, verifier run/PASS, work product, meeting, handoff 수를 반환한다. 이는 계획 문장이 아니라 이미 저장된 실행 이력의 읽기 모델이다. 게임으로 식별되는 Project에는 별도 `gameplayQa` gate도 반환한다. `[게임 플레이 QA]`, `플레이 테스트`, `gameplay qa`, `playtest`가 포함된 Issue만 그 gate로 인식하며, 그런 Issue가 없으면 `missing`이다. `missing`은 파일·릴리스 검증 완료와 무관하게 재미·조작감이 검증되지 않았다는 뜻이며, API가 자동 통과로 바꾸지 않는다.
+`GET /projects/:id/pipeline`은 Issue 제목·역할·부모 관계와 실제 DB evidence를 사용해 `기획`, `구현`, `독립 검증`, `릴리스 점검`, `후속 업무`를 분류한다. 각 단계는 Issue별 담당자·상태와 heartbeat run, verifier run/PASS, work product, meeting, handoff 수를 반환한다. 이는 계획 문장이 아니라 이미 저장된 실행 이력의 읽기 모델이다. `web_game` Project의 `gameplayQa`는 `project_delivery_gates`에서 읽는다. 대표는 `pending → running`으로 QA Issue를 자동 배정하고, 그 Issue가 독립 verifier를 통과해 `done`이면 `needs_approval`로 전이한다. 실제 재미·조작감 수용은 자동화하지 않으며, owner/approver가 `POST /projects/:id/gameplay-qa/approve`에 10자 이상 `decisionNote`를 남길 때만 `passed`가 된다. Project 완료 집계는 이 gate가 `passed`가 아니면 거부된다.
 
 Issue 생성 본문:
 

@@ -413,6 +413,15 @@ preflight blocker는 heartbeat run과 Runtime 비용을 만들지 않는다. 같
 - failed Issue run은 activity, checkpoint, `heartbeat_runs`에 같은 `errorClass`/`errorFingerprint`를 남긴다. fingerprint가 같으면 UUID·digest·숫자만 다른 같은 구조의 오류로 보고 먼저 runner/DB/계약 환경을 한 번 수정한 뒤 재개한다. fingerprint 자체는 자동 재시도·backoff 권한이 아니며, Issue는 계속 `blocked`로 남는다.
 - 실패한 Runtime 결과로 업무 상태를 수동 완료 처리하지 않는다.
 
+## 게임 Project 플레이 QA gate
+
+1. `GET /api/projects/:id/pipeline`의 `gameplayQa.status`가 `pending`이면 대표 heartbeat가 다음 tick에서 QA Issue를 자동 배정한다.
+2. `running`이면 QA 담당자의 `gameplay-qa-report.md`와 해당 Issue의 Builder/Reviewer verifier run을 Issue 상세에서 확인한다. `blocked`이면 QA Issue의 preflight·checkpoint blocker를 고쳐 `todo`로 재개한다. 대표가 다음 tick에서 gate를 `running`으로 되돌린다.
+3. QA Issue가 `done`이면 대표가 gate를 `needs_approval`로 전이한다. 이는 자동 실패가 아니라 실제 재미·조작감 수용을 사람에게 남긴 정상 중단점이다.
+4. owner 또는 approver는 프로젝트 화면의 수용 카드 또는 `POST /api/projects/:id/gameplay-qa/approve`에 직접 플레이한 근거와 남은 위험을 10자 이상 기록한다. 이 요청은 QA Issue의 독립 검증 완료가 아니면 `409`로 거부된다.
+5. `passed` 전에는 대표가 web_game Project나 연결 Goal을 완료 집계하지 않는다. 승인 뒤에도 다른 Issue·산출물 조건은 별도로 모두 충족돼야 한다.
+6. 038 이전에 이미 완료된 웹 게임은 039 migration이 `active`로 되돌린다. 이는 과거 완료를 임의로 취소하는 것이 아니라, 당시 존재하지 않았던 필수 플레이 QA 증거를 보충하도록 생산 계약을 정정하는 조치다.
+
 ## 변경 후 검증
 
 ```bash

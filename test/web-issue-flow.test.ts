@@ -41,7 +41,8 @@ test("프로젝트 화면은 실제 Issue 실행 근거와 게임 플레이 QA �
   assert.match(app, /게임 플레이 QA/);
   assert.match(app, /실제 조작 · 재미 관찰 · 재현 증거/);
   assert.match(server, /app\.get\("\/api\/projects\/:id\/pipeline"/);
-  assert.match(server, /파일·릴리스 검증만으로 재미와 조작감은 통과 처리할 수 없습니다/);
+  assert.match(server, /실제 플레이 경험의 최종 수용 여부는 사용자 승인 대상입니다/);
+  assert.match(server, /gameplay-qa\/approve/);
   assert.match(server, /pipelineStageForIssue/);
 });
 

@@ -343,9 +343,124 @@ export class CompanyWorker {
       return;
     }
     if (agent.heartbeatMode === "executive") {
+      await this.runExecutiveProductionLoop(agent);
       await this.runExecutiveMeeting(agent);
       await this.reconcileCompletedProjectsAndGoals(agent);
     }
+  }
+
+  /**
+   * 대표는 게임 Project의 체험 품질을 일반 구현 Issue 뒤에 묻어두지 않는다.
+   * QA 담당자가 만든 보고서와 Reviewer 검증을 먼저 모으고, 재미·조작감의 수용은
+   * 제품 방향에 영향을 주는 결정이므로 사용자 gate에서 멈춘다.
+   */
+  private async runExecutiveProductionLoop(agent: AgentRow): Promise<void> {
+    await withTransaction(this.pool, async (client) => {
+      const blockedGate = await client.query<{ projectId: string; qaIssueId: string; issueStatus: IssueStatus }>(
+        `SELECT gate.project_id AS "projectId", gate.qa_issue_id AS "qaIssueId", issue.status::text AS "issueStatus"
+           FROM project_delivery_gates gate
+           JOIN issues issue ON issue.id = gate.qa_issue_id AND issue.company_id = gate.company_id
+          WHERE gate.company_id = $1 AND gate.kind = 'gameplay_qa' AND gate.status IN ('running', 'blocked')
+            AND issue.status IN ('blocked', 'failed', 'paused', 'cancelled')
+          ORDER BY gate.updated_at ASC
+          FOR UPDATE OF gate SKIP LOCKED
+          LIMIT 1`,
+        [COMPANY_ID]
+      );
+      const stopped = blockedGate.rows[0];
+      if (stopped) {
+        await client.query("UPDATE project_delivery_gates SET status = 'blocked' WHERE project_id = $1 AND company_id = $2", [stopped.projectId, COMPANY_ID]);
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'project.gameplay_qa.blocked', $4)", [COMPANY_ID, stopped.qaIssueId, agent.id, JSON.stringify({ projectId: stopped.projectId, issueId: stopped.qaIssueId, issueStatus: stopped.issueStatus })]);
+      }
+
+      const resumedGate = await client.query<{ projectId: string }>(
+        `SELECT gate.project_id AS "projectId"
+           FROM project_delivery_gates gate
+           JOIN issues issue ON issue.id = gate.qa_issue_id AND issue.company_id = gate.company_id
+          WHERE gate.company_id = $1 AND gate.kind = 'gameplay_qa' AND gate.status = 'blocked'
+            AND issue.status IN ('todo', 'in_progress', 'in_review')
+          ORDER BY gate.updated_at ASC
+          FOR UPDATE OF gate SKIP LOCKED
+          LIMIT 1`,
+        [COMPANY_ID]
+      );
+      if (resumedGate.rows[0]) await client.query("UPDATE project_delivery_gates SET status = 'running' WHERE project_id = $1 AND company_id = $2 AND status = 'blocked'", [resumedGate.rows[0].projectId, COMPANY_ID]);
+
+      const awaitingApproval = await client.query<{ projectId: string; qaIssueId: string }>(
+        `SELECT gate.project_id AS "projectId", gate.qa_issue_id AS "qaIssueId"
+           FROM project_delivery_gates gate
+           JOIN issues issue ON issue.id = gate.qa_issue_id AND issue.company_id = gate.company_id
+          WHERE gate.company_id = $1 AND gate.kind = 'gameplay_qa' AND gate.status = 'running'
+            AND issue.status = 'done'
+          ORDER BY gate.updated_at ASC
+          FOR UPDATE OF gate SKIP LOCKED
+          LIMIT 1`,
+        [COMPANY_ID]
+      );
+      const ready = awaitingApproval.rows[0];
+      if (ready) {
+        await client.query("UPDATE project_delivery_gates SET status = 'needs_approval' WHERE project_id = $1 AND company_id = $2 AND status = 'running'", [ready.projectId, COMPANY_ID]);
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'project.gameplay_qa.awaiting_human_approval', $4)", [COMPANY_ID, ready.qaIssueId, agent.id, JSON.stringify({ projectId: ready.projectId, issueId: ready.qaIssueId, reason: "qa_issue_independently_verified" })]);
+      }
+
+      const pending = await client.query<{ projectId: string; projectSlug: string; projectName: string; goalId: string | null; assigneeId: string; assigneeName: string; assigneeRole: string }>(
+        `SELECT gate.project_id AS "projectId", project.slug AS "projectSlug", project.name AS "projectName", project.goal_id AS "goalId",
+                qa.id AS "assigneeId", qa.name AS "assigneeName", qa.role AS "assigneeRole"
+           FROM project_delivery_gates gate
+           JOIN projects project ON project.id = gate.project_id AND project.company_id = gate.company_id
+           JOIN LATERAL (
+             SELECT candidate.id, candidate.name, candidate.role
+               FROM agents candidate
+              WHERE candidate.company_id = gate.company_id AND candidate.status = 'active' AND candidate.heartbeat_mode = 'task_assigned'
+              ORDER BY CASE
+                WHEN candidate.role ILIKE '%game designer%' OR candidate.role ILIKE '%게임 기획%' THEN 0
+                WHEN candidate.role ILIKE '%qa%' OR candidate.role ILIKE '%test%' THEN 1
+                WHEN candidate.role = 'Reviewer' THEN 2
+                ELSE 3
+              END, candidate.created_at ASC
+              LIMIT 1
+           ) qa ON true
+          WHERE gate.company_id = $1 AND gate.kind = 'gameplay_qa' AND gate.status = 'pending'
+            AND project.status = 'active' AND project.delivery_profile = 'web_game'
+          ORDER BY gate.updated_at ASC
+          FOR UPDATE OF gate SKIP LOCKED
+          LIMIT 1`,
+        [COMPANY_ID]
+      );
+      const nextGate = pending.rows[0];
+      if (!nextGate) return;
+      const sequence = await client.query<{ next: string }>("SELECT nextval('issue_identifier_sequence')::text AS next");
+      const next = sequence.rows[0]?.next;
+      if (!next) throw new Error("게임 플레이 QA Issue 식별자를 생성하지 못했습니다.");
+      const criteria = criteriaFromInput([
+        { id: "gameplay-qa-report", description: "실행 환경, 조작 시나리오, 난이도·재미 관찰, 재현 가능한 결함, 다음 권고를 정해진 제목으로 기록한 gameplay-qa-report.md가 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "gameplay-qa-report.md" } }
+      ]);
+      const created = await client.query<{ id: string; identifier: string; criteriaRevision: number; executionContractRevision: number }>(
+        `INSERT INTO issues (company_id, project_id, goal_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority, execution_contract_revision)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 1)
+         RETURNING id, identifier, criteria_revision AS "criteriaRevision", execution_contract_revision AS "executionContractRevision"`,
+        [COMPANY_ID, nextGate.projectId, nextGate.goalId, nextGate.assigneeId, `R2-${next}`, `[게임 플레이 QA] ${nextGate.projectName}`, `대표 생산 루프 지시: ${nextGate.projectName}의 실제 플레이 품질을 독립적으로 점검한다. 프로젝트 workspace의 게임 진입점과 구현·기획 문서를 읽고, gameplay-qa-report.md에 아래 Markdown 제목을 모두 작성한다.\n\n## 실행 환경\n## 조작 시나리오\n## 재미·난이도 관찰\n## 재현 가능한 결함\n## 출시 권고\n\n각 관찰은 시나리오·관측값·근거 파일을 연결한다. 브라우저 상호작용을 제공받지 못한 경우 추정으로 통과시키지 말고 제한 사항과 필요한 사람 플레이를 명시한다. 소스 변경, 배포, 외부 발송, 결제, 삭제, 권한 변경은 하지 않는다.`, JSON.stringify(criteria.map((criterion) => criterion.description))]
+      );
+      const issue = created.rows[0];
+      if (!issue) throw new Error("게임 플레이 QA Issue를 생성하지 못했습니다.");
+      await insertIssueCriteria(client, issue.id, issue.criteriaRevision, criteria);
+      const contract = await insertIssueExecutionContract(client, {
+        issueId: issue.id,
+        revision: issue.executionContractRevision,
+        contract: {
+          scope: { includePaths: ["."], excludePaths: [], summary: "게임 플레이 품질을 관찰하고 정형 QA 보고서를 남기는 저위험 evidence-only 업무다." },
+          allowedTools: ["filesystem"], riskClass: "low", deliveryMode: "evidence_only", collaborationPlan: [],
+          budget: { maxIterations: 2, maxRuntimeSeconds: 600, maxCostCents: 100, maxFailures: 1, maxExternalActions: 0 },
+          stopConditions: { stopOnScopeViolation: true, stopOnSensitiveInput: true, stopOnApprovalRequired: true, stopOnVerifierConflict: true },
+          rollbackPlan: { strategy: "not_applicable", instructions: "QA 보고서만 workspace에 작성한다. 결함 수정과 릴리스 판단은 별도 Issue로 분리한다." },
+          escalationOwner: "회사 대표 및 사용자"
+        }
+      });
+      await client.query("UPDATE project_delivery_gates SET status = 'running', qa_issue_id = $1 WHERE project_id = $2 AND company_id = $3 AND status = 'pending'", [issue.id, nextGate.projectId, COMPANY_ID]);
+      await client.query("INSERT INTO issue_comments (issue_id, actor_type, actor_id, body_markdown) VALUES ($1, 'agent', $2, $3)", [issue.id, agent.id, `## 대표 배정\n\n${nextGate.assigneeName}(${nextGate.assigneeRole})에게 플레이 QA를 배정했습니다. QA 보고서와 독립 verifier PASS 뒤에도 실제 경험의 최종 수용은 사용자 결정으로 남습니다.`]);
+      await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'executive.gameplay_qa.assigned', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ projectId: nextGate.projectId, qaIssueId: issue.id, qaIssueIdentifier: issue.identifier, assigneeAgentId: nextGate.assigneeId, executionContractDigest: contract.digest })]);
+      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'executive.gameplay_qa.assigned', $3)", [COMPANY_ID, agent.id, JSON.stringify({ projectId: nextGate.projectId, qaIssueId: issue.id, qaIssueIdentifier: issue.identifier, assigneeAgentId: nextGate.assigneeId })]);
+    });
   }
 
   /**
@@ -361,6 +476,7 @@ export class CompanyWorker {
             AND EXISTS (SELECT 1 FROM issues issue WHERE issue.project_id = project.id)
             AND NOT EXISTS (SELECT 1 FROM issues issue WHERE issue.project_id = project.id AND issue.status <> 'done')
             AND EXISTS (SELECT 1 FROM work_products product JOIN issues issue ON issue.id = product.issue_id WHERE issue.project_id = project.id)
+            AND NOT EXISTS (SELECT 1 FROM project_delivery_gates gate WHERE gate.project_id = project.id AND gate.company_id = project.company_id AND gate.status <> 'passed')
           ORDER BY project.updated_at ASC
           FOR UPDATE OF project SKIP LOCKED`,
         [COMPANY_ID]
@@ -379,6 +495,12 @@ export class CompanyWorker {
             AND EXISTS (SELECT 1 FROM issues issue WHERE issue.goal_id = goal.id)
             AND NOT EXISTS (SELECT 1 FROM issues issue WHERE issue.goal_id = goal.id AND issue.status <> 'done')
             AND EXISTS (SELECT 1 FROM work_products product JOIN issues issue ON issue.id = product.issue_id WHERE issue.goal_id = goal.id)
+            AND NOT EXISTS (
+              SELECT 1
+                FROM projects project
+                JOIN project_delivery_gates gate ON gate.project_id = project.id AND gate.company_id = project.company_id
+               WHERE project.goal_id = goal.id AND project.company_id = goal.company_id AND gate.status <> 'passed'
+            )
           ORDER BY goal.updated_at ASC
           FOR UPDATE OF goal SKIP LOCKED`,
         [COMPANY_ID]

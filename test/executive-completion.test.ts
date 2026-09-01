@@ -45,8 +45,10 @@ test("대표는 완료 Issue와 산출물이 모두 있을 때만 Project와 Goa
   const goalSelection = queries.find((query) => query.text.includes("FROM goals goal"));
   assert.ok(projectSelection?.text.includes("NOT EXISTS (SELECT 1 FROM issues issue WHERE issue.project_id = project.id AND issue.status <> 'done')"));
   assert.ok(projectSelection?.text.includes("EXISTS (SELECT 1 FROM work_products product JOIN issues issue ON issue.id = product.issue_id WHERE issue.project_id = project.id)"));
+  assert.ok(projectSelection?.text.includes("FROM project_delivery_gates gate WHERE gate.project_id = project.id"));
   assert.ok(goalSelection?.text.includes("NOT EXISTS (SELECT 1 FROM issues issue WHERE issue.goal_id = goal.id AND issue.status <> 'done')"));
   assert.ok(goalSelection?.text.includes("EXISTS (SELECT 1 FROM work_products product JOIN issues issue ON issue.id = product.issue_id WHERE issue.goal_id = goal.id)"));
+  assert.ok(goalSelection?.text.includes("JOIN project_delivery_gates gate ON gate.project_id = project.id"));
   assert.equal(queries.filter((query) => query.text.startsWith("UPDATE projects")).length, 1);
   assert.equal(queries.filter((query) => query.text.startsWith("UPDATE goals")).length, 1);
   assert.equal(queries.filter((query) => query.text.includes("'project.completed'")).length, 2);
