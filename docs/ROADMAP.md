@@ -243,6 +243,16 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 - 정책 또는 모델 변경 PR에 baseline 대비 결과가 자동 첨부된다.
 - 품질 하락이나 비용 상한 초과 시 CI가 실패한다.
 
+### 게임 플레이 QA 게이트 — 부분 구현
+
+프로젝트 파이프라인은 게임 프로젝트에서 전용 `게임 플레이 QA` Issue의 존재와 상태를 표시한다. 현재 파일·릴리스 verifier PASS는 조작감, 난이도, 재미를 자동 통과로 만들지 않으며 전용 QA Issue가 없으면 `missing`으로 남는다.
+
+추가 구현:
+
+- 실제 브라우저 입력·상태 관찰을 실행하는 격리된 playtest evaluator
+- 플레이 시나리오, 난이도/재미 관찰, 재현 절차와 증거를 구조화한 QA report 계약
+- QA evidence와 사람/Reviewer 최종 판단을 게임 Project 완료 gate에 결속
+
 ### 운영 dashboard — 부분 구현
 
 현재 기본 현황, 직원, 업무, Wiki, 기억, 실행 내역 UI가 있다.
