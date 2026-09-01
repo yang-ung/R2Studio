@@ -4,7 +4,7 @@ import { COMPANY_ID, contextualDatabasePool, runWithDatabaseContext, withTransac
 import { insertIssueExecutionContract, loadIssueExecutionContract, type ExecutionContract, type StoredExecutionContract } from "../server/issue-execution-contract.js";
 import { clearIssueReviewSource, loadIssueCriteria, loadPinnedReviewSource, persistVerificationBatch, pinIssueReviewSource, type PinnedReviewSource } from "../server/issue-verification.js";
 import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
-import { compilePrompt, selectWiki, type CheckpointContext, type SkillContext, type WikiContext } from "./prompt.js";
+import { compilePrompt, selectWiki, type CheckpointContext, type CollaboratorContext, type SkillContext, type WikiContext } from "./prompt.js";
 import { createRunnerClientFromEnvironment, type IsolatedRunnerOperation, type RunnerClient } from "./runner-client.js";
 import { localCodexOauthExperimentalEnabled, localCodexOauthReadOnlyPolicyError, runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
 import { VERIFIER_REGISTRY_DIGEST, criteriaFromInput, evaluateVerificationBatch, getVerifierDefinition, hasResolvedVerificationTarget, hasVerificationGeneration, isCompletePassingBatch, sameResolvedVerificationTarget, type IssueCriterionContract, type VerificationBatch } from "./verifiers.js";
@@ -502,20 +502,21 @@ export class CompanyWorker {
         && Boolean(result.checkpoint)
         && (result.checkpoint?.blockers.length ?? 1) === 0;
       const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
-      const workspace = canEvaluate ? this.logicalWorkspaceReference(executionAgent) : null;
+      const requiresRunnerVerification = criteria.some((criterion) => criterion.verifierKey !== null && getVerifierDefinition(criterion.verifierKey) !== undefined);
+      const workspace = canEvaluate && requiresRunnerVerification ? this.logicalWorkspaceReference(executionAgent) : null;
       // 로컬 Codex가 raw workspace에 만든 산출물은 기존 immutable stage에 없으므로,
       // verifier 직전에 raw source mount를 가진 trusted stager에게 새 generation을 요청한다.
       // Worker는 source 경로나 bytes를 읽지 않으며 Runner가 인증된 control endpoint만 연다.
-      if (canEvaluate && workspace && localCodexOauthExperimentalEnabled() && agent.runtimeType === "codex_cli") {
+      if (canEvaluate && requiresRunnerVerification && workspace && localCodexOauthExperimentalEnabled() && agent.runtimeType === "codex_cli") {
         if (!this.runnerClient.republishStage) throw new Error("현재 Runner client는 stage 재발행 capability를 제공하지 않습니다.");
         await this.runnerClient.republishStage();
       }
       const candidateRequired = contract.contract.deliveryMode === "candidate_required";
-      const candidateReceipt = canEvaluate && workspace
+      const candidateReceipt = canEvaluate && requiresRunnerVerification && workspace
         ? await this.resolveTrustedCandidateReceipt({ issue, runId, contract, workspace })
         : null;
       const candidateReceiptMissing = candidateRequired && canEvaluate && candidateReceipt === null;
-      const verificationBatch = canEvaluate && !candidateReceiptMissing
+      const verificationBatch = canEvaluate && requiresRunnerVerification && !candidateReceiptMissing
         ? candidateReceipt
           ? await evaluateVerificationBatch({
             criteria,
@@ -629,6 +630,7 @@ export class CompanyWorker {
             [COMPANY_ID, agent.id, result.summary, issue.description, issue.description]
           );
         }
+        await this.persistIssueCollaborationRequests(client, agent, issue.id, result.collaborationRequests);
         await this.persistMemoryCandidates(client, agent.id, null, issue.projectId, issue.project_slug, result.memoryCandidates);
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
         await client.query("UPDATE heartbeat_runs SET status = $1, summary = $2, error_message = $3, error_class = $4, error_fingerprint = $5, finished_at = now() WHERE id = $6", [verifierRejectedCompletion ? "failed" : "succeeded", result.summary, failure?.message ?? null, failure?.errorClass ?? null, failure?.errorFingerprint ?? null, runId]);
@@ -1248,16 +1250,50 @@ export class CompanyWorker {
   }
 
   private async loadRuntimeContext(agent: AgentRow, executionAgent: AgentRow, work: TaskRow, checkpointKind: "task" | "issue", checkpointId: string): Promise<{ runtime: LlmRuntime; prompt: string; wiki: WikiContext[]; skills: unknown[] }> {
-    const [company, wiki, checkpoint, skills, handoffs] = await Promise.all([
+    const [company, wiki, checkpoint, skills, collaborators, handoffs] = await Promise.all([
       this.pool.query<{ mission: string }>("SELECT mission FROM companies WHERE id = $1", [COMPANY_ID]),
       this.pool.query<WikiContext>("SELECT path, title, body_markdown AS \"bodyMarkdown\", scope, scope_ref AS \"scopeRef\", tags, authority, expires_at AS \"expiresAt\", updated_at AS \"updatedAt\" FROM wiki_pages WHERE company_id = $1 AND status = 'approved'", [COMPANY_ID]),
       this.pool.query<CheckpointContext>(checkpointKind === "issue" ? "SELECT summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1" : "SELECT summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM task_checkpoints WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1", [checkpointId]),
       this.pool.query<SkillContext>("SELECT s.slug, s.title, s.description, s.content_markdown AS \"contentMarkdown\" FROM skills s JOIN agent_skill_assignments asa ON asa.skill_id = s.id WHERE asa.agent_id = $1 AND asa.enabled = true AND s.status = 'approved' ORDER BY asa.required DESC, s.updated_at DESC", [agent.id]),
+      this.pool.query<CollaboratorContext>("SELECT slug, name, role FROM agents WHERE company_id = $1 AND id <> $2 AND status = 'active' ORDER BY role, name LIMIT 20", [COMPANY_ID, agent.id]),
       this.pool.query<{ fromAgentName: string; issueIdentifier: string; issueTitle: string; kind: string; message: string; workProductTitles: string[] }>("SELECT source.name AS \"fromAgentName\", issue.identifier AS \"issueIdentifier\", issue.title AS \"issueTitle\", handoff.kind, handoff.message, COALESCE(array_agg(DISTINCT product.title) FILTER (WHERE product.id IS NOT NULL), '{}') AS \"workProductTitles\" FROM agent_collaboration_handoffs handoff JOIN agents source ON source.id = handoff.from_agent_id JOIN issues issue ON issue.id = handoff.issue_id LEFT JOIN work_products product ON product.issue_id = issue.id WHERE handoff.company_id = $1 AND handoff.to_agent_id = $2 AND handoff.status IN ('pending', 'accepted') GROUP BY handoff.id, source.name, issue.identifier, issue.title ORDER BY handoff.created_at ASC LIMIT 12", [COMPANY_ID, agent.id])
     ]);
     const selectedWiki = selectWiki(wiki.rows, { departmentSlug: agent.department_slug, agentSlug: agent.slug, projectSlug: work.project_slug, taskText: [work.title, work.objective, work.next_action].join(" ") });
-    const prompt = redactText(compilePrompt({ companyMission: company.rows[0]?.mission ?? "", agent: { name: agent.name, role: agent.role, roleTemplateName: agent.roleTemplateName, roleTemplateMarkdown: agent.roleTemplateMarkdown, agentOverlayMarkdown: agent.agentOverlayMarkdown, departmentPolicy: agent.department_policy, allowedActions: agent.allowed_actions, allowedTools: executionAgent.allowedTools }, task: { title: work.title, objective: work.objective, nextAction: work.next_action, status: work.status }, checkpoint: checkpoint.rows[0], wiki: selectedWiki, skills: skills.rows, handoffs: handoffs.rows }));
+    const prompt = redactText(compilePrompt({ companyMission: company.rows[0]?.mission ?? "", agent: { name: agent.name, role: agent.role, roleTemplateName: agent.roleTemplateName, roleTemplateMarkdown: agent.roleTemplateMarkdown, agentOverlayMarkdown: agent.agentOverlayMarkdown, departmentPolicy: agent.department_policy, allowedActions: agent.allowed_actions, allowedTools: executionAgent.allowedTools }, task: { title: work.title, objective: work.objective, nextAction: work.next_action, status: work.status }, checkpoint: checkpoint.rows[0], wiki: selectedWiki, skills: skills.rows, collaborators: collaborators.rows, handoffs: handoffs.rows }));
     return { runtime: this.fallbackRuntime ?? selectRuntime(executionAgent, this.runnerClient), prompt, wiki: selectedWiki, skills: skills.rows };
+  }
+
+  private async persistIssueCollaborationRequests(
+    client: pg.PoolClient,
+    agent: AgentRow,
+    issueId: string,
+    requests: RuntimeResult["collaborationRequests"]
+  ): Promise<void> {
+    for (const request of requests ?? []) {
+      const recipient = await client.query<{ id: string }>(
+        "SELECT id FROM agents WHERE company_id = $1 AND slug = $2 AND status = 'active' AND id <> $3",
+        [COMPANY_ID, request.toAgentSlug, agent.id]
+      );
+      const recipientId = recipient.rows[0]?.id;
+      if (!recipientId) continue;
+      const created = await client.query<{ id: string }>(
+        `INSERT INTO agent_collaboration_handoffs (company_id, issue_id, from_agent_id, to_agent_id, kind, message)
+         SELECT $1, $2, $3, $4, $5, $6
+          WHERE NOT EXISTS (
+            SELECT 1 FROM agent_collaboration_handoffs
+             WHERE company_id = $1 AND issue_id = $2 AND from_agent_id = $3 AND to_agent_id = $4
+               AND kind = $5 AND message = $6 AND status IN ('pending', 'accepted')
+          )
+         RETURNING id`,
+        [COMPANY_ID, issueId, agent.id, recipientId, request.kind, request.message]
+      );
+      if (created.rows[0]) {
+        await client.query(
+          "INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'agent.collaboration.requested', $4)",
+          [COMPANY_ID, issueId, agent.id, JSON.stringify({ handoffId: created.rows[0].id, toAgentSlug: request.toAgentSlug, kind: request.kind })]
+        );
+      }
+    }
   }
 
   private async projectIdForSlug(client: pg.PoolClient, projectSlug: string): Promise<string | null> {

@@ -10,3 +10,12 @@ test("LLM 결과는 근거 있는 기억 후보만 허용한다", () => {
   assert.equal(parsed.memoryCandidates?.[0]?.confidence, 0.9);
   assert.throws(() => runtimeResultSchema.parse({ summary: "x", memoryCandidates: [{ title: "x", claim: "x", evidence: "", reuseWhen: "x", confidence: 1.1 }] }));
 });
+
+test("LLM 결과는 제한된 협업 요청만 허용한다", () => {
+  const parsed = runtimeResultSchema.parse({
+    summary: "전문 검토가 필요합니다.",
+    collaborationRequests: [{ toAgentSlug: "game-designer", kind: "consultation", message: "핵심 재미 가설의 위험을 검토해 달라." }]
+  });
+  assert.equal(parsed.collaborationRequests?.[0]?.toAgentSlug, "game-designer");
+  assert.throws(() => runtimeResultSchema.parse({ summary: "x", collaborationRequests: [{ toAgentSlug: "../invalid", kind: "review", message: "검토" }] }));
+});

@@ -9,7 +9,7 @@ import { executionContractForResponse, executionContractInputSchema, insertIssue
 import { clearIssueReviewSource, hasCurrentPinnedReviewerVerificationBatch, insertIssueCriteria } from "./issue-verification.js";
 import { IssueTransitionError, transitionIssue } from "./issue-state.js";
 import { criteriaFromInput, issueAcceptanceCriteriaInputSchema, listVerifierCatalog } from "../worker/verifiers.js";
-import { WorkspacePolicyError, loadWorkspaceRoots, validateWorkspaceReference, type WorkspaceReference } from "../worker/workspace-policy.js";
+import { WorkspacePolicyError, ensureWorkspaceReference, loadWorkspaceRoots, validateWorkspaceReference, type WorkspaceReference } from "../worker/workspace-policy.js";
 import { redactText, redactValue } from "../shared/redaction.js";
 import { inspectApiReadiness, type ApiReadinessConfig } from "./readiness.js";
 import { createBoundedRateLimitMiddleware, createCorsAllowlistMiddleware, loadApiEdgeSecurityConfig, type ApiEdgeSecurityConfig } from "./edge-security.js";
@@ -255,6 +255,8 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     const input = projectInput.parse(request.body);
     if (input.goalId) await assertGoal(pool, input.goalId);
     const workspace = input.workspace === null ? null : configuredWorkspaceReference(input.workspace);
+    // 첫 업무가 존재하지 않는 workspace에서 막히지 않도록, 검증된 허용 root 안에서만 project directory를 준비한다.
+    if (workspace) await ensureWorkspaceReference(workspace);
     const result = await withTransaction(pool, async (client) => {
       const created = await client.query("INSERT INTO projects (company_id, goal_id, slug, name, description, workspace_root_key, workspace_relative_path) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, slug, name, status, workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\"", [currentCompanyId(), input.goalId, input.slug, input.name, input.description, workspace?.rootKey ?? null, workspace?.relativePath ?? null]);
       const project = created.rows[0];

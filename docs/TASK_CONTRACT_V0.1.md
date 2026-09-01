@@ -71,8 +71,9 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고르고 Age
 - `checkpoint.verification`: 최대 30개
 - `checkpoint.blockers`: 최대 20개
 - `memoryCandidates`: 최대 8개, confidence 0–1
+- `collaborationRequests`: 최대 3개. 각 요청은 현재 prompt에 공개된 활성 직원의 `toAgentSlug`, `review | reuse | consultation` 종류, 3–2,000자 메시지를 가진다.
 
-Codex runner adapter는 모든 top-level 필드를 요구한다. Zod parser는 `taskPatch`, `checkpoint`, `memoryCandidates`를 선택 필드로 허용한다. Runtime 간 일관성을 위해 실제 adapter 구현은 빈 배열을 포함해 네 필드를 모두 반환해야 한다.
+Codex runner adapter는 모든 top-level 필드를 요구한다. Zod parser는 `taskPatch`, `checkpoint`, `memoryCandidates`, `collaborationRequests`를 선택 필드로 허용한다. Runtime 간 일관성을 위해 실제 adapter 구현은 빈 배열을 포함해 다섯 필드를 모두 반환해야 한다.
 
 `runtimeResultSchema`와 checkpoint/public Issue API에는 candidate execution ID, candidate pin, candidate receipt 필드가 없다. 이 값은 Runtime이 제안·재생·변조할 수 없는 Worker 내부의 trusted receipt provider 경계에서만 다룬다.
 
@@ -116,6 +117,8 @@ Worker는 prompt, Runtime 결과, checkpoint/audit payload, verifier output exce
 - Worker는 confidence 0.8 미만 후보를 저장하지 않는다.
 - confidence 0.8 이상이고 현재 Project가 있으며 중요 승인 신호가 없는 후보는 즉시 그 Project Wiki로 저장된다.
 - Project가 없거나 외부 행동·권한/예산·보안·비밀 신호가 있는 후보만 `pending`이며, 승인 시에도 연결 Project Wiki로 생성된다.
+
+로컬 Codex OAuth의 `evidence_only` 조사 Issue가 등록 verifier 없는 legacy 사람 검토 기준만 가지면 Worker는 Runner stage 재발행 없이 직원의 보고·산출물을 저장하고 `human_review_required`로 `blocked` 전환한다. 등록 verifier가 있는 경우에만 Runner preflight·stage 재발행·독립 verification batch를 요구한다.
 
 ## Runtime 구현 체크리스트
 

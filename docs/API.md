@@ -187,7 +187,7 @@ Project 생성 본문은 raw host path 대신 선택적인 logical workspace를 
 }
 ```
 
-`workspace`는 `null`일 수 있다. 설정하면 `rootKey`와 `relativePath`만 포함해야 하며, `relativePath`의 절대 경로, `..`, 역슬래시, 빈/`.` segment는 거부된다. `rootKey`는 API process의 `R2STUDIO_WORKSPACE_ROOTS_JSON`에 있어야 한다. 실제 directory·`realpath` containment·symlink escape 검사는 Worker가 아닌 trusted runner stage에서 수행된다. 응답과 `GET /projects`는 `workspaceRootKey`, `workspaceRelativePath`를 반환한다. 이전 `workspacePath` 입력은 더 이상 허용하지 않는다.
+`workspace`는 `null`일 수 있다. 설정하면 `rootKey`와 `relativePath`만 포함해야 하며, `relativePath`의 절대 경로, `..`, 역슬래시, 빈/`.` segment는 거부된다. `rootKey`는 API process의 `R2STUDIO_WORKSPACE_ROOTS_JSON`에 있어야 한다. 생성 API는 검증된 허용 root 안에서 project directory를 함께 준비한다. 실제 directory·`realpath` containment·symlink escape 검사는 Worker가 아닌 trusted runner stage에서 수행된다. 응답과 `GET /projects`는 `workspaceRootKey`, `workspaceRelativePath`를 반환한다. 이전 `workspacePath` 입력은 더 이상 허용하지 않는다.
 
 Issue 생성 본문:
 
