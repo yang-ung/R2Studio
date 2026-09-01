@@ -46,6 +46,12 @@ const executionContractBaseSchema = z.object({
   escalationOwner: z.string().trim().min(3).max(180)
 }).strict();
 
+const collaborationPlanSchema = z.array(z.object({
+  toAgentSlug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/),
+  kind: z.enum(["review", "reuse", "consultation"]),
+  message: z.string().trim().min(3).max(2_000)
+}).strict()).max(3).default([]);
+
 type ExecutionContractBase = z.output<typeof executionContractBaseSchema>;
 
 function validateExecutionContract(contract: ExecutionContractBase, context: z.RefinementCtx): void {
@@ -63,19 +69,24 @@ function validateExecutionContract(contract: ExecutionContractBase, context: z.R
 
 /** deliveryMode가 없던 snapshot은 migration 뒤에도 원래 SHA-256으로 읽어야 한다. */
 const legacyExecutionContractInputSchema = executionContractBaseSchema.superRefine(validateExecutionContract);
-
-export const executionContractInputSchema = executionContractBaseSchema.extend({
+const executionContractV2BaseSchema = executionContractBaseSchema.extend({
   deliveryMode: z.enum(executionDeliveryModeValues)
+});
+const executionContractV2InputSchema = executionContractV2BaseSchema.superRefine(validateExecutionContract);
+
+export const executionContractInputSchema = executionContractV2BaseSchema.extend({
+  collaborationPlan: collaborationPlanSchema
 }).superRefine(validateExecutionContract);
 
 export type ExecutionContract = z.output<typeof executionContractInputSchema>;
+type ExecutionContractV2 = z.output<typeof executionContractV2InputSchema>;
 type LegacyExecutionContract = z.output<typeof legacyExecutionContractInputSchema>;
 
 export interface StoredExecutionContract {
   revision: number;
   digest: string;
   contract: ExecutionContract;
-  formatVersion: 1 | 2;
+  formatVersion: 1 | 2 | 3;
   createdAt: Date;
 }
 
@@ -96,6 +107,7 @@ interface ContractRow {
   rollbackInstructions: unknown;
   escalationOwner: unknown;
   deliveryMode: unknown;
+  collaborationPlan: unknown;
   digest: string;
   createdAt: Date;
 }
@@ -112,6 +124,10 @@ function legacyExecutionContractDigest(contract: LegacyExecutionContract): strin
   return sha256(stableJson(normalizeLegacyExecutionContract(contract)));
 }
 
+function executionContractV2Digest(contract: ExecutionContractV2): string {
+  return sha256(stableJson(normalizeExecutionContractV2(contract)));
+}
+
 export function executionContractForResponse(contract: ExecutionContract): ExecutionContract {
   return contract;
 }
@@ -123,7 +139,7 @@ export async function loadIssueExecutionContract(client: Queryable, issueId: str
             max_iterations AS "maxIterations", max_runtime_seconds AS "maxRuntimeSeconds", max_cost_cents AS "maxCostCents",
             max_failures AS "maxFailures", max_external_actions AS "maxExternalActions", stop_conditions AS "stopConditions",
             rollback_strategy AS "rollbackStrategy", rollback_instructions AS "rollbackInstructions", escalation_owner AS "escalationOwner",
-            delivery_mode AS "deliveryMode", contract_sha256 AS "digest", created_at AS "createdAt"
+            delivery_mode AS "deliveryMode", collaboration_plan AS "collaborationPlan", contract_sha256 AS "digest", created_at AS "createdAt"
      FROM issue_execution_contracts
      WHERE issue_id = $1 AND execution_contract_revision = $2`,
     [issueId, revision]
@@ -152,15 +168,22 @@ export async function loadIssueExecutionContract(client: Queryable, issueId: str
     return {
       revision: row.revision,
       digest: row.digest,
-      contract: { ...parsed.data, deliveryMode: "evidence_only" },
+      contract: { ...parsed.data, deliveryMode: "evidence_only", collaborationPlan: [] },
       formatVersion: 1,
       createdAt: row.createdAt
     };
   }
-  const parsed = executionContractInputSchema.safeParse({ ...baseContract, deliveryMode: row.deliveryMode });
+  const v2Contract = { ...baseContract, deliveryMode: row.deliveryMode };
+  if (row.collaborationPlan === null) {
+    const parsed = executionContractV2InputSchema.safeParse(v2Contract);
+    if (!parsed.success) throw new Error(`Issue 실행 계약 ${issueId}/${revision}이 저장 형식과 맞지 않습니다: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`);
+    if (executionContractV2Digest(parsed.data) !== row.digest) throw new Error(`Issue 실행 계약 ${issueId}/${revision}의 SHA-256 무결성이 일치하지 않습니다.`);
+    return { revision: row.revision, digest: row.digest, contract: { ...parsed.data, collaborationPlan: [] }, formatVersion: 2, createdAt: row.createdAt };
+  }
+  const parsed = executionContractInputSchema.safeParse({ ...v2Contract, collaborationPlan: row.collaborationPlan });
   if (!parsed.success) throw new Error(`Issue 실행 계약 ${issueId}/${revision}이 저장 형식과 맞지 않습니다: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`);
   if (executionContractDigest(parsed.data) !== row.digest) throw new Error(`Issue 실행 계약 ${issueId}/${revision}의 SHA-256 무결성이 일치하지 않습니다.`);
-  return { revision: row.revision, digest: row.digest, contract: parsed.data, formatVersion: 2, createdAt: row.createdAt };
+  return { revision: row.revision, digest: row.digest, contract: parsed.data, formatVersion: 3, createdAt: row.createdAt };
 }
 
 export async function insertIssueExecutionContract(client: pg.PoolClient, input: { issueId: string; revision: number; contract: ExecutionContract }): Promise<StoredExecutionContract> {
@@ -169,8 +192,8 @@ export async function insertIssueExecutionContract(client: pg.PoolClient, input:
     `INSERT INTO issue_execution_contracts (
        issue_id, execution_contract_revision, scope, allowed_tools, risk_class,
        max_iterations, max_runtime_seconds, max_cost_cents, max_failures, max_external_actions,
-       stop_conditions, rollback_strategy, rollback_instructions, escalation_owner, delivery_mode, contract_sha256
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+       stop_conditions, rollback_strategy, rollback_instructions, escalation_owner, delivery_mode, collaboration_plan, contract_sha256
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
      RETURNING created_at AS "createdAt"`,
     [
       input.issueId,
@@ -188,15 +211,29 @@ export async function insertIssueExecutionContract(client: pg.PoolClient, input:
       input.contract.rollbackPlan.instructions,
       input.contract.escalationOwner,
       input.contract.deliveryMode,
+      JSON.stringify(input.contract.collaborationPlan),
       digest
     ]
   );
   const createdAt = inserted.rows[0]?.createdAt;
   if (!createdAt) throw new Error("Issue 실행 계약 snapshot을 저장하지 못했습니다.");
-  return { revision: input.revision, digest, contract: input.contract, formatVersion: 2, createdAt };
+  return { revision: input.revision, digest, contract: input.contract, formatVersion: 3, createdAt };
 }
 
 function normalizeExecutionContract(contract: ExecutionContract): ExecutionContract {
+  return {
+    ...contract,
+    scope: {
+      ...contract.scope,
+      includePaths: [...contract.scope.includePaths].sort(),
+      excludePaths: [...contract.scope.excludePaths].sort()
+    },
+    allowedTools: [...contract.allowedTools].sort() as ExecutionTool[],
+    collaborationPlan: [...contract.collaborationPlan].sort((left, right) => `${left.toAgentSlug}\u0000${left.kind}\u0000${left.message}`.localeCompare(`${right.toAgentSlug}\u0000${right.kind}\u0000${right.message}`))
+  };
+}
+
+function normalizeExecutionContractV2(contract: ExecutionContractV2): ExecutionContractV2 {
   return {
     ...contract,
     scope: {

@@ -72,6 +72,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고르고 Age
 - `checkpoint.blockers`: 최대 20개
 - `memoryCandidates`: 최대 8개, confidence 0–1
 - `collaborationRequests`: 최대 3개. 각 요청은 현재 prompt에 공개된 활성 직원의 `toAgentSlug`, `review | reuse | consultation` 종류, 3–2,000자 메시지를 가진다.
+- `executionContract.collaborationPlan`: 최대 3개. 운영자가 계약에 명시한 필수 내부 전달 계획이며, Runtime이 이를 누락해도 Worker가 산출물과 함께 handoff를 저장한다. 대표만 해당 handoff를 회의와 후속 Issue로 전환한다.
 
 Codex runner adapter는 모든 top-level 필드를 요구한다. Zod parser는 `taskPatch`, `checkpoint`, `memoryCandidates`, `collaborationRequests`를 선택 필드로 허용한다. Runtime 간 일관성을 위해 실제 adapter 구현은 빈 배열을 포함해 다섯 필드를 모두 반환해야 한다.
 

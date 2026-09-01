@@ -203,6 +203,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
           allowedTools: ["filesystem"],
           riskClass: "low",
           deliveryMode: "evidence_only",
+          collaborationPlan: [],
           budget: { maxIterations: 2, maxRuntimeSeconds: 300, maxCostCents: 100, maxFailures: 1, maxExternalActions: 0 },
           stopConditions: { stopOnScopeViolation: true, stopOnSensitiveInput: true, stopOnApprovalRequired: true, stopOnVerifierConflict: true },
           rollbackPlan: { strategy: "not_applicable", instructions: "조사·계획 업무는 외부 상태나 소스 변경을 수행하지 않는다." },

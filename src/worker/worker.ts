@@ -412,6 +412,7 @@ export class CompanyWorker {
           contract: {
             scope: { includePaths: ["."], excludePaths: [], summary: isCritique ? "직원 간 검토 결과에 반론과 대안을 작성하는 저위험 내부 회의 업무다." : implementationFollowUp ? "기획 검토를 게임 구현과 implementation.md 근거 보고서로 반영하는 저위험 내부 업무다." : "직원 간 협업 요청을 검토하고 review.md 근거 보고서를 남기는 읽기 중심 업무다." },
             allowedTools: ["filesystem"], riskClass: "low", deliveryMode: "evidence_only",
+            collaborationPlan: [],
             budget: { maxIterations: 2, maxRuntimeSeconds: 600, maxCostCents: 100, maxFailures: 1, maxExternalActions: 0 },
             stopConditions: { stopOnScopeViolation: true, stopOnSensitiveInput: true, stopOnApprovalRequired: true, stopOnVerifierConflict: true },
             rollbackPlan: { strategy: "not_applicable", instructions: implementationFollowUp ? "게임 파일과 구현 보고서는 workspace 안에서만 변경한다. 잘못된 구현은 다음 실행에서 교체한다." : "회의 보고서 외 변경을 만들지 않는다. 잘못된 보고서는 다음 실행에서 교체한다." },
@@ -630,7 +631,7 @@ export class CompanyWorker {
             [COMPANY_ID, agent.id, result.summary, issue.description, issue.description]
           );
         }
-        await this.persistIssueCollaborationRequests(client, agent, issue.id, result.collaborationRequests);
+        await this.persistIssueCollaborationRequests(client, agent, issue.id, [...(result.collaborationRequests ?? []), ...contract.contract.collaborationPlan]);
         await this.persistMemoryCandidates(client, agent.id, null, issue.projectId, issue.project_slug, result.memoryCandidates);
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
         await client.query("UPDATE heartbeat_runs SET status = $1, summary = $2, error_message = $3, error_class = $4, error_fingerprint = $5, finished_at = now() WHERE id = $6", [verifierRejectedCompletion ? "failed" : "succeeded", result.summary, failure?.message ?? null, failure?.errorClass ?? null, failure?.errorFingerprint ?? null, runId]);
@@ -1267,7 +1268,7 @@ export class CompanyWorker {
     client: pg.PoolClient,
     agent: AgentRow,
     issueId: string,
-    requests: RuntimeResult["collaborationRequests"]
+    requests: NonNullable<RuntimeResult["collaborationRequests"]>
   ): Promise<void> {
     for (const request of requests ?? []) {
       const recipient = await client.query<{ id: string }>(
@@ -1326,6 +1327,7 @@ export class CompanyWorker {
       `scope summary: ${contract.scope.summary}`,
       `allowed tools: ${contract.allowedTools.join(", ")}`,
       `delivery mode: ${contract.deliveryMode}`,
+      `required collaboration: ${contract.collaborationPlan.length ? contract.collaborationPlan.map((plan) => `${plan.toAgentSlug}/${plan.kind}`).join(", ") : "none"}`,
       `risk class: ${contract.riskClass}`,
       `budget: iterations=${contract.budget.maxIterations}, runtimeSeconds=${contract.budget.maxRuntimeSeconds}, costCents=${contract.budget.maxCostCents}, failures=${contract.budget.maxFailures}, externalActions=${contract.budget.maxExternalActions}`,
       `stop conditions: ${JSON.stringify(contract.stopConditions)}`,
