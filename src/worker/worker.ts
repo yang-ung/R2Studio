@@ -294,9 +294,7 @@ export class CompanyWorker {
           [failure.message, failure.errorClass, failure.errorFingerprint, run.id]
         );
         if (!updated.rowCount) continue;
-        // stale 판정은 Issue가 이미 다른 run/cancelled 상태이거나 agent lock이 만료됐음을 함께 확인한다.
-        // 같은 run ID만 지우므로 취소된 Issue가 긴 lease를 남겨 후속 업무를 막지 않게 즉시 해제해도 안전하다.
-        await client.query("DELETE FROM agent_execution_locks WHERE agent_id = $1 AND run_id = $2", [run.agentId, run.id]);
+        await client.query("DELETE FROM agent_execution_locks WHERE agent_id = $1 AND run_id = $2 AND expires_at <= now()", [run.agentId, run.id]);
         if (run.issueId) {
           await client.query("UPDATE issues SET execution_lock_id = NULL, execution_lock_expires_at = NULL WHERE id = $1 AND execution_lock_id = $2 AND execution_lock_expires_at <= now()", [run.issueId, run.id]);
           await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'system', $3, 'heartbeat.stale_recovered', $4)", [COMPANY_ID, run.issueId, run.agentId, JSON.stringify({ runId: run.id, errorClass: failure.errorClass, errorFingerprint: failure.errorFingerprint })]);
