@@ -18,16 +18,31 @@ test("웹의 신규 업무 경로는 Issue만 생성하고 legacy Task 생성 �
 test("운영 화면은 업무 맥락을 탭으로 분리하고 기본 화면을 업무 보드로 고정한다", async () => {
   const app = await readFile(appPath, "utf8");
 
-  assert.match(app, /type WorkspaceView = "work" \| "organization" \| "knowledge" \| "operations"/);
+  assert.match(app, /type WorkspaceView = "work" \| "projects" \| "organization" \| "knowledge" \| "operations"/);
   assert.match(app, /useState<WorkspaceView>\("work"\)/);
   assert.match(app, /label="업무"/);
+  assert.match(app, /label="프로젝트"/);
   assert.match(app, /label="조직"/);
   assert.match(app, /label="지식"/);
   assert.match(app, /label="운영 기록"/);
   assert.match(app, /activeView === "work"/);
+  assert.match(app, /activeView === "projects"/);
   assert.match(app, /activeView === "organization"/);
   assert.match(app, /activeView === "knowledge"/);
   assert.match(app, /activeView === "operations"/);
+});
+
+test("프로젝트 화면은 실제 Issue 실행 근거와 게임 플레이 QA 게이트를 분리해 표시한다", async () => {
+  const app = await readFile(appPath, "utf8");
+  const server = await readFile(new URL("../src/server/app.ts", import.meta.url), "utf8");
+
+  assert.match(app, /function ProjectPipelineWorkspace/);
+  assert.match(app, /\/api\/projects\/\$\{selectedProject\.id\}\/pipeline/);
+  assert.match(app, /게임 플레이 QA/);
+  assert.match(app, /실제 조작 · 재미 관찰 · 재현 증거/);
+  assert.match(server, /app\.get\("\/api\/projects\/:id\/pipeline"/);
+  assert.match(server, /파일·릴리스 검증만으로 재미와 조작감은 통과 처리할 수 없습니다/);
+  assert.match(server, /pipelineStageForIssue/);
 });
 
 test("업무 보드는 빈 상태와 담당자 중심 카드 정보를 분리해 표시한다", async () => {

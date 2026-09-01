@@ -60,6 +60,49 @@ const issueCommentInput = z.object({ bodyMarkdown: z.string().trim().min(1).max(
 const goalStatusInput = z.object({ status: z.enum(["draft", "active", "paused", "achieved", "cancelled"]), comment: z.string().min(3).max(5_000) });
 const companyCommandInput = z.object({ instruction: z.string().trim().min(10).max(5_000) }).strict();
 
+type PipelineStageKey = "planning" | "implementation" | "verification" | "release" | "work" | "gameplay_qa";
+type PipelineIssueRow = {
+  id: string;
+  identifier: string;
+  parentIssueId: string | null;
+  title: string;
+  status: string;
+  assigneeName: string | null;
+  assigneeRole: string | null;
+  createdAt: string;
+  runCount: number;
+  verificationRunCount: number;
+  passedVerificationRunCount: number;
+  workProductCount: number;
+  meetingCount: number;
+  handoffCount: number;
+  latestVerificationOutcome: string | null;
+};
+
+const gameProjectPattern = /(?:game|게임|테트리스|tetris|로그라이크|roguelite)/iu;
+const gameplayQaPattern = /(?:게임\s*플레이\s*QA|플레이\s*테스트|gameplay\s*qa|playtest)/iu;
+
+function pipelineStageForIssue(issue: PipelineIssueRow): PipelineStageKey {
+  const text = `${issue.title} ${issue.assigneeRole ?? ""}`;
+  if (gameplayQaPattern.test(text)) return "gameplay_qa";
+  if (/(?:릴리스|release)/iu.test(text)) return "release";
+  if (/(?:검증|검토|review|verif)/iu.test(text)) return "verification";
+  if (/(?:구현|개발|제작|\bimplement\b|\bdevelop\b|\bbuild\b)/iu.test(text)) return "implementation";
+  if (!issue.parentIssueId) return "planning";
+  return "work";
+}
+
+function pipelineStageLabel(stage: PipelineStageKey): string {
+  return ({ planning: "기획", implementation: "구현", verification: "독립 검증", release: "릴리스 점검", work: "후속 업무", gameplay_qa: "게임 플레이 QA" } as const)[stage];
+}
+
+function pipelineStageStatus(issues: PipelineIssueRow[]): "completed" | "active" | "blocked" | "waiting" {
+  if (issues.some((issue) => ["blocked", "failed", "paused"].includes(issue.status))) return "blocked";
+  if (issues.every((issue) => ["done", "cancelled"].includes(issue.status))) return "completed";
+  if (issues.some((issue) => issue.status === "in_progress" || issue.status === "in_review")) return "active";
+  return "waiting";
+}
+
 const requestAuthStorage = new AsyncLocalStorage<AuthenticatedRequest>();
 type Queryable = DatabaseQueryable;
 const passwordLoginInput = z.object({ password: z.string().min(1).max(512) }).strict();
@@ -250,6 +293,75 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
   app.get("/api/projects", async (_request, response) => {
     const result = await pool.query("SELECT p.id, p.goal_id AS \"goalId\", p.slug, p.name, p.description, p.status, p.workspace_root_key AS \"workspaceRootKey\", p.workspace_relative_path AS \"workspaceRelativePath\", p.updated_at AS \"updatedAt\", g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.company_id = $1 ORDER BY p.updated_at DESC", [currentCompanyId()]);
     response.json(result.rows);
+  });
+  app.get("/api/projects/:id/pipeline", async (request, response) => {
+    const projectResult = await pool.query<{ id: string; slug: string; name: string; description: string; status: string; goalTitle: string | null }>(
+      "SELECT p.id, p.slug, p.name, p.description, p.status, g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.id = $1 AND p.company_id = $2",
+      [request.params.id, currentCompanyId()]
+    );
+    const project = projectResult.rows[0];
+    if (!project) return response.status(404).json({ error: "프로젝트를 찾을 수 없습니다." });
+    const issues = await pool.query<PipelineIssueRow>(
+      `SELECT issue.id, issue.identifier, issue.parent_issue_id AS "parentIssueId", issue.title, issue.status,
+              agent.name AS "assigneeName", agent.role AS "assigneeRole", issue.created_at AS "createdAt",
+              (SELECT count(*)::int FROM heartbeat_runs run WHERE run.issue_id = issue.id) AS "runCount",
+              (SELECT count(*)::int FROM issue_verification_runs verification WHERE verification.issue_id = issue.id) AS "verificationRunCount",
+              (SELECT count(*)::int FROM issue_verification_runs verification WHERE verification.issue_id = issue.id AND verification.outcome = 'passed') AS "passedVerificationRunCount",
+              (SELECT count(*)::int FROM work_products product WHERE product.issue_id = issue.id) AS "workProductCount",
+              (SELECT count(*)::int FROM agent_meetings meeting WHERE meeting.issue_id = issue.id) AS "meetingCount",
+              (SELECT count(*)::int FROM agent_collaboration_handoffs handoff WHERE handoff.issue_id = issue.id) AS "handoffCount",
+              (SELECT verification.outcome FROM issue_verification_runs verification WHERE verification.issue_id = issue.id ORDER BY verification.finished_at DESC LIMIT 1) AS "latestVerificationOutcome"
+       FROM issues issue
+       LEFT JOIN agents agent ON agent.id = issue.assignee_agent_id
+       WHERE issue.company_id = $1 AND issue.project_id = $2
+       ORDER BY issue.created_at ASC`,
+      [currentCompanyId(), project.id]
+    );
+    const stages = (["planning", "implementation", "verification", "release", "work", "gameplay_qa"] as const)
+      .map((key) => {
+        const stageIssues = issues.rows.filter((issue) => pipelineStageForIssue(issue) === key);
+        if (stageIssues.length === 0) return null;
+        return {
+          key,
+          label: pipelineStageLabel(key),
+          status: pipelineStageStatus(stageIssues),
+          issues: stageIssues,
+          evidence: {
+            runs: stageIssues.reduce((total, issue) => total + issue.runCount, 0),
+            verificationRuns: stageIssues.reduce((total, issue) => total + issue.verificationRunCount, 0),
+            passedVerificationRuns: stageIssues.reduce((total, issue) => total + issue.passedVerificationRunCount, 0),
+            workProducts: stageIssues.reduce((total, issue) => total + issue.workProductCount, 0),
+            meetings: stageIssues.reduce((total, issue) => total + issue.meetingCount, 0),
+            handoffs: stageIssues.reduce((total, issue) => total + issue.handoffCount, 0)
+          }
+        };
+      })
+      .filter((stage): stage is NonNullable<typeof stage> => stage !== null);
+    const gameProject = gameProjectPattern.test(`${project.slug} ${project.name} ${project.description}`);
+    const gameplayIssues = issues.rows.filter((issue) => pipelineStageForIssue(issue) === "gameplay_qa");
+    const gameplayQa = !gameProject
+      ? { applicable: false, status: "not_applicable", message: "게임 프로젝트가 아니므로 플레이 QA 게이트를 적용하지 않습니다.", issues: [] }
+      : gameplayIssues.length === 0
+        ? { applicable: true, status: "missing", message: "게임 플레이 QA Issue가 없습니다. 파일·릴리스 검증만으로 재미와 조작감은 통과 처리할 수 없습니다.", issues: [] }
+        : {
+            applicable: true,
+            status: pipelineStageStatus(gameplayIssues),
+            message: "플레이 QA는 실제 조작 시나리오, 재미·난이도 관찰, 재현 가능한 증거가 모두 기록돼야 합니다.",
+            issues: gameplayIssues
+          };
+    response.json({
+      project,
+      stages,
+      summary: {
+        issues: issues.rows.length,
+        runs: issues.rows.reduce((total, issue) => total + issue.runCount, 0),
+        verificationRuns: issues.rows.reduce((total, issue) => total + issue.verificationRunCount, 0),
+        workProducts: issues.rows.reduce((total, issue) => total + issue.workProductCount, 0),
+        meetings: issues.rows.reduce((total, issue) => total + issue.meetingCount, 0),
+        handoffs: issues.rows.reduce((total, issue) => total + issue.handoffCount, 0)
+      },
+      gameplayQa
+    });
   });
   app.post("/api/projects", async (request, response) => {
     requireAnyRole("owner", "operator");
