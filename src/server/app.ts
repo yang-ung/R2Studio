@@ -17,6 +17,7 @@ import { unconfiguredApiRuntimeConfig } from "./runtime-config.js";
 import { promptProfileContentSha256, type PromptProfileStatus } from "../shared/prompt-profile.js";
 import { createCompanyPlan, PlannerUnavailableError, type PlannerAgent } from "./company-planner.js";
 import { listAgencyAgentTemplates, loadAgencyAgentTemplate } from "./agency-agent-library.js";
+import { curatedSkillSlugsForRole } from "./curated-skills.js";
 
 const taskInput = z.object({
   title: z.string().min(3).max(180),
@@ -50,7 +51,7 @@ const promptProfileInput = z.object({
   agentOverlayMarkdown: z.string().trim().max(50_000).default("")
 });
 const goalInput = z.object({ title: z.string().min(3).max(180), description: z.string().min(10).max(5_000), acceptanceCriteria: z.array(z.string().min(3).max(1_000)).min(1).max(30), ownerAgentId: z.string().uuid().nullable().default(null), parentGoalId: z.string().uuid().nullable().default(null), targetAt: z.string().datetime().nullable().default(null) });
-const projectInput = z.object({ goalId: z.string().uuid().nullable().default(null), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().min(3).max(180), description: z.string().max(5_000).default(""), deliveryProfile: z.enum(["standard", "web_game"]).default("standard"), workspace: z.unknown().nullable().default(null) }).strict();
+const projectInput = z.object({ goalId: z.string().uuid().nullable().default(null), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().min(3).max(180), description: z.string().max(5_000).default(""), deliveryProfile: z.enum(["standard", "web_game"]).default("standard"), engineProfile: z.enum(["auto", "vanilla_canvas", "phaser_2d", "godot_2d", "unity_3d"]).default("auto"), workspace: z.unknown().nullable().default(null) }).strict();
 const issueInput = z.object({ projectId: z.string().uuid().nullable().default(null), goalId: z.string().uuid().nullable().default(null), parentIssueId: z.string().uuid().nullable().default(null), assigneeAgentId: z.string().uuid().nullable().default(null), title: z.string().min(3).max(180), description: z.string().min(10).max(10_000), acceptanceCriteria: issueAcceptanceCriteriaInputSchema, executionContract: executionContractInputSchema, priority: z.number().int().min(1).max(5).default(3) });
 const issueCriteriaUpdateInput = z.object({ acceptanceCriteria: issueAcceptanceCriteriaInputSchema, expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
 const issueExecutionContractUpdateInput = z.object({ executionContract: executionContractInputSchema, expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
@@ -108,6 +109,27 @@ const requestAuthStorage = new AsyncLocalStorage<AuthenticatedRequest>();
 type Queryable = DatabaseQueryable;
 const passwordLoginInput = z.object({ password: z.string().min(1).max(512) }).strict();
 const sessionCookieName = "r2studio_session";
+
+interface CuratedSkillAssignmentResult {
+  assigned: number;
+  skillSlugs: string[];
+}
+
+/** Skill은 직원 권한을 넓히지 않는다. 역할에 맞는 승인된 지침만 명시적으로 배정한다. */
+async function assignCuratedSkills(client: DatabaseQueryable, agentId: string, ...identityParts: readonly (string | null | undefined)[]): Promise<CuratedSkillAssignmentResult> {
+  const skillSlugs = curatedSkillSlugsForRole(...identityParts);
+  if (skillSlugs.length === 0) return { assigned: 0, skillSlugs };
+  const result = await client.query<{ slug: string }>(
+    `INSERT INTO agent_skill_assignments (agent_id, skill_id, required, enabled)
+     SELECT $1, skill.id, FALSE, TRUE
+     FROM skills AS skill
+     WHERE skill.company_id = $2 AND skill.status = 'approved' AND skill.slug = ANY($3::text[])
+     ON CONFLICT (agent_id, skill_id) DO UPDATE SET enabled = TRUE
+     RETURNING skill.slug`,
+    [agentId, currentCompanyId(), skillSlugs]
+  );
+  return { assigned: result.rowCount ?? 0, skillSlugs: result.rows.map((row) => row.slug) };
+}
 
 export interface CreateAppOptions {
   readiness?: ApiReadinessConfig;
@@ -292,12 +314,12 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     response.json(result.rows[0]);
   });
   app.get("/api/projects", async (_request, response) => {
-    const result = await pool.query("SELECT p.id, p.goal_id AS \"goalId\", p.slug, p.name, p.description, p.delivery_profile AS \"deliveryProfile\", p.status, p.workspace_root_key AS \"workspaceRootKey\", p.workspace_relative_path AS \"workspaceRelativePath\", p.updated_at AS \"updatedAt\", g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.company_id = $1 ORDER BY p.updated_at DESC", [currentCompanyId()]);
+    const result = await pool.query("SELECT p.id, p.goal_id AS \"goalId\", p.slug, p.name, p.description, p.delivery_profile AS \"deliveryProfile\", p.game_engine_profile AS \"engineProfile\", p.status, p.workspace_root_key AS \"workspaceRootKey\", p.workspace_relative_path AS \"workspaceRelativePath\", p.updated_at AS \"updatedAt\", g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.company_id = $1 ORDER BY p.updated_at DESC", [currentCompanyId()]);
     response.json(result.rows);
   });
   app.get("/api/projects/:id/pipeline", async (request, response) => {
-    const projectResult = await pool.query<{ id: string; slug: string; name: string; description: string; deliveryProfile: "standard" | "web_game"; status: string; goalTitle: string | null }>(
-      "SELECT p.id, p.slug, p.name, p.description, p.delivery_profile AS \"deliveryProfile\", p.status, g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.id = $1 AND p.company_id = $2",
+    const projectResult = await pool.query<{ id: string; slug: string; name: string; description: string; deliveryProfile: "standard" | "web_game"; engineProfile: "auto" | "vanilla_canvas" | "phaser_2d" | "godot_2d" | "unity_3d"; status: string; goalTitle: string | null }>(
+      "SELECT p.id, p.slug, p.name, p.description, p.delivery_profile AS \"deliveryProfile\", p.game_engine_profile AS \"engineProfile\", p.status, g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.id = $1 AND p.company_id = $2",
       [request.params.id, currentCompanyId()]
     );
     const project = projectResult.rows[0];
@@ -383,7 +405,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     // 첫 업무가 존재하지 않는 workspace에서 막히지 않도록, 검증된 허용 root 안에서만 project directory를 준비한다.
     await ensureWorkspaceReference(workspace);
     const result = await withTransaction(pool, async (client) => {
-      const created = await client.query("INSERT INTO projects (company_id, goal_id, slug, name, description, delivery_profile, workspace_root_key, workspace_relative_path) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, slug, name, delivery_profile AS \"deliveryProfile\", status, workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\"", [currentCompanyId(), input.goalId, input.slug, input.name, input.description, input.deliveryProfile, workspace?.rootKey ?? null, workspace?.relativePath ?? null]);
+      const created = await client.query("INSERT INTO projects (company_id, goal_id, slug, name, description, delivery_profile, game_engine_profile, workspace_root_key, workspace_relative_path) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, slug, name, delivery_profile AS \"deliveryProfile\", game_engine_profile AS \"engineProfile\", status, workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\"", [currentCompanyId(), input.goalId, input.slug, input.name, input.description, input.deliveryProfile, input.engineProfile, workspace?.rootKey ?? null, workspace?.relativePath ?? null]);
       const project = created.rows[0];
       if (!project) throw new Error("생성한 Project를 읽지 못했습니다.");
       if (input.deliveryProfile === "web_game") await client.query("INSERT INTO project_delivery_gates (project_id, company_id, kind) VALUES ($1, $2, 'gameplay_qa')", [project.id, currentCompanyId()]);
@@ -703,8 +725,9 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
       );
       const activeProfile = profile.rows[0];
       if (!activeProfile) throw new Error("기본 Agency Agents 프롬프트 프로필을 만들지 못했습니다.");
-      await audit(client, "human", null, "agent.hired.from_agency_template", { agentId: employee.id, templateSlug: template.slug, sourcePath: template.sourcePath, promptProfileVersion: activeProfile.version, contentSha256: activeProfile.contentSha256 });
-      return { ...employee, templateSlug: template.slug, promptProfileVersion: activeProfile.version };
+      const curatedSkills = await assignCuratedSkills(client, employee.id, template.slug, template.name);
+      await audit(client, "human", null, "agent.hired.from_agency_template", { agentId: employee.id, templateSlug: template.slug, sourcePath: template.sourcePath, promptProfileVersion: activeProfile.version, contentSha256: activeProfile.contentSha256, curatedSkillSlugs: curatedSkills.skillSlugs });
+      return { ...employee, templateSlug: template.slug, promptProfileVersion: activeProfile.version, curatedSkillSlugs: curatedSkills.skillSlugs };
     });
     response.status(201).json(created);
   });
@@ -720,6 +743,26 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
       [currentCompanyId()]
     );
     response.json(result.rows);
+  });
+
+  app.post("/api/agents/:id/sync-curated-skills", async (request, response) => {
+    requireAnyRole("owner");
+    const agentId = z.string().uuid().parse(request.params.id);
+    const result = await withTransaction(pool, async (client) => {
+      const agent = await client.query<{ role: string; roleTemplateName: string | null }>(
+        `SELECT agent.role, profile.role_template_name AS "roleTemplateName"
+         FROM agents AS agent
+         LEFT JOIN agent_prompt_profiles AS profile ON profile.id = agent.active_prompt_profile_id
+         WHERE agent.id = $1 AND agent.company_id = $2`,
+        [agentId, currentCompanyId()]
+      );
+      const employee = agent.rows[0];
+      if (!employee) throw new ResourceNotFoundError("직원을 찾을 수 없습니다.");
+      const assigned = await assignCuratedSkills(client, agentId, employee.roleTemplateName, employee.role);
+      await audit(client, "human", null, "agent.curated_skills.synced", { agentId, skillSlugs: assigned.skillSlugs });
+      return assigned;
+    });
+    response.json(result);
   });
 
   app.get("/api/agents/:id/prompt-profiles", async (request, response) => {
@@ -911,7 +954,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
   });
 
   app.get("/api/skills", async (_request, response) => {
-    const result = await pool.query("SELECT id, slug, title, description, content_markdown AS \"contentMarkdown\", scope, scope_ref AS \"scopeRef\", version, status, source, updated_at AS \"updatedAt\" FROM skills WHERE company_id = $1 ORDER BY status, slug, version DESC", [currentCompanyId()]);
+    const result = await pool.query("SELECT id, slug, title, description, content_markdown AS \"contentMarkdown\", scope, scope_ref AS \"scopeRef\", version, status, source, origin_name AS \"originName\", origin_url AS \"originUrl\", origin_revision AS \"originRevision\", license_spdx AS \"licenseSpdx\", selection_reason AS \"selectionReason\", objective, acceptance_criteria AS \"acceptanceCriteria\", verification_plan AS \"verificationPlan\", recommended_roles AS \"recommendedRoles\", updated_at AS \"updatedAt\" FROM skills WHERE company_id = $1 ORDER BY status, slug, version DESC", [currentCompanyId()]);
     response.json(result.rows);
   });
 
@@ -1125,8 +1168,11 @@ async function activity(client: pg.PoolClient, issueId: string | null, actorType
 async function transitionPromptProfile(pool: DatabasePool, agentId: string, profileId: string, action: "approve" | "activate"): Promise<Record<string, unknown>> {
   return withTransaction(pool, async (client) => {
     await assertAgent(client, agentId);
-    const selected = await client.query<{ id: string; version: number; status: PromptProfileStatus; contentSha256: string }>(
-      "SELECT id, version, status, content_sha256 AS \"contentSha256\" FROM agent_prompt_profiles WHERE id = $1 AND agent_id = $2 AND company_id = $3 FOR UPDATE",
+    const selected = await client.query<{ id: string; version: number; status: PromptProfileStatus; contentSha256: string; roleTemplateName: string; agentRole: string }>(
+      `SELECT profile.id, profile.version, profile.status, profile.content_sha256 AS "contentSha256", profile.role_template_name AS "roleTemplateName", agent.role AS "agentRole"
+       FROM agent_prompt_profiles AS profile
+       JOIN agents AS agent ON agent.id = profile.agent_id AND agent.company_id = profile.company_id
+       WHERE profile.id = $1 AND profile.agent_id = $2 AND profile.company_id = $3 FOR UPDATE`,
       [profileId, agentId, currentCompanyId()]
     );
     const profile = selected.rows[0];
@@ -1141,7 +1187,8 @@ async function transitionPromptProfile(pool: DatabasePool, agentId: string, prof
     await client.query("UPDATE agent_prompt_profiles SET status = 'retired' WHERE agent_id = $1 AND company_id = $2 AND status = 'active'", [agentId, currentCompanyId()]);
     const updated = await client.query("UPDATE agent_prompt_profiles SET status = 'active', activated_at = now() WHERE id = $1 RETURNING id, version, status, content_sha256 AS \"contentSha256\", activated_at AS \"activatedAt\"", [profile.id]);
     await client.query("UPDATE agents SET active_prompt_profile_id = $1 WHERE id = $2 AND company_id = $3", [profile.id, agentId, currentCompanyId()]);
-    await audit(client, "human", null, "agent.prompt_profile.activated", { agentId, profileId: profile.id, version: profile.version, contentSha256: profile.contentSha256 });
+    const curatedSkills = await assignCuratedSkills(client, agentId, profile.roleTemplateName, profile.agentRole);
+    await audit(client, "human", null, "agent.prompt_profile.activated", { agentId, profileId: profile.id, version: profile.version, contentSha256: profile.contentSha256, curatedSkillSlugs: curatedSkills.skillSlugs });
     return updated.rows[0] ?? {};
   });
 }

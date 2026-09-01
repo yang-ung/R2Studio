@@ -1,5 +1,15 @@
 export interface WikiContext { path: string; title: string; bodyMarkdown: string; scope: "company" | "department" | "agent" | "project"; scopeRef: string | null; tags: string[]; authority: "policy" | "decision" | "learned" | "reference"; expiresAt: string | Date | null; updatedAt: string | Date; }
-export interface SkillContext { slug: string; title: string; description: string; contentMarkdown: string; }
+export interface SkillContext {
+  slug: string;
+  title: string;
+  description: string;
+  contentMarkdown: string;
+  objective?: string | null;
+  acceptanceCriteria?: string[];
+  verificationPlan?: string[];
+  originName?: string | null;
+  originRevision?: string | null;
+}
 export interface CheckpointContext { summary: string; artifacts: string[]; verification: string[]; blockers: string[]; nextAction: string; createdAt: string; }
 export interface CollaboratorContext { slug: string; name: string; role: string; }
 
@@ -16,11 +26,18 @@ export function selectWiki(pages: readonly WikiContext[], input: { departmentSlu
     .slice(0, limit).map(({ page }) => page);
 }
 
-export function compilePrompt(input: { companyMission: string; agent: { name: string; role: string; roleTemplateName: string; roleTemplateMarkdown: string; agentOverlayMarkdown: string; departmentPolicy: string | null; allowedActions: string[]; allowedTools: string[] }; task: { title: string; objective: string; nextAction: string; status: string } | undefined; checkpoint: CheckpointContext | undefined; wiki: readonly WikiContext[]; skills: readonly SkillContext[]; collaborators?: readonly CollaboratorContext[]; handoffs?: readonly { fromAgentName: string; issueIdentifier: string; issueTitle: string; kind: string; message: string; workProductTitles: string[] }[] }): string {
-  const task = input.task ? `제목: ${input.task.title}\n목표: ${input.task.objective}\n상태: ${input.task.status}\n다음 행동: ${input.task.nextAction}` : "할당 업무 없음. 새 외부 행동을 만들지 말고 상태를 점검한다.";
+export function compilePrompt(input: { companyMission: string; agent: { name: string; role: string; roleTemplateName: string; roleTemplateMarkdown: string; agentOverlayMarkdown: string; departmentPolicy: string | null; allowedActions: string[]; allowedTools: string[] }; task: { title: string; objective: string; nextAction: string; status: string; engineProfile?: string } | undefined; checkpoint: CheckpointContext | undefined; wiki: readonly WikiContext[]; skills: readonly SkillContext[]; collaborators?: readonly CollaboratorContext[]; handoffs?: readonly { fromAgentName: string; issueIdentifier: string; issueTitle: string; kind: string; message: string; workProductTitles: string[] }[] }): string {
+  const task = input.task ? `제목: ${input.task.title}\n목표: ${input.task.objective}\n상태: ${input.task.status}\n다음 행동: ${input.task.nextAction}\n게임 엔진 프로필: ${input.task.engineProfile ?? "해당 없음"}` : "할당 업무 없음. 새 외부 행동을 만들지 말고 상태를 점검한다.";
   const checkpoint = input.checkpoint ? `요약: ${input.checkpoint.summary}\n산출물: ${input.checkpoint.artifacts.join(", ") || "없음"}\n검증: ${input.checkpoint.verification.join(", ") || "없음"}\n차단: ${input.checkpoint.blockers.join(", ") || "없음"}\n다음 행동: ${input.checkpoint.nextAction}` : "이전 체크포인트 없음";
   const wiki = input.wiki.map((page) => `### ${page.title} (${page.path})\n${page.bodyMarkdown}`).join("\n\n");
-  const skills = input.skills.map((skill) => `### ${skill.title}\n${skill.contentMarkdown}`).join("\n\n");
+  const skills = input.skills.map((skill) => [
+    `### ${skill.title} (${skill.slug})`,
+    skill.objective ? `목표: ${skill.objective}` : null,
+    skill.acceptanceCriteria?.length ? `수락 기준:\n${skill.acceptanceCriteria.map((criterion) => `- ${criterion}`).join("\n")}` : null,
+    skill.verificationPlan?.length ? `검증 방법:\n${skill.verificationPlan.map((plan) => `- ${plan}`).join("\n")}` : null,
+    skill.originName ? `큐레이션 출처: ${skill.originName}${skill.originRevision ? ` @ ${skill.originRevision.slice(0, 12)}` : ""}` : null,
+    skill.contentMarkdown
+  ].filter((part): part is string => Boolean(part)).join("\n")).join("\n\n");
   const collaborators = (input.collaborators ?? []).map((collaborator) => `- ${collaborator.slug}: ${collaborator.name} / ${collaborator.role}`).join("\n");
   const handoffs = (input.handoffs ?? []).map((handoff) => `- ${handoff.fromAgentName} → 당신 · ${handoff.issueIdentifier} ${handoff.issueTitle} · ${handoff.kind}: ${handoff.message}${handoff.workProductTitles.length ? ` · 전달 산출물: ${handoff.workProductTitles.join(", ")}` : ""}`).join("\n");
   return [

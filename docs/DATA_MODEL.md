@@ -54,10 +54,12 @@ Company
 | `project_delivery_gates` | 제품 유형별 최종 납품 게이트 | `web_game`의 `gameplay_qa`는 pending/running/needs_approval/passed/blocked, QA Issue와 사용자 수용 메모를 결속 |
 | `wiki_pages` | 장기 지식 | 자율 지식은 Project/repository에 결속된 `project` scope, 중요 지식만 승인 후 저장 |
 | `memory_proposals` | 중요 지식 승인 후보 | confidence 0–1, Project가 없거나 외부·권한·보안 관련 후보만 pending |
-| `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능 |
+| `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능. 외부 큐레이션 Skill은 출처·URL·commit SHA·라이선스·선정 이유·목표·JSON 수락 기준·검증 계획·추천 역할을 함께 고정한다. |
 | `approvals` | 고위험/완료/예산/Skill 승인 | pending/approved/rejected. Project/Goal의 저위험 내부 완료 집계에는 Approval을 만들지 않는다. |
 | `activity_events` | Issue 중심 활동 기록 | agent actor 또는 human `actor_principal_id`, 상태 version, review decision·checkout blocker payload를 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `audit_events` | 회사 중심 상태 변경 감사 | agent actor 또는 human `actor_principal_id`와 event type 저장 |
+
+`040_curated_skill_catalog.sql`은 `projects.game_engine_profile`도 추가한다. 값은 `auto | vanilla_canvas | phaser_2d | godot_2d | unity_3d`이며, 전사 기본 엔진이 아니라 각 Project의 기술 전제다.
 
 ## Issue 실행 상태
 

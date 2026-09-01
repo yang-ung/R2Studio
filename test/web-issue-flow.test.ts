@@ -148,3 +148,16 @@ test("Agency Agents 고용은 활성 프롬프트를 최초 직원 row와 함께
   assert.match(server, /SET CONSTRAINTS agents_active_prompt_profile_fk DEFERRED/);
   assert.match(server, /active_prompt_profile_id\)/);
 });
+
+test("스킬 카탈로그는 provenance·검증 기준을 표시하고 프로젝트별 엔진 프로필을 고정한다", async () => {
+  const app = await readFile(appPath, "utf8");
+  const server = await readFile(new URL("../src/server/app.ts", import.meta.url), "utf8");
+
+  assert.match(app, /function SkillCatalogPanel/);
+  assert.match(app, /외부 스킬은 출처·라이선스·고정 revision·수락 기준을 확인한 뒤에만 직원 prompt에 배정됩니다/);
+  assert.match(app, /게임 엔진 프로필/);
+  assert.match(app, /value="phaser_2d"/);
+  assert.match(server, /game_engine_profile AS/);
+  assert.match(server, /sync-curated-skills/);
+  assert.match(server, /assignCuratedSkills/);
+});

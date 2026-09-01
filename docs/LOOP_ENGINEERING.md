@@ -83,6 +83,8 @@ command criterion이 하나라도 있는 `verification_batch`만 `r2studio.proje
 
 `web_game` 플레이 QA는 `gameplay-qa-scenario.json`에 고정된 입력을 host browser에서 실제 재생하고 `gameplay-qa-evidence.json`·`gameplay-qa-screenshot.png`를 남긴다. 보고서만 있거나 browser console 오류가 있으면 수락 조건을 통과하지 못한다.
 
+외부 Skill은 실행 권한이 아니라 검증 가능한 작업 절차다. Worker는 직원에게 명시적으로 배정되고 승인된 Skill만 prompt에 넣으며, 큐레이션 Skill은 원 저장소·commit SHA·라이선스·목표·수락 기준·검증 계획을 함께 고정한다. Skill이 요구하는 도구는 Agent 정책과 Issue 계약의 허용 도구 교집합 밖에서 실행할 수 없다. 게임 Project는 `game_engine_profile`을 기술 전제로 전달한다. `auto`인 경우 첫 기획·기술 결정 Issue는 `docs/game-technical-plan.md`에 엔진 선택·대안·QA·rollback 조건을 남겨야 하며, 이 문서가 없는 구현 확장은 기술 결정을 추정하지 않는다.
+
 Checkpoint는 다음을 포함한다.
 
 ```json
