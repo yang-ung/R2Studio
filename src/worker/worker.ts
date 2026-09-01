@@ -371,7 +371,9 @@ export class CompanyWorker {
         const sequence = await client.query<{ next: string }>("SELECT nextval('issue_identifier_sequence')::text AS next");
         const next = sequence.rows[0]?.next;
         if (!next) throw new Error("대표 회의에서 Issue 식별자를 생성하지 못했습니다.");
-        const implementationFollowUp = !isCritique && (handoff.kind === "consultation" || handoff.kind === "reuse");
+        // consultation은 전문 판단을 받는 회의 단계이고, 실제 구현 권한 위임은 reuse일 때만 한다.
+        // 둘을 같게 취급하면 기획자에게 의도치 않은 구현 업무를 배정할 수 있다.
+        const implementationFollowUp = !isCritique && handoff.kind === "reuse";
         const priorDiscussion = isCritique
           ? await client.query<{ agentName: string; kind: string; bodyMarkdown: string }>(
             `SELECT agent.name AS "agentName", contribution.kind, contribution.body_markdown AS "bodyMarkdown"

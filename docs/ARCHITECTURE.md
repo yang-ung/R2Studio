@@ -83,6 +83,7 @@ Web 업무 상세는 Shadcn식 `개요`·`활동`·`실행 기록` 탭으로 업
 11. 결과를 저장하기 직전에 status/version·계약 revision·Issue lease 만료 여부를 다시 확인한다. lease가 달라졌거나 만료되었으면 결과를 저장하지 않고 heartbeat run을 `superseded`로 기록한다.
 12. 정상 결과의 상태 변경, checkpoint, work product, verifier batch/result, memory proposal, heartbeat run, activity/audit event를 같은 transaction으로 저장하고 Issue lease를 해제한다.
     Runtime은 전문 판단이 필요할 때 최대 세 건의 구조화 `collaborationRequests`를 반환할 수 있다. 실행 계약의 `collaborationPlan`은 Runtime 응답 누락에도 적용되는 필수 내부 전달 계획이다. Worker는 두 원천을 합쳐 동일 회사의 활성 직원 slug만 해석하고 자기 자신·알 수 없는 대상·같은 pending/accepted 요청은 무시한다. 유효 요청은 같은 transaction에서 handoff와 활동 기록으로 저장되며, 대표 heartbeat가 회의와 후속 Issue로 전환한다.
+    `consultation`과 `review`는 수신 직원의 전문 판단을 받는 검토 Issue로, `reuse`만 수신 직원에게 실제 구현·재사용 업무를 위임하는 Issue로 전환한다. 하나의 기획 결과에 검토와 구현이 모두 필요하면 계약의 전달 계획에 두 요청을 분리해 기록한다.
 13. `in_review` Issue는 Reviewer Worker가 pin된 Builder exact target·local verifier image ID·logical workspace·generation에서 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 verifier를 별도 heartbeat에서 재실행한다. Reviewer batch는 Builder의 target/image, generation·workspace fingerprint 및 control profile 네 필드가 정확히 같고 자신의 baseline receipt도 그 target/generation/fingerprint에 결속돼야 하며, raw source의 현재 상태는 Reviewer 판정에 사용하지 않는다. target/image/candidate provenance가 없는 legacy·partial `in_review` Issue는 fail-closed로 `blocked`다. PASS 뒤 같은 회사의 인증된 `owner` 또는 `reviewer` review action이 `done`을 확정한다.
 14. Agent lease를 해제하고 다음 scheduler tick을 기다린다.
 
