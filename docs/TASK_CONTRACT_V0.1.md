@@ -122,7 +122,7 @@ Worker는 prompt, Runtime 결과, checkpoint/audit payload, verifier output exce
 
 - title, claim, evidence, reuse condition이 모두 있어야 한다.
 - Worker는 confidence 0.8 미만 후보를 저장하지 않는다.
-- confidence 0.8 이상이고 현재 Project가 있으며 중요 승인 신호가 없는 후보는 즉시 그 Project Wiki로 저장된다.
+- confidence 0.8 이상이고 현재 Project가 있으며 중요 승인 신호가 없는 후보는 즉시 그 Project Wiki로 저장된다. 저장 시 title·claim·evidence·reuse condition에서 최대 12개의 검색 태그를 추출해, 같은 Project의 후속 업무가 최신 무관 지식에 밀리지 않도록 한다.
 - Project가 없거나 외부 행동·권한/예산·보안·비밀 신호가 있는 후보만 `pending`이며, 승인 시에도 연결 Project Wiki로 생성된다.
 
 로컬 Codex OAuth의 `evidence_only` 조사 Issue가 등록 verifier 없는 legacy 사람 검토 기준만 가지면 Worker는 Runner stage 재발행 없이 직원의 보고·산출물을 저장하고 `human_review_required`로 `blocked` 전환한다. 등록 verifier가 있는 경우에만 Runner preflight·stage 재발행·독립 verification batch를 요구한다.

@@ -179,6 +179,15 @@ R2STUDIO_GAMEPLAY_QA_CLIENT_PATH=/Users/<user>/.codex/skills/develop-web-game/sc
 R2STUDIO_GAMEPLAY_QA_NODE_PATH=/opt/homebrew/lib/node_modules
 ```
 
+웹 앱·웹 게임의 UI 품질 gate도 같은 localhost-only bridge에서 실행한다. repository의 Playwright client와 동일한 전역 module 경로를 host 환경 파일에 절대 경로로 지정한다. 이 client는 1440px·768px·390px에서 entrypoint를 열고, screenshot·console 오류·가로 overflow만 workspace에 기록한다.
+
+```dotenv
+R2STUDIO_WEB_UI_QA_CLIENT_PATH=/absolute/path/to/R2Studio/scripts/web_ui_playwright_client.cjs
+R2STUDIO_WEB_UI_QA_NODE_PATH=/opt/homebrew/lib/node_modules
+# Playwright bundled Chromium이 없으면 host의 검증된 Chrome binary를 명시한다.
+R2STUDIO_WEB_UI_QA_BROWSER_PATH=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+```
+
 통합 테스트는 실행 중인 Compose의 admin 암호를 추정하지 않는다. `R2STUDIO_DATABASE_ADMIN_URL`을 현재 PostgreSQL admin 역할의 실제 localhost DSN으로 설정한 뒤 `npm run test:integration`을 실행한다. 이 값이 없으면 개발 기본 DSN을 시도하며, 이미 초기화된 volume의 암호가 다르면 인증 실패는 테스트 실패로 남는다.
 
 일부 macOS 환경은 Codex의 `workspace-write` sandbox에서도 `Documents` 읽기를 막는다. 사용자 승인으로 로컬 개발 workstation의 저위험 evidence-only 업무만 실행할 때에 한해 host bridge env에 아래 두 값을 함께 둘 수 있다. 이 opt-in은 source apply, candidate receipt, 외부 action을 허용하지 않으며 bridge prompt와 Worker execution contract의 기존 차단은 그대로 적용된다.

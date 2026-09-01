@@ -44,6 +44,10 @@ test("프로젝트 화면은 실제 Issue 실행 근거와 게임 플레이 QA �
   assert.match(server, /실제 플레이 경험의 최종 수용 여부는 사용자 승인 대상입니다/);
   assert.match(server, /gameplay-qa\/approve/);
   assert.match(server, /pipelineStageForIssue/);
+  assert.match(app, /웹 UI 품질 QA/);
+  assert.match(app, /1440 · 768 · 390 · overflow · console/);
+  assert.match(server, /web_ui_qa/);
+  assert.match(server, /web_app/);
 });
 
 test("업무 보드는 빈 상태와 담당자 중심 카드 정보를 분리해 표시한다", async () => {
@@ -160,4 +164,6 @@ test("스킬 카탈로그는 provenance·검증 기준을 표시하고 프로젝
   assert.match(server, /game_engine_profile AS/);
   assert.match(server, /sync-curated-skills/);
   assert.match(server, /assignCuratedSkills/);
+  assert.match(server, /SELECT id, slug FROM skills/);
+  assert.doesNotMatch(server, /RETURNING skill\.slug/);
 });

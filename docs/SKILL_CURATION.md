@@ -39,6 +39,17 @@ R2Studio는 공개 저장소의 prompt나 `SKILL.md`를 실행 권한으로 직�
 
 엔진 프로필은 Worker prompt에 프로젝트 기술 전제로 들어간다. `auto`는 구현자가 임의로 결정하는 값이 아니며, Game Designer 또는 대표가 기술 계획으로 먼저 결정해야 한다.
 
+## 웹 디자인 품질 Skill
+
+`041_web_design_quality_loop.sql`은 UI Designer, UX 역할, UI Finish-Gate Reviewer에 다음 Skill을 역할별로 자동 배정한다.
+
+- `web-design-system`: 8px 계열 여백, grid, 정보 구조, 반응형 계약
+- `web-visual-composition`: 첫 읽기, 행·열 정렬, 타이포그래피, 상태 위계
+- `web-accessibility-foundations`: 1440/768/390 viewport, overflow, focus, 상태 label 증거
+- `web-design-finish-gate`: 구현자와 분리된 score/HOLD/PASS 검토
+
+세부 산출물과 자동 HOLD 기준은 [WEB_DESIGN_QUALITY.md](WEB_DESIGN_QUALITY.md)에 있다.
+
 ## 새 외부 Skill 반입 기준
 
 다음 조건을 모두 만족해야 `import` Skill로 승인한다.

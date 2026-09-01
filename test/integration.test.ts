@@ -1387,6 +1387,70 @@ test("Worker heartbeat는 Legacy Task 상태와 checkpoint를 하나의 DB 흐�
   }
 });
 
+test("게임 개발 지식은 Project Wiki에 태그와 함께 저장되고 후속 Worker에 재주입된다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const priorAgents = await snapshotAgents(pool);
+  const title = `NEON FALL 하드 드롭 지식 ${randomUUID()}`;
+  let firstTaskId: string | undefined;
+  let secondTaskId: string | undefined;
+  let savedPath: string | undefined;
+  const observedWiki: unknown[][] = [];
+  const runtime: LlmRuntime = {
+    async run(input): Promise<RuntimeResult> {
+      observedWiki.push(input.wiki);
+      return observedWiki.length === 1
+        ? {
+            summary: "게임 조작 구현에서 하드 드롭 동작을 확인했다.",
+            memoryCandidates: [{
+              title,
+              claim: "스페이스 키는 활성 블록을 바닥까지 내린 뒤 고정하고, 이동 거리만큼 점수를 더한다.",
+              evidence: "runtime/projects/neon-tetris-roguelite/gameplay-qa-scenario.json의 space 입력과 browser state에서 점수 증가를 확인했다.",
+              reuseWhen: "테트리스 하드 드롭 조작 또는 점수 회귀를 검증할 때 사용한다.",
+              confidence: 0.95,
+              visibility: "shared"
+            }]
+          }
+        : { summary: "저장된 게임 지식을 이용해 후속 조작 검증을 준비했다." };
+    }
+  };
+  try {
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await activateAgentForWorker(pool, builderAgentId, ["filesystem", "test"]);
+    const first = await pool.query<{ id: string }>("INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, project_slug, priority, requires_review) VALUES ($1, $2, $3, $4, $5, 'core', 1, false) RETURNING id", [COMPANY_ID, builderAgentId, "네온 테트리스 하드 드롭 구현", "브라우저 게임에서 하드 드롭 조작과 점수를 검증한다.", "스페이스 입력을 실행한다."]);
+    firstTaskId = first.rows[0]?.id;
+    assert.ok(firstTaskId);
+    assert.equal(await workerWithTestRunner(pool, runtime).tick(), 1);
+
+    const saved = await pool.query<{ path: string; tags: string[]; scope: string; scopeRef: string | null; sourceProjectId: string | null }>("SELECT path, tags, scope::text AS scope, scope_ref AS \"scopeRef\", source_project_id AS \"sourceProjectId\" FROM wiki_pages WHERE company_id = $1 AND title = $2", [COMPANY_ID, title]);
+    assert.equal(saved.rowCount, 1);
+    savedPath = saved.rows[0]?.path;
+    assert.match(savedPath ?? "", /^projects\/core\/knowledge\//u);
+    assert.equal(saved.rows[0]?.scope, "project");
+    assert.equal(saved.rows[0]?.scopeRef, "core");
+    assert.ok(saved.rows[0]?.sourceProjectId);
+    assert.ok(saved.rows[0]?.tags.includes("하드"));
+    assert.ok(saved.rows[0]?.tags.includes("드롭"));
+
+    await pool.query("UPDATE tasks SET status = 'done' WHERE id = $1", [firstTaskId]);
+    await pool.query("UPDATE agents SET last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
+    const second = await pool.query<{ id: string }>("INSERT INTO tasks (company_id, owner_agent_id, title, objective, next_action, project_slug, priority, requires_review) VALUES ($1, $2, $3, $4, $5, 'core', 1, false) RETURNING id", [COMPANY_ID, builderAgentId, "하드 드롭 점수 회귀", "저장된 하드 드롭 조작 지식으로 점수 회귀를 확인한다.", "스페이스 입력을 재현한다."]);
+    secondTaskId = second.rows[0]?.id;
+    assert.ok(secondTaskId);
+    assert.equal(await workerWithTestRunner(pool, runtime).tick(), 1);
+    assert.equal(observedWiki.length, 2);
+    assert.ok((observedWiki[1] ?? []).some((page) => typeof page === "object" && page !== null && (page as { path?: string }).path === savedPath));
+  } finally {
+    if (savedPath) await pool.query("DELETE FROM wiki_pages WHERE company_id = $1 AND path = $2", [COMPANY_ID, savedPath]);
+    if (firstTaskId || secondTaskId) {
+      const taskIds = [firstTaskId, secondTaskId].filter((id): id is string => id !== undefined);
+      await pool.query("DELETE FROM heartbeat_runs WHERE task_id = ANY($1::uuid[])", [taskIds]);
+      await pool.query("DELETE FROM tasks WHERE id = ANY($1::uuid[])", [taskIds]);
+    }
+    await restoreAgents(pool, priorAgents);
+    await pool.end();
+  }
+});
+
 test("legacy raw workspace_path는 Worker Runtime 호출 전에 task를 blocked로 남긴다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const priorAgents = await snapshotAgents(pool);

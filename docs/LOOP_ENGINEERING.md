@@ -83,6 +83,8 @@ command criterion이 하나라도 있는 `verification_batch`만 `r2studio.proje
 
 `web_game` 플레이 QA는 `gameplay-qa-scenario.json`에 고정된 입력을 host browser에서 실제 재생하고 `gameplay-qa-evidence.json`·`gameplay-qa-screenshot.png`를 남긴다. 보고서만 있거나 browser console 오류가 있으면 수락 조건을 통과하지 못한다.
 
+웹 UI 변경은 UI Designer의 계약과 UI Finish-Gate Reviewer의 독립 검토를 분리한다. `web_app`·`web_game` Project는 일반 구현 Issue가 끝난 뒤 대표가 `web_ui_qa` gate Issue를 자동 배정한다. 1440px·768px·390px screenshot, viewport별 overflow·console·focus 관찰, `Before → After → Why` 형식의 `web-ui-qa-report.md`가 없는 UI 완료 주장은 PASS가 아니다. 수평 overflow, console 오류, 색상만으로 전달된 상태, 구현자의 자기 통과, 3점 미만의 품질 항목은 HOLD다.
+
 외부 Skill은 실행 권한이 아니라 검증 가능한 작업 절차다. Worker는 직원에게 명시적으로 배정되고 승인된 Skill만 prompt에 넣으며, 큐레이션 Skill은 원 저장소·commit SHA·라이선스·목표·수락 기준·검증 계획을 함께 고정한다. Skill이 요구하는 도구는 Agent 정책과 Issue 계약의 허용 도구 교집합 밖에서 실행할 수 없다. 게임 Project는 `game_engine_profile`을 기술 전제로 전달한다. `auto`인 경우 첫 기획·기술 결정 Issue는 `docs/game-technical-plan.md`에 엔진 선택·대안·QA·rollback 조건을 남겨야 하며, 이 문서가 없는 구현 확장은 기술 결정을 추정하지 않는다.
 
 Checkpoint는 다음을 포함한다.
@@ -238,6 +240,8 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 현재 R2Studio에는 heartbeat, checkpoint, evidence gate, Agent lease, Issue lease, 회사별 Worker tick advisory fence, 실행 계약 revision/digest, 계약별 반복·실패·시간·비용 preflight가 있다. Codex·등록 verifier는 `RunnerClient`를 통해서만 요청하며 endpoint/token 부재 또는 authenticated health의 `ready`/capability 부재는 checkout 전 차단한다. bundled runner는 Worker 경로용 `verification_batch`만 제공하므로 Codex와 legacy direct verifier는 정상적으로 blocked된다. Worker에는 source workspace mount가 없고 logical reference와 runner response binding만 처리하며, loopback `/ready`는 runner preflight·scheduler 시작·마지막 tick 성공을 실제 Compose healthcheck로 노출한다. tick 시작에는 만료되거나 새 run으로 대체된 `started` heartbeat만 `superseded`로 회수하고 해당 만료 lock만 해제한다. Builder Runtime과 Reviewer verifier는 동일 run·Issue status/version·계약 revision·Agent lock이 살아 있고 남은 기간이 원래 lease의 1/3 이하일 때만 두 lease를 transaction으로 갱신한다. runner는 orphan recovery 전에 candidate volume의 scope lease를 원자적으로 획득해 같은 scope의 동시 supervisor를 차단하고, crash 뒤 stale lease는 운영자 확인 전 자동 삭제하지 않는다. candidate는 internal trusted receipt provider가 주입한 full pin만 Worker가 재검증해 소비하며 default Worker/live runner health는 producer/writer capability를 제공하지 않는다. `candidate_required`는 provider 부재를 checkout 전, receipt 부재를 completion 시 no-fallback `blocked`로 처리한다. stager는 atomic current generation pointer를 publish하며 Builder는 current-stage batch 전후 raw source/current pointer freshness를, Reviewer는 Builder source run의 exact target·image·logical workspace·generation·fingerprint pin을 검증한다. candidate manifest/diff의 사람 검토 UI와 source apply는 아직 없으며, lease를 잃은 결과는 상태를 덮어쓰지 않고 `superseded` run으로 보존한다. 완전한 루프 제어를 위해 다음 기능이 추가로 필요하다.
 
 웹 게임의 생산 루프는 별도 `project_delivery_gates`를 사용한다. 대표가 `pending` gate를 발견하면 Game Designer 우선 담당자에게 QA Issue와 정형 보고서 verifier를 배정하고, Issue의 Builder/Reviewer 근거가 모두 `done`이 된 뒤에만 gate를 `needs_approval`로 바꾼다. 실제 브라우저 입력과 재미의 최종 수용은 제품 방향을 바꾸는 중대 결정이므로 사람 수용 메모 없이 `passed`로 전이하지 않는다. 따라서 QA 보고서가 없거나 인간 수용이 빠진 게임은 다른 Issue가 완료되어도 Project/Goal 완료 집계에서 제외된다.
+
+웹 UI 품질도 별도 `web_ui_qa` gate를 사용한다. 대표는 구현 Issue가 모두 끝난 뒤 구현자와 분리된 Finish-Gate Reviewer에게 evidence-only Issue를 배정한다. bridge가 `web-ui-qa-scenario.json`의 entrypoint를 실제 browser로 열어 desktop/tablet/mobile screenshot과 console·overflow 결과를 기록하고, 어느 viewport라도 오류나 가로 넘침이 있으면 Worker가 완료 후보를 차단한다. 이 gate는 제품 방향을 결정하지 않으므로 독립 verifier 근거가 `done`이면 대표가 자동 `passed`로 기록한다.
 
 - 반복 번호, 오류 fingerprint, progress score, stop reason 저장
 - transient 오류의 exponential backoff와 dead-letter 상태

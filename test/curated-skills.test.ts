@@ -7,10 +7,13 @@ import { compilePrompt } from "../src/worker/prompt.js";
 test("Game Designer와 Reviewer는 역할별 큐레이션 Skill만 기본 배정한다", () => {
   const designer = curatedSkillSlugsForRole("agency-agents/game-development/game-designer", "Game Designer");
   const reviewer = curatedSkillSlugsForRole("legacy-system-prompt", "Reviewer");
+  const uiDesigner = curatedSkillSlugsForRole("agency-agents/design/design-ui-designer", "UI Designer");
+  const finishGate = curatedSkillSlugsForRole("agency-agents/design/design-ui-finish-gate-reviewer", "UI Finish-Gate Reviewer");
 
   assert.deepEqual(designer, ["game-core-loop", "game-balance-review", "game-playtest-evidence", "game-engine-decision"]);
   assert.deepEqual(reviewer, ["engineering-review-gate", "engineering-browser-evidence", "game-playtest-evidence", "engineering-debug-recovery"]);
-  assert.equal(curatedSkillSlugsForRole("agency-agents/design/design-ui-designer", "UI Designer").length, 0);
+  assert.deepEqual(uiDesigner, ["web-design-system", "web-visual-composition", "web-accessibility-foundations"]);
+  assert.deepEqual(finishGate, ["web-visual-composition", "web-accessibility-foundations", "web-design-finish-gate", "engineering-review-gate", "engineering-browser-evidence", "game-playtest-evidence", "engineering-debug-recovery"]);
 });
 
 test("직원 prompt는 큐레이션 Skill의 목표·수락 기준·검증 계획과 엔진 프로필을 함께 고정한다", () => {
@@ -36,4 +39,14 @@ test("큐레이션 migration은 provenance와 역할별 기본 배정, 프로젝
   assert.match(migration, /ADD COLUMN game_engine_profile TEXT NOT NULL DEFAULT 'auto'/);
   assert.match(migration, /INSERT INTO public\.agent_skill_assignments/);
   assert.match(migration, /game-playtest-evidence/);
+});
+
+test("웹 디자인 품질 migration은 시스템·가독성·독립 finish gate를 모두 고정한다", async () => {
+  const migration = await readFile(new URL("../db/migrations/041_web_design_quality_loop.sql", import.meta.url), "utf8");
+  assert.match(migration, /web-design-system/);
+  assert.match(migration, /web-visual-composition/);
+  assert.match(migration, /web-accessibility-foundations/);
+  assert.match(migration, /web-design-finish-gate/);
+  assert.match(migration, /1440px.*768px.*390px/s);
+  assert.match(migration, /Before → After → Why/);
 });

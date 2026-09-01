@@ -291,6 +291,36 @@ export async function collectHostGameplayQaEvidence(agent: RuntimeAgent): Promis
   return gameplayQaEvidenceSchema.parse(redactValue(await response.json()));
 }
 
+export interface WebUiQaEvidence {
+  schemaVersion: "web-ui-qa-evidence.v1";
+  entrypoint: string;
+  scenarioSha256: string;
+  viewports: Array<{ name: "desktop" | "tablet" | "mobile"; width: number; height: number; screenshot: `ui-qa-${"desktop" | "tablet" | "mobile"}.png`; screenshotSha256: string; screenshotBytes: number; horizontalOverflow: boolean; focusableCount: number; consoleErrors: unknown[] }>;
+}
+
+const webUiQaEvidenceSchema = z.object({
+  schemaVersion: z.literal("web-ui-qa-evidence.v1"),
+  entrypoint: z.string().min(1).max(240),
+  scenarioSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  viewports: z.array(z.object({ name: z.enum(["desktop", "tablet", "mobile"]), width: z.number().int().positive(), height: z.number().int().positive(), screenshot: z.enum(["ui-qa-desktop.png", "ui-qa-tablet.png", "ui-qa-mobile.png"]), screenshotSha256: z.string().regex(/^[a-f0-9]{64}$/), screenshotBytes: z.number().int().positive(), horizontalOverflow: z.boolean(), focusableCount: z.number().int().nonnegative(), consoleErrors: z.array(z.unknown()).max(100) }).strict()).length(3)
+}).strict();
+
+/** 시각 QA는 실제 세 viewport·console·overflow 결과가 모두 있을 때만 완료 후보를 만든다. */
+export async function collectHostWebUiQaEvidence(agent: RuntimeAgent): Promise<WebUiQaEvidence> {
+  const config = loadCodexExecutionBridgeConfig();
+  const endpoint = new URL(config.endpoint);
+  endpoint.pathname = "/v1/web-ui-evidence";
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: { authorization: `Bearer ${config.token}`, "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ workspace: workspaceReferenceForAgent(agent) }),
+    redirect: "error",
+    signal: AbortSignal.timeout(60_000)
+  });
+  if (!response.ok) throw new Error(`로컬 웹 UI QA bridge HTTP ${response.status}`);
+  return webUiQaEvidenceSchema.parse(redactValue(await response.json()));
+}
+
 interface CodexExecutionBridgeConfig {
   endpoint: string;
   healthEndpoint: string;

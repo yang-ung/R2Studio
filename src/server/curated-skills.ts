@@ -1,4 +1,7 @@
 const roleRules: ReadonlyArray<{ readonly terms: readonly string[]; readonly skills: readonly string[] }> = [
+  { terms: ["design-ui-designer", "ui designer", "ui-designer", "interface designer", "웹 디자인", "ui 디자인"], skills: ["web-design-system", "web-visual-composition", "web-accessibility-foundations"] },
+  { terms: ["design-ui-finish-gate-reviewer", "ui finish-gate reviewer", "ui finish gate", "design reviewer", "visual qa", "디자인 qa", "디자인 검토"], skills: ["web-visual-composition", "web-accessibility-foundations", "web-design-finish-gate"] },
+  { terms: ["design-ux-architect", "ux architect", "ux researcher", "ux designer", "사용자 경험"], skills: ["web-design-system", "web-visual-composition", "web-accessibility-foundations"] },
   { terms: ["game-designer", "game designer", "게임 기획", "level-designer", "level designer", "economy-designer", "economy designer"], skills: ["game-core-loop", "game-balance-review", "game-playtest-evidence", "game-engine-decision"] },
   { terms: ["gameplay-developer", "gameplay developer", "game developer", "게임 개발", "builder"], skills: ["game-prototype-delivery", "engineering-spec-driven-delivery", "engineering-incremental-delivery", "engineering-debug-recovery", "game-engine-decision"] },
   { terms: ["technical-artist", "technical artist", "기술 아티스트"], skills: ["game-art-direction", "game-performance-budget", "game-engine-decision"] },

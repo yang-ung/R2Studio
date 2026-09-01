@@ -6,7 +6,7 @@ import { clearIssueReviewSource, loadIssueCriteria, loadPinnedReviewSource, pers
 import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
 import { compilePrompt, selectWiki, type CheckpointContext, type CollaboratorContext, type SkillContext, type WikiContext } from "./prompt.js";
 import { createRunnerClientFromEnvironment, type IsolatedRunnerOperation, type RunnerClient } from "./runner-client.js";
-import { codexExecutionBridgeConfigured, collectHostGameplayQaEvidence, localCodexOauthExperimentalEnabled, localCodexOauthReadOnlyPolicyError, preflightCodexExecutionBridge, runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
+import { codexExecutionBridgeConfigured, collectHostGameplayQaEvidence, collectHostWebUiQaEvidence, localCodexOauthExperimentalEnabled, localCodexOauthReadOnlyPolicyError, preflightCodexExecutionBridge, runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
 import { VERIFIER_REGISTRY_DIGEST, criteriaFromInput, evaluateVerificationBatch, getVerifierDefinition, hasResolvedVerificationTarget, hasVerificationGeneration, isCompletePassingBatch, sameResolvedVerificationTarget, type IssueCriterionContract, type VerificationBatch } from "./verifiers.js";
 import { insertIssueCriteria } from "../server/issue-verification.js";
 import { validateWorkspaceReference, WorkspacePolicyError } from "./workspace-policy.js";
@@ -25,6 +25,21 @@ const MAX_PARALLEL_HEARTBEATS = 4;
 
 export function knowledgePathSegment(value: string): string {
   return value.toLocaleLowerCase("ko-KR").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/(^-|-$)/g, "").slice(0, 64) || "knowledge";
+}
+
+const KNOWLEDGE_TAG_LIMIT = 12;
+const KNOWLEDGE_TAG_STOP_WORDS = new Set(["그리고", "그러나", "때문에", "대한", "에서", "으로", "하는", "한다", "했다", "하면", "위해", "통해", "있는", "없는", "현재", "작업", "검증", "지식", "게임"]);
+
+/** Wiki 선택기는 tags를 관련성 신호로 사용하므로, 자동 저장 지식도 본문에서 이를 함께 만든다. */
+export function knowledgeTags(...values: readonly string[]): string[] {
+  const tags = new Set<string>();
+  for (const value of values) {
+    for (const term of value.toLocaleLowerCase("ko-KR").match(/[\p{L}\p{N}_-]{2,}/gu) ?? []) {
+      if (!KNOWLEDGE_TAG_STOP_WORDS.has(term)) tags.add(term);
+      if (tags.size === KNOWLEDGE_TAG_LIMIT) return [...tags];
+    }
+  }
+  return [...tags];
 }
 
 export function memoryRequiresApproval(projectId: string | null, value: string): boolean {
@@ -344,6 +359,7 @@ export class CompanyWorker {
     }
     if (agent.heartbeatMode === "executive") {
       await this.runExecutiveProductionLoop(agent);
+      await this.runExecutiveWebUiQualityLoop(agent);
       await this.runExecutiveMeeting(agent);
       await this.reconcileCompletedProjectsAndGoals(agent);
     }
@@ -369,7 +385,7 @@ export class CompanyWorker {
       );
       const stopped = blockedGate.rows[0];
       if (stopped) {
-        await client.query("UPDATE project_delivery_gates SET status = 'blocked' WHERE project_id = $1 AND company_id = $2", [stopped.projectId, COMPANY_ID]);
+        await client.query("UPDATE project_delivery_gates SET status = 'blocked' WHERE project_id = $1 AND kind = 'gameplay_qa' AND company_id = $2", [stopped.projectId, COMPANY_ID]);
         await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'project.gameplay_qa.blocked', $4)", [COMPANY_ID, stopped.qaIssueId, agent.id, JSON.stringify({ projectId: stopped.projectId, issueId: stopped.qaIssueId, issueStatus: stopped.issueStatus })]);
       }
 
@@ -384,7 +400,7 @@ export class CompanyWorker {
           LIMIT 1`,
         [COMPANY_ID]
       );
-      if (resumedGate.rows[0]) await client.query("UPDATE project_delivery_gates SET status = 'running' WHERE project_id = $1 AND company_id = $2 AND status = 'blocked'", [resumedGate.rows[0].projectId, COMPANY_ID]);
+      if (resumedGate.rows[0]) await client.query("UPDATE project_delivery_gates SET status = 'running' WHERE project_id = $1 AND kind = 'gameplay_qa' AND company_id = $2 AND status = 'blocked'", [resumedGate.rows[0].projectId, COMPANY_ID]);
 
       const awaitingApproval = await client.query<{ projectId: string; qaIssueId: string }>(
         `SELECT gate.project_id AS "projectId", gate.qa_issue_id AS "qaIssueId"
@@ -399,7 +415,7 @@ export class CompanyWorker {
       );
       const ready = awaitingApproval.rows[0];
       if (ready) {
-        await client.query("UPDATE project_delivery_gates SET status = 'needs_approval' WHERE project_id = $1 AND company_id = $2 AND status = 'running'", [ready.projectId, COMPANY_ID]);
+        await client.query("UPDATE project_delivery_gates SET status = 'needs_approval' WHERE project_id = $1 AND kind = 'gameplay_qa' AND company_id = $2 AND status = 'running'", [ready.projectId, COMPANY_ID]);
         await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'project.gameplay_qa.awaiting_human_approval', $4)", [COMPANY_ID, ready.qaIssueId, agent.id, JSON.stringify({ projectId: ready.projectId, issueId: ready.qaIssueId, reason: "qa_issue_independently_verified" })]);
       }
 
@@ -459,10 +475,89 @@ export class CompanyWorker {
           escalationOwner: "회사 대표 및 사용자"
         }
       });
-      await client.query("UPDATE project_delivery_gates SET status = 'running', qa_issue_id = $1 WHERE project_id = $2 AND company_id = $3 AND status = 'pending'", [issue.id, nextGate.projectId, COMPANY_ID]);
+      await client.query("UPDATE project_delivery_gates SET status = 'running', qa_issue_id = $1 WHERE project_id = $2 AND kind = 'gameplay_qa' AND company_id = $3 AND status = 'pending'", [issue.id, nextGate.projectId, COMPANY_ID]);
       await client.query("INSERT INTO issue_comments (issue_id, actor_type, actor_id, body_markdown) VALUES ($1, 'agent', $2, $3)", [issue.id, agent.id, `## 대표 배정\n\n${nextGate.assigneeName}(${nextGate.assigneeRole})에게 플레이 QA를 배정했습니다. QA 보고서와 독립 verifier PASS 뒤에도 실제 경험의 최종 수용은 사용자 결정으로 남습니다.`]);
       await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'executive.gameplay_qa.assigned', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ projectId: nextGate.projectId, qaIssueId: issue.id, qaIssueIdentifier: issue.identifier, assigneeAgentId: nextGate.assigneeId, executionContractDigest: contract.digest })]);
       await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'executive.gameplay_qa.assigned', $3)", [COMPANY_ID, agent.id, JSON.stringify({ projectId: nextGate.projectId, qaIssueId: issue.id, qaIssueIdentifier: issue.identifier, assigneeAgentId: nextGate.assigneeId })]);
+    });
+  }
+
+  /** 구현 담당자와 분리된 UI Finish-Gate가 정해진 viewport 증거를 남긴 뒤에만 시각 품질을 닫는다. */
+  private async runExecutiveWebUiQualityLoop(agent: AgentRow): Promise<void> {
+    await withTransaction(this.pool, async (client) => {
+      const stopped = await client.query<{ projectId: string; qaIssueId: string; issueStatus: IssueStatus }>(
+        `SELECT gate.project_id AS "projectId", gate.qa_issue_id AS "qaIssueId", issue.status::text AS "issueStatus"
+           FROM project_delivery_gates gate JOIN issues issue ON issue.id = gate.qa_issue_id AND issue.company_id = gate.company_id
+          WHERE gate.company_id = $1 AND gate.kind = 'web_ui_qa' AND gate.status = 'running'
+            AND issue.status IN ('blocked', 'failed', 'paused', 'cancelled')
+          ORDER BY gate.updated_at ASC FOR UPDATE OF gate SKIP LOCKED LIMIT 1`,
+        [COMPANY_ID]
+      );
+      if (stopped.rows[0]) {
+        const gate = stopped.rows[0];
+        await client.query("UPDATE project_delivery_gates SET status = 'blocked' WHERE project_id = $1 AND kind = 'web_ui_qa' AND company_id = $2", [gate.projectId, COMPANY_ID]);
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'project.web_ui_qa.blocked', $4)", [COMPANY_ID, gate.qaIssueId, agent.id, JSON.stringify({ projectId: gate.projectId, issueId: gate.qaIssueId, issueStatus: gate.issueStatus })]);
+      }
+
+      const passed = await client.query<{ projectId: string; qaIssueId: string }>(
+        `SELECT gate.project_id AS "projectId", gate.qa_issue_id AS "qaIssueId"
+           FROM project_delivery_gates gate JOIN issues issue ON issue.id = gate.qa_issue_id AND issue.company_id = gate.company_id
+          WHERE gate.company_id = $1 AND gate.kind = 'web_ui_qa' AND gate.status = 'running' AND issue.status = 'done'
+          ORDER BY gate.updated_at ASC FOR UPDATE OF gate SKIP LOCKED LIMIT 1`,
+        [COMPANY_ID]
+      );
+      if (passed.rows[0]) {
+        const gate = passed.rows[0];
+        await client.query("UPDATE project_delivery_gates SET status = 'passed', decision_note = '독립 Web UI QA verifier 통과', decided_at = now(), decided_by_actor_id = $1 WHERE project_id = $2 AND kind = 'web_ui_qa' AND company_id = $3 AND status = 'running'", [agent.id, gate.projectId, COMPANY_ID]);
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'project.web_ui_qa.passed', $4)", [COMPANY_ID, gate.qaIssueId, agent.id, JSON.stringify({ projectId: gate.projectId, issueId: gate.qaIssueId, reason: "independent_visual_evidence_verified" })]);
+      }
+
+      const pending = await client.query<{ projectId: string; projectName: string; goalId: string | null; assigneeId: string; assigneeName: string; assigneeRole: string }>(
+        `SELECT gate.project_id AS "projectId", project.name AS "projectName", project.goal_id AS "goalId", qa.id AS "assigneeId", qa.name AS "assigneeName", qa.role AS "assigneeRole"
+           FROM project_delivery_gates gate
+           JOIN projects project ON project.id = gate.project_id AND project.company_id = gate.company_id
+           JOIN LATERAL (
+             SELECT candidate.id, candidate.name, candidate.role FROM agents candidate
+              WHERE candidate.company_id = gate.company_id AND candidate.status = 'active' AND candidate.heartbeat_mode = 'task_assigned'
+              ORDER BY CASE
+                WHEN candidate.role ILIKE '%finish-gate%' OR candidate.role ILIKE '%visual qa%' OR candidate.role ILIKE '%design reviewer%' THEN 0
+                WHEN candidate.role ILIKE '%ui designer%' OR candidate.role ILIKE '%ux%' THEN 1
+                WHEN candidate.role ILIKE '%qa%' OR candidate.role ILIKE '%test%' THEN 2
+                WHEN candidate.role = 'Reviewer' THEN 3 ELSE 4 END, candidate.created_at ASC LIMIT 1
+           ) qa ON true
+          WHERE gate.company_id = $1 AND gate.kind = 'web_ui_qa' AND gate.status = 'pending'
+            AND project.status = 'active' AND project.delivery_profile IN ('web_game', 'web_app')
+            AND EXISTS (SELECT 1 FROM issues source WHERE source.project_id = project.id AND source.status = 'done' AND source.title NOT LIKE '[웹 UI 디자인 QA]%')
+            AND NOT EXISTS (SELECT 1 FROM issues source WHERE source.project_id = project.id AND source.status NOT IN ('done', 'cancelled') AND source.title NOT LIKE '[웹 UI 디자인 QA]%')
+          ORDER BY gate.updated_at ASC FOR UPDATE OF gate SKIP LOCKED LIMIT 1`,
+        [COMPANY_ID]
+      );
+      const nextGate = pending.rows[0];
+      if (!nextGate) return;
+      const sequence = await client.query<{ next: string }>("SELECT nextval('issue_identifier_sequence')::text AS next");
+      const next = sequence.rows[0]?.next;
+      if (!next) throw new Error("웹 UI QA Issue 식별자를 생성하지 못했습니다.");
+      const criteria = criteriaFromInput([
+        { id: "web-ui-qa-scenario", description: "1440·768·390 viewport에서 열 entrypoint와 대기 시간을 명시한 web-ui-qa-scenario.json이 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "web-ui-qa-scenario.json" } },
+        { id: "web-ui-qa-evidence", description: "실제 host browser의 viewport·console 오류·horizontal overflow·focusable count를 기록한 web-ui-qa-evidence.json이 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "web-ui-qa-evidence.json" } },
+        { id: "web-ui-qa-desktop", description: "실제 1440px desktop 캡처 ui-qa-desktop.png가 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "ui-qa-desktop.png" } },
+        { id: "web-ui-qa-tablet", description: "실제 768px tablet 캡처 ui-qa-tablet.png가 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "ui-qa-tablet.png" } },
+        { id: "web-ui-qa-mobile", description: "실제 390px mobile 캡처 ui-qa-mobile.png가 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "ui-qa-mobile.png" } },
+        { id: "web-ui-qa-report", description: "행·열 정렬, 4·8·12·16·24·32px 여백, 읽기 순서, 상태 대비의 Before → After → Why를 기록한 web-ui-qa-report.md가 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "web-ui-qa-report.md" } }
+      ]);
+      const created = await client.query<{ id: string; identifier: string; criteriaRevision: number; executionContractRevision: number }>(
+        `INSERT INTO issues (company_id, project_id, goal_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority, execution_contract_revision)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 1)
+         RETURNING id, identifier, criteria_revision AS "criteriaRevision", execution_contract_revision AS "executionContractRevision"`,
+        [COMPANY_ID, nextGate.projectId, nextGate.goalId, nextGate.assigneeId, `R2-${next}`, `[웹 UI 디자인 QA] ${nextGate.projectName}`, `대표 생산 루프 지시: ${nextGate.projectName}의 구현 완료 뒤 독립적으로 시각 품질을 점검한다. web-ui-qa-scenario.json으로 entrypoint를 정하고 host browser가 1440·768·390 증거를 생성한다. console 오류 또는 horizontal overflow가 하나라도 있으면 통과시키지 않는다. web-ui-qa-report.md에는 반드시 다음 Markdown 제목을 쓴다.\n\n## 검증 범위\n## 관찰한 사실\n## Before → After → Why\n## 접근성·반응형 판정\n## 후속 권고\n\n보고서의 결론은 screenshot·evidence hash와 연결한다. 구현 변경, 배포, 외부 발송, 결제, 삭제, 권한 변경은 하지 않는다.`, JSON.stringify(criteria.map((criterion) => criterion.description))]
+      );
+      const issue = created.rows[0];
+      if (!issue) throw new Error("웹 UI QA Issue를 생성하지 못했습니다.");
+      await insertIssueCriteria(client, issue.id, issue.criteriaRevision, criteria);
+      const contract = await insertIssueExecutionContract(client, { issueId: issue.id, revision: issue.executionContractRevision, contract: { scope: { includePaths: ["."], excludePaths: [], summary: "웹 UI 시각 품질을 관찰하고 정형 evidence를 남기는 저위험 독립 QA 업무다." }, allowedTools: ["filesystem"], riskClass: "low", deliveryMode: "evidence_only", collaborationPlan: [], budget: { maxIterations: 2, maxRuntimeSeconds: 600, maxCostCents: 100, maxFailures: 1, maxExternalActions: 0 }, stopConditions: { stopOnScopeViolation: true, stopOnSensitiveInput: true, stopOnApprovalRequired: true, stopOnVerifierConflict: true }, rollbackPlan: { strategy: "not_applicable", instructions: "QA evidence·보고서만 작성한다. 수정·배포는 별도 Issue로 이관한다." }, escalationOwner: "회사 대표" } });
+      await client.query("UPDATE project_delivery_gates SET status = 'running', qa_issue_id = $1 WHERE project_id = $2 AND kind = 'web_ui_qa' AND company_id = $3 AND status = 'pending'", [issue.id, nextGate.projectId, COMPANY_ID]);
+      await client.query("INSERT INTO issue_comments (issue_id, actor_type, actor_id, body_markdown) VALUES ($1, 'agent', $2, $3)", [issue.id, agent.id, `## 대표 배정\n\n${nextGate.assigneeName}(${nextGate.assigneeRole})에게 구현 담당자와 분리된 Web UI 품질 검증을 배정했습니다. screenshot·overflow·console evidence가 없으면 통과할 수 없습니다.`]);
+      await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'executive.web_ui_qa.assigned', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ projectId: nextGate.projectId, qaIssueId: issue.id, qaIssueIdentifier: issue.identifier, assigneeAgentId: nextGate.assigneeId, executionContractDigest: contract.digest })]);
     });
   }
 
@@ -708,6 +803,22 @@ export class CompanyWorker {
             ...result.checkpoint,
             artifacts: [...new Set([...result.checkpoint.artifacts, "gameplay-qa-evidence.json", "gameplay-qa-screenshot.png"])],
             verification: [...new Set([...result.checkpoint.verification, `host browser QA evidence: ${evidence.scenarioSha256}`, `screenshot sha256: ${evidence.screenshot.sha256}`])]
+          }
+        };
+      }
+      const requiresWebUiEvidence = issue.title.startsWith("[웹 UI 디자인 QA]") && criteria.some((criterion) => criterion.id === "web-ui-qa-evidence");
+      if (canEvaluate && requiresWebUiEvidence) {
+        if (!codexExecutionBridgeConfigured()) throw new Error("웹 UI 디자인 QA는 host browser evidence bridge가 구성되어야 완료할 수 있습니다.");
+        const evidence = await collectHostWebUiQaEvidence(boundedExecutionAgent);
+        if (evidence.viewports.some((viewport) => viewport.consoleErrors.length > 0)) throw new Error("웹 UI QA browser에서 console 오류가 관찰되었습니다.");
+        if (evidence.viewports.some((viewport) => viewport.horizontalOverflow)) throw new Error("웹 UI QA browser에서 horizontal overflow가 관찰되었습니다.");
+        if (!result.checkpoint) throw new Error("웹 UI QA 완료 후보에는 checkpoint가 필요합니다.");
+        result = {
+          ...result,
+          checkpoint: {
+            ...result.checkpoint,
+            artifacts: [...new Set([...result.checkpoint.artifacts, "web-ui-qa-evidence.json", ...evidence.viewports.map((viewport) => viewport.screenshot)])],
+            verification: [...new Set([...result.checkpoint.verification, `host web UI QA evidence: ${evidence.scenarioSha256}`, ...evidence.viewports.map((viewport) => `${viewport.name} screenshot sha256: ${viewport.screenshotSha256}`)])]
           }
         };
       }
@@ -1532,8 +1643,8 @@ export class CompanyWorker {
       }
       const path = `projects/${projectSlug}/knowledge/${knowledgePathSegment(title)}-${randomUUID().slice(0, 8)}`;
       await client.query(
-        "INSERT INTO wiki_pages (company_id, path, title, body_markdown, category, scope, scope_ref, source, source_agent_id, source_project_id) VALUES ($1, $2, $3, $4, 'knowledge', 'project', $5, 'agent_autonomous', $6, $7)",
-        [COMPANY_ID, path, title, `## 주장\n\n${claim}\n\n## 근거\n\n${evidence}\n\n## 재사용 조건\n\n${reuseWhen}`, projectSlug, agentId, projectId]
+        "INSERT INTO wiki_pages (company_id, path, title, body_markdown, category, scope, scope_ref, tags, authority, source, source_agent_id, source_project_id) VALUES ($1, $2, $3, $4, 'knowledge', 'project', $5, $6, 'learned', 'agent_autonomous', $7, $8)",
+        [COMPANY_ID, path, title, `## 주장\n\n${claim}\n\n## 근거\n\n${evidence}\n\n## 재사용 조건\n\n${reuseWhen}`, projectSlug, knowledgeTags(title, claim, evidence, reuseWhen), agentId, projectId]
       );
     }
   }

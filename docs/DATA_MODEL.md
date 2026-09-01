@@ -51,15 +51,15 @@ Company
 | `issue_checkpoints` | 반복 간 구조화 상태 | summary, artifacts, verification 관찰 메모, blockers, next action; 자동 완료 근거는 아님 |
 | `issue_comments` | 상태·리뷰 근거 | agent actor 또는 human `actor_principal_id`와 Markdown 의견을 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `work_products` | 검토 가능한 산출물 | file/url/commit/test_report/document/other |
-| `project_delivery_gates` | 제품 유형별 최종 납품 게이트 | `web_game`의 `gameplay_qa`는 pending/running/needs_approval/passed/blocked, QA Issue와 사용자 수용 메모를 결속 |
+| `project_delivery_gates` | 제품 유형별 최종 납품 게이트 | `(project_id, kind)` 복합 키. `web_game`의 `gameplay_qa`는 사용자 플레이 수용을, `web_game`·`web_app`의 `web_ui_qa`는 독립 browser evidence를 결속 |
 | `wiki_pages` | 장기 지식 | 자율 지식은 Project/repository에 결속된 `project` scope, 중요 지식만 승인 후 저장 |
 | `memory_proposals` | 중요 지식 승인 후보 | confidence 0–1, Project가 없거나 외부·권한·보안 관련 후보만 pending |
-| `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능. 외부 큐레이션 Skill은 출처·URL·commit SHA·라이선스·선정 이유·목표·JSON 수락 기준·검증 계획·추천 역할을 함께 고정한다. |
+| `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능. 외부 큐레이션 Skill은 출처·URL·commit SHA·라이선스·선정 이유·목표·JSON 수락 기준·검증 계획·추천 역할을 함께 고정한다. `041`은 웹 디자인 시스템·시각 구성·접근성·독립 Finish Gate Skill을 추가한다. |
 | `approvals` | 고위험/완료/예산/Skill 승인 | pending/approved/rejected. Project/Goal의 저위험 내부 완료 집계에는 Approval을 만들지 않는다. |
 | `activity_events` | Issue 중심 활동 기록 | agent actor 또는 human `actor_principal_id`, 상태 version, review decision·checkout blocker payload를 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `audit_events` | 회사 중심 상태 변경 감사 | agent actor 또는 human `actor_principal_id`와 event type 저장 |
 
-`040_curated_skill_catalog.sql`은 `projects.game_engine_profile`도 추가한다. 값은 `auto | vanilla_canvas | phaser_2d | godot_2d | unity_3d`이며, 전사 기본 엔진이 아니라 각 Project의 기술 전제다.
+`040_curated_skill_catalog.sql`은 `projects.game_engine_profile`도 추가한다. 값은 `auto | vanilla_canvas | phaser_2d | godot_2d | unity_3d`이며, 전사 기본 엔진이 아니라 각 Project의 기술 전제다. `042_web_ui_delivery_gate.sql`은 `delivery_profile`에 `web_app`을 더하고 Project별 복수 품질 gate를 허용한다.
 
 ## Issue 실행 상태
 
@@ -114,7 +114,7 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 ## 기억과 지식
 
 1. Runtime 결과의 evidence, reuse condition, confidence가 필수이며 confidence 0.8 미만은 저장하지 않는다.
-2. 저위험 후보는 현재 Project의 `projects/<project.slug>/knowledge/` Wiki로 즉시 저장된다.
+2. 저위험 후보는 현재 Project의 `projects/<project.slug>/knowledge/` Wiki로 즉시 저장되며, title·claim·evidence·재사용 조건에서 추출한 최대 12개 태그를 함께 기록한다.
 3. Project가 없거나 외부 행동·권한·예산·보안·비밀 관련 후보만 `memory_proposals.pending`으로 남는다.
 4. 사람이 승인한 후보도 Project가 있으면 같은 Project Wiki로 승격한다.
 5. Runtime은 승인 상태, scope, authority, expiry, 관련도를 적용해 최대 12개 문서를 선택한다.

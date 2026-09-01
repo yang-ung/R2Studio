@@ -51,7 +51,7 @@ const promptProfileInput = z.object({
   agentOverlayMarkdown: z.string().trim().max(50_000).default("")
 });
 const goalInput = z.object({ title: z.string().min(3).max(180), description: z.string().min(10).max(5_000), acceptanceCriteria: z.array(z.string().min(3).max(1_000)).min(1).max(30), ownerAgentId: z.string().uuid().nullable().default(null), parentGoalId: z.string().uuid().nullable().default(null), targetAt: z.string().datetime().nullable().default(null) });
-const projectInput = z.object({ goalId: z.string().uuid().nullable().default(null), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().min(3).max(180), description: z.string().max(5_000).default(""), deliveryProfile: z.enum(["standard", "web_game"]).default("standard"), engineProfile: z.enum(["auto", "vanilla_canvas", "phaser_2d", "godot_2d", "unity_3d"]).default("auto"), workspace: z.unknown().nullable().default(null) }).strict();
+const projectInput = z.object({ goalId: z.string().uuid().nullable().default(null), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().min(3).max(180), description: z.string().max(5_000).default(""), deliveryProfile: z.enum(["standard", "web_game", "web_app"]).default("standard"), engineProfile: z.enum(["auto", "vanilla_canvas", "phaser_2d", "godot_2d", "unity_3d"]).default("auto"), workspace: z.unknown().nullable().default(null) }).strict();
 const issueInput = z.object({ projectId: z.string().uuid().nullable().default(null), goalId: z.string().uuid().nullable().default(null), parentIssueId: z.string().uuid().nullable().default(null), assigneeAgentId: z.string().uuid().nullable().default(null), title: z.string().min(3).max(180), description: z.string().min(10).max(10_000), acceptanceCriteria: issueAcceptanceCriteriaInputSchema, executionContract: executionContractInputSchema, priority: z.number().int().min(1).max(5).default(3) });
 const issueCriteriaUpdateInput = z.object({ acceptanceCriteria: issueAcceptanceCriteriaInputSchema, expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
 const issueExecutionContractUpdateInput = z.object({ executionContract: executionContractInputSchema, expectedStatusVersion: z.number().int().min(1), comment: z.string().min(3).max(5_000).optional() });
@@ -62,7 +62,7 @@ const gameplayQaDecisionInput = z.object({ decisionNote: z.string().trim().min(1
 const goalStatusInput = z.object({ status: z.enum(["draft", "active", "paused", "achieved", "cancelled"]), comment: z.string().min(3).max(5_000) });
 const companyCommandInput = z.object({ instruction: z.string().trim().min(10).max(5_000) }).strict();
 
-type PipelineStageKey = "planning" | "implementation" | "verification" | "release" | "work" | "gameplay_qa";
+type PipelineStageKey = "planning" | "implementation" | "verification" | "release" | "work" | "gameplay_qa" | "web_ui_qa";
 type PipelineIssueRow = {
   id: string;
   identifier: string;
@@ -83,9 +83,11 @@ type PipelineIssueRow = {
 
 const gameProjectPattern = /(?:game|게임|테트리스|tetris|로그라이크|roguelite)/iu;
 const gameplayQaPattern = /(?:게임\s*플레이\s*QA|플레이\s*테스트|gameplay\s*qa|playtest)/iu;
+const webUiQaPattern = /(?:웹\s*UI\s*디자인\s*QA|visual\s*qa|web\s*ui\s*qa)/iu;
 
 function pipelineStageForIssue(issue: PipelineIssueRow): PipelineStageKey {
   const text = `${issue.title} ${issue.assigneeRole ?? ""}`;
+  if (webUiQaPattern.test(text)) return "web_ui_qa";
   if (gameplayQaPattern.test(text)) return "gameplay_qa";
   if (/(?:릴리스|release)/iu.test(text)) return "release";
   if (/(?:검증|검토|review|verif)/iu.test(text)) return "verification";
@@ -95,7 +97,7 @@ function pipelineStageForIssue(issue: PipelineIssueRow): PipelineStageKey {
 }
 
 function pipelineStageLabel(stage: PipelineStageKey): string {
-  return ({ planning: "기획", implementation: "구현", verification: "독립 검증", release: "릴리스 점검", work: "후속 업무", gameplay_qa: "게임 플레이 QA" } as const)[stage];
+  return ({ planning: "기획", implementation: "구현", verification: "독립 검증", release: "릴리스 점검", work: "후속 업무", gameplay_qa: "게임 플레이 QA", web_ui_qa: "웹 UI 품질 QA" } as const)[stage];
 }
 
 function pipelineStageStatus(issues: PipelineIssueRow[]): "completed" | "active" | "blocked" | "waiting" {
@@ -119,16 +121,20 @@ interface CuratedSkillAssignmentResult {
 async function assignCuratedSkills(client: DatabaseQueryable, agentId: string, ...identityParts: readonly (string | null | undefined)[]): Promise<CuratedSkillAssignmentResult> {
   const skillSlugs = curatedSkillSlugsForRole(...identityParts);
   if (skillSlugs.length === 0) return { assigned: 0, skillSlugs };
-  const result = await client.query<{ slug: string }>(
+  const available = await client.query<{ id: string; slug: string }>(
+    "SELECT id, slug FROM skills WHERE company_id = $1 AND status = 'approved' AND slug = ANY($2::text[]) ORDER BY slug",
+    [currentCompanyId(), skillSlugs]
+  );
+  if (available.rowCount !== skillSlugs.length) throw new Error("역할에 필요한 승인 Skill이 모두 준비되지 않았습니다.");
+  const result = await client.query(
     `INSERT INTO agent_skill_assignments (agent_id, skill_id, required, enabled)
      SELECT $1, skill.id, FALSE, TRUE
      FROM skills AS skill
      WHERE skill.company_id = $2 AND skill.status = 'approved' AND skill.slug = ANY($3::text[])
-     ON CONFLICT (agent_id, skill_id) DO UPDATE SET enabled = TRUE
-     RETURNING skill.slug`,
+     ON CONFLICT (agent_id, skill_id) DO UPDATE SET enabled = TRUE`,
     [agentId, currentCompanyId(), skillSlugs]
   );
-  return { assigned: result.rowCount ?? 0, skillSlugs: result.rows.map((row) => row.slug) };
+  return { assigned: result.rowCount ?? 0, skillSlugs: available.rows.map((row) => row.slug) };
 }
 
 export interface CreateAppOptions {
@@ -318,7 +324,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     response.json(result.rows);
   });
   app.get("/api/projects/:id/pipeline", async (request, response) => {
-    const projectResult = await pool.query<{ id: string; slug: string; name: string; description: string; deliveryProfile: "standard" | "web_game"; engineProfile: "auto" | "vanilla_canvas" | "phaser_2d" | "godot_2d" | "unity_3d"; status: string; goalTitle: string | null }>(
+    const projectResult = await pool.query<{ id: string; slug: string; name: string; description: string; deliveryProfile: "standard" | "web_game" | "web_app"; engineProfile: "auto" | "vanilla_canvas" | "phaser_2d" | "godot_2d" | "unity_3d"; status: string; goalTitle: string | null }>(
       "SELECT p.id, p.slug, p.name, p.description, p.delivery_profile AS \"deliveryProfile\", p.game_engine_profile AS \"engineProfile\", p.status, g.title AS \"goalTitle\" FROM projects p LEFT JOIN goals g ON g.id = p.goal_id WHERE p.id = $1 AND p.company_id = $2",
       [request.params.id, currentCompanyId()]
     );
@@ -340,7 +346,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
        ORDER BY issue.created_at ASC`,
       [currentCompanyId(), project.id]
     );
-    const stages = (["planning", "implementation", "verification", "release", "work", "gameplay_qa"] as const)
+    const stages = (["planning", "implementation", "verification", "release", "work", "gameplay_qa", "web_ui_qa"] as const)
       .map((key) => {
         const stageIssues = issues.rows.filter((issue) => pipelineStageForIssue(issue) === key);
         if (stageIssues.length === 0) return null;
@@ -379,6 +385,18 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
             decisionNote: gate.decisionNote,
             decidedAt: gate.decidedAt
           };
+    const visualGateResult = await pool.query<{ status: "pending" | "running" | "needs_approval" | "passed" | "blocked"; qaIssueId: string | null }>(
+      "SELECT status, qa_issue_id AS \"qaIssueId\" FROM project_delivery_gates WHERE project_id = $1 AND company_id = $2 AND kind = 'web_ui_qa'",
+      [project.id, currentCompanyId()]
+    );
+    const visualGate = visualGateResult.rows[0];
+    const visualProject = project.deliveryProfile === "web_game" || project.deliveryProfile === "web_app";
+    const webUiIssues = issues.rows.filter((issue) => pipelineStageForIssue(issue) === "web_ui_qa");
+    const webUiQa = !visualProject
+      ? { applicable: false, status: "not_applicable", message: "웹 UI 납품 프로필이 아니므로 시각 품질 게이트를 적용하지 않습니다.", issues: [] }
+      : !visualGate
+        ? { applicable: true, status: "missing", message: "기존 웹 프로젝트에는 시각 품질 게이트가 아직 생성되지 않았습니다.", issues: webUiIssues }
+        : { applicable: true, status: visualGate.status, message: visualGate.status === "pending" ? "대표가 구현 완료 뒤 독립 UI QA를 배정합니다." : visualGate.status === "running" ? "독립 Reviewer가 1440·768·390 캡처, console 오류, overflow를 검증 중입니다." : visualGate.status === "passed" ? "독립 Web UI QA가 실제 browser evidence를 통과했습니다." : "웹 UI 품질 게이트가 차단되었습니다. Issue 근거와 blocker를 확인해야 합니다.", issues: webUiIssues };
     response.json({
       project,
       stages,
@@ -390,7 +408,8 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
         meetings: issues.rows.reduce((total, issue) => total + issue.meetingCount, 0),
         handoffs: issues.rows.reduce((total, issue) => total + issue.handoffCount, 0)
       },
-      gameplayQa
+      gameplayQa,
+      webUiQa
     });
   });
   app.post("/api/projects", async (request, response) => {
@@ -409,6 +428,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
       const project = created.rows[0];
       if (!project) throw new Error("생성한 Project를 읽지 못했습니다.");
       if (input.deliveryProfile === "web_game") await client.query("INSERT INTO project_delivery_gates (project_id, company_id, kind) VALUES ($1, $2, 'gameplay_qa')", [project.id, currentCompanyId()]);
+      if (input.deliveryProfile === "web_game" || input.deliveryProfile === "web_app") await client.query("INSERT INTO project_delivery_gates (project_id, company_id, kind) VALUES ($1, $2, 'web_ui_qa')", [project.id, currentCompanyId()]);
       await activity(client, null, "human", null, "project.created", { projectId: project.id });
       return project;
     });

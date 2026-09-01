@@ -41,6 +41,20 @@ const gameplayEvidenceSchema = z.object({
   consoleErrors: z.array(z.unknown()),
   screenshot: z.object({ path: z.literal("gameplay-qa-screenshot.png"), sha256: z.string().regex(/^[a-f0-9]{64}$/), bytes: z.number().int().positive() }).strict()
 }).strict();
+const webUiScenarioSchema = z.object({
+  version: z.literal("web-ui-qa-scenario.v1"),
+  entrypoint: z.string().min(1).max(240).refine(isSafeRelativePath, "entrypoint는 안전한 workspace 상대 경로여야 합니다."),
+  waitMs: z.number().int().min(0).max(5_000).default(500)
+}).strict();
+const webUiEvidenceInputSchema = z.object({
+  workspace: z.object({ rootKey: z.string().min(1).max(120), relativePath: z.string().min(1).max(500) }).strict()
+}).strict();
+const webUiEvidenceSchema = z.object({
+  schemaVersion: z.literal("web-ui-qa-evidence.v1"),
+  entrypoint: z.string(),
+  scenarioSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  viewports: z.array(z.object({ name: z.enum(["desktop", "tablet", "mobile"]), width: z.number().int().positive(), height: z.number().int().positive(), screenshot: z.string(), screenshotSha256: z.string().regex(/^[a-f0-9]{64}$/), screenshotBytes: z.number().int().positive(), horizontalOverflow: z.boolean(), focusableCount: z.number().int().nonnegative(), consoleErrors: z.array(z.unknown()) }).strict()).length(3)
+}).strict();
 const token = process.env.R2STUDIO_PLANNER_BRIDGE_TOKEN?.trim();
 const port = Number.parseInt(process.env.R2STUDIO_PLANNER_BRIDGE_PORT ?? "3004", 10);
 const model = process.env.R2STUDIO_PLANNER_CODEX_MODEL?.trim() || "gpt-5.3-codex-spark";
@@ -87,6 +101,17 @@ app.post("/v1/gameplay-evidence", async (request, response) => {
   } catch (error: unknown) {
     console.error(error instanceof Error ? error.message : "게임 QA evidence 실패");
     response.status(502).json({ error: "게임 QA bridge가 실제 브라우저 evidence를 만들지 못했습니다." });
+  }
+});
+app.post("/v1/web-ui-evidence", async (request, response) => {
+  if (!authorized(request)) return response.status(401).json({ error: "인증되지 않은 웹 UI QA bridge 요청입니다." });
+  const parsed = webUiEvidenceInputSchema.safeParse(request.body);
+  if (!parsed.success) return response.status(400).json({ error: "웹 UI QA bridge 입력 형식이 올바르지 않습니다." });
+  try {
+    response.json(await runWebUiEvidence(parsed.data));
+  } catch (error: unknown) {
+    console.error(error instanceof Error ? error.message : "웹 UI QA evidence 실패");
+    response.status(502).json({ error: "웹 UI QA bridge가 실제 브라우저 evidence를 만들지 못했습니다." });
   }
 });
 app.listen(port, "127.0.0.1", () => console.log(`R2Studio Codex bridge listening on 127.0.0.1:${port}`));
@@ -168,6 +193,39 @@ async function runGameplayEvidence(input: z.output<typeof gameplayEvidenceInputS
       screenshot: { path: "gameplay-qa-screenshot.png", sha256: sha256(await readFile(screenshotSource)), bytes: screenshotInfo.size }
     });
     await writeFile(safeWorkspaceFile(workspace.path, "gameplay-qa-evidence.json"), `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
+    return evidence;
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+/** 동일한 viewport 매트릭스로만 캡처해, 보고서의 미관 선언이 QA 근거를 대체하지 못하게 한다. */
+async function runWebUiEvidence(input: z.output<typeof webUiEvidenceInputSchema>): Promise<z.output<typeof webUiEvidenceSchema>> {
+  const workspace = await resolveWorkspaceReference(input.workspace);
+  const scenarioPath = join(workspace.path, "web-ui-qa-scenario.json");
+  const scenarioText = await readFile(scenarioPath, "utf8");
+  const scenario = webUiScenarioSchema.parse(JSON.parse(scenarioText));
+  const entrypointPath = safeWorkspaceFile(workspace.path, scenario.entrypoint);
+  await stat(entrypointPath);
+  const clientPath = process.env.R2STUDIO_WEB_UI_QA_CLIENT_PATH?.trim();
+  const nodePath = process.env.R2STUDIO_WEB_UI_QA_NODE_PATH?.trim();
+  if (!clientPath || !isAbsolute(clientPath)) throw new Error("R2STUDIO_WEB_UI_QA_CLIENT_PATH에 절대 경로 Playwright client를 설정해야 합니다.");
+  if (!nodePath || !isAbsolute(nodePath)) throw new Error("R2STUDIO_WEB_UI_QA_NODE_PATH에 Playwright를 포함한 절대 NODE_PATH를 설정해야 합니다.");
+  const directory = await mkdtemp(join(tmpdir(), "r2studio-web-ui-qa-"));
+  try {
+    await runProcess(process.execPath, [clientPath, "--url", new URL(`file://${entrypointPath}`).toString(), "--wait-ms", String(scenario.waitMs), "--output-dir", directory], workspace.path, { ...codexEnvironment(), NODE_PATH: nodePath }, 55_000);
+    const browserResult = z.object({ schemaVersion: z.literal("web-ui-qa-browser-result.v1"), url: z.string(), viewports: z.array(z.object({ name: z.enum(["desktop", "tablet", "mobile"]), width: z.number().int().positive(), height: z.number().int().positive(), screenshot: z.string(), horizontalOverflow: z.boolean(), focusableCount: z.number().int().nonnegative(), consoleErrors: z.array(z.unknown()) }).strict()).length(3) }).strict().parse(JSON.parse(await readFile(join(directory, "result.json"), "utf8")));
+    const viewports = [] as z.output<typeof webUiEvidenceSchema>["viewports"];
+    for (const viewport of browserResult.viewports) {
+      const source = join(directory, viewport.screenshot);
+      const target = safeWorkspaceFile(workspace.path, `ui-qa-${viewport.name}.png`);
+      const info = await stat(source);
+      if (!info.isFile() || info.size < 1) throw new Error(`웹 UI QA ${viewport.name} screenshot이 비어 있습니다.`);
+      await copyFile(source, target);
+      viewports.push({ ...viewport, screenshot: `ui-qa-${viewport.name}.png`, screenshotSha256: sha256(await readFile(source)), screenshotBytes: info.size });
+    }
+    const evidence = webUiEvidenceSchema.parse({ schemaVersion: "web-ui-qa-evidence.v1", entrypoint: scenario.entrypoint, scenarioSha256: sha256(scenarioText), viewports });
+    await writeFile(safeWorkspaceFile(workspace.path, "web-ui-qa-evidence.json"), `${JSON.stringify(evidence, null, 2)}\n`, "utf8");
     return evidence;
   } finally {
     await rm(directory, { recursive: true, force: true });
