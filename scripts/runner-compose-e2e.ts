@@ -155,6 +155,7 @@ async function runPositiveStack(): Promise<void> {
     assert.equal(response.status, 200, "positive current-stage runner batch는 HTTP 200이어야 합니다.");
     const body = asRecord(response.body, "positive current-stage runner batch response body");
     const result = runnerVerificationBatchResultSchema.parse(body.result);
+    if (!result.controlProfileReceipt) throw new Error("command batch는 control profile receipt를 반환해야 합니다.");
     if (result.resolvedVerificationTarget.kind !== "stage_pin") {
       throw new Error("current-stage batch는 response에 resolved stage_pin을 고정해야 합니다.");
     }
@@ -192,6 +193,7 @@ async function runPositiveStack(): Promise<void> {
     assert.equal(stagePinResponse.status, 200, "positive historical-stage runner batch는 HTTP 200이어야 합니다.");
     const stagePinBody = asRecord(stagePinResponse.body, "positive historical-stage runner batch response body");
     const stagePinResult = runnerVerificationBatchResultSchema.parse(stagePinBody.result);
+    if (!stagePinResult.controlProfileReceipt) throw new Error("command batch는 control profile receipt를 반환해야 합니다.");
     assert.deepEqual(stagePinResult.resolvedVerificationTarget, { kind: "stage_pin", pin: stagePin });
     assert.equal(stagePinResult.workspaceFingerprint, stagePin.workspaceFingerprint);
     assert.equal(stagePinResult.generation.generationId, stagePin.generationId);
@@ -230,6 +232,7 @@ async function runPositiveStack(): Promise<void> {
     assert.equal(candidateResponse.status, 200, "positive sealed-candidate runner batch는 HTTP 200이어야 합니다.");
     const candidateBody = asRecord(candidateResponse.body, "positive sealed-candidate runner batch response body");
     const candidateResult = runnerVerificationBatchResultSchema.parse(candidateBody.result);
+    if (!candidateResult.controlProfileReceipt) throw new Error("command batch는 control profile receipt를 반환해야 합니다.");
     assert.deepEqual(candidateResult.resolvedVerificationTarget, { kind: "candidate", pin: candidatePin });
     assert.equal(candidateResult.workspaceFingerprint, candidatePin.workspaceFingerprint);
     assert.deepEqual(candidateResult.generation, candidatePin.generation);

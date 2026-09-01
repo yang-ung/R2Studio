@@ -51,8 +51,8 @@ Company
 | `issue_checkpoints` | 반복 간 구조화 상태 | summary, artifacts, verification 관찰 메모, blockers, next action; 자동 완료 근거는 아님 |
 | `issue_comments` | 상태·리뷰 근거 | agent actor 또는 human `actor_principal_id`와 Markdown 의견을 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
 | `work_products` | 검토 가능한 산출물 | file/url/commit/test_report/document/other |
-| `wiki_pages` | 승인된 장기 지식 | 회사 내 path 고유, `company` 공용 또는 `agent` 개인 scope, version 증가 |
-| `memory_proposals` | 에이전트가 제안한 기억 | confidence 0–1, `personal | shared` 승격 의도와 함께 승인 전 Wiki에서 제외 |
+| `wiki_pages` | 장기 지식 | 자율 지식은 Project/repository에 결속된 `project` scope, 중요 지식만 승인 후 저장 |
+| `memory_proposals` | 중요 지식 승인 후보 | confidence 0–1, Project가 없거나 외부·권한·보안 관련 후보만 pending |
 | `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능 |
 | `approvals` | 고위험/완료/예산/Skill 승인 | pending/approved/rejected |
 | `activity_events` | Issue 중심 활동 기록 | agent actor 또는 human `actor_principal_id`, 상태 version, review decision·checkout blocker payload를 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
@@ -110,11 +110,12 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 
 ## 기억과 지식
 
-1. Runtime 결과가 `memory_proposals` 후보를 만든다.
-2. evidence, reuse condition, confidence가 필수이며 confidence 0.8 미만은 저장하지 않는다.
-3. 사람이 승인하면 `personal` 후보는 해당 Agent scope의 Wiki로, `shared` 후보는 company scope Wiki로 `approved_agent` 출처와 함께 승격한다.
-4. Runtime은 승인 상태, scope, authority, expiry, 관련도를 적용해 최대 12개 문서를 선택한다.
-5. 원본 대화나 모델의 비공개 추론은 장기기억으로 저장하지 않는다.
+1. Runtime 결과의 evidence, reuse condition, confidence가 필수이며 confidence 0.8 미만은 저장하지 않는다.
+2. 저위험 후보는 현재 Project의 `projects/<project.slug>/knowledge/` Wiki로 즉시 저장된다.
+3. Project가 없거나 외부 행동·권한·예산·보안·비밀 관련 후보만 `memory_proposals.pending`으로 남는다.
+4. 사람이 승인한 후보도 Project가 있으면 같은 Project Wiki로 승격한다.
+5. Runtime은 승인 상태, scope, authority, expiry, 관련도를 적용해 최대 12개 문서를 선택한다.
+6. 원본 대화나 모델의 비공개 추론은 장기기억으로 저장하지 않는다.
 
 ## 마이그레이션
 
@@ -153,6 +154,14 @@ complete passing run은 profile과 receipt도 요구한다. receipt의 baseline 
 `027_agent_heartbeat_policy.sql`은 `agents.heartbeat_mode`를 `task_assigned | executive`으로 추가한다. 회사별 partial unique index가 `executive`를 최대 한 명으로 제한한다. `task_assigned` 직원은 배정된 runnable Issue·legacy Task 또는 Reviewer의 미검증 `in_review` Issue가 있을 때만 scheduler 후보가 되고, 빈 idle heartbeat를 남기지 않는다. `executive` 한 명만 `wake_interval_seconds`에 따라 전체 점검을 실행한다.
 
 `028_agent_memory_visibility.sql`은 `memory_proposals.visibility`를 `personal | shared`로 추가한다. 기존 후보는 공유 지식으로 보존한다. 새 LLM 후보의 기본값은 개인 기억이며, 승인 시 원본 Agent slug를 `wiki_pages.scope_ref`로 저장해 다른 Agent prompt에 섞이지 않게 한다.
+
+`029_executive_orchestration_permissions.sql`은 대표 Worker가 협업 요청을 내부 검토 Issue로 분해할 때 필요한 `issue_identifier_sequence`, 수락 조건, 실행 계약의 최소 INSERT 권한만 추가한다. `030_executive_handoff_update_permission.sql`은 분해한 handoff 상태의 제한된 UPDATE 권한만, `031_executive_issue_comment_permission.sql`은 대표 회의 기록을 위한 Issue comment INSERT 권한만 추가한다. `032_worker_handoff_insert_permission.sql`은 Reviewer가 검증 완료된 기획 검토를 구현 담당자에게 후속 handoff로 넘길 때만 필요한 INSERT 권한을 추가한다. 외부 action 권한은 추가하지 않는다.
+
+`033_agent_meeting_protocol.sql`은 협업 요청을 `agent_meetings` 안건과 `agent_meeting_contributions` 발언으로 보존한다. 최초 요청은 제안, 수신 직원의 checkpoint는 검토 또는 권고로 기록되며, 대표 결정은 근거·후속 조치와 함께 session에 고정된다. low/evidence-only와 독립 verifier PASS가 아니면 session은 `needs_approval`에 머문다.
+
+`034_agent_meeting_deliberation_round.sql`은 한 회의에 여러 handoff를 연결할 수 있게 한다. 표준 저위험 회의는 제안 → 독립 검토 → 원 제안자의 반론 순서이며, 반론에는 앞선 제안과 검토 전문을 함께 전달한다. 마지막 반론 Issue의 독립 verifier PASS 뒤에만 대표 결정이 `decided`로 전환된다.
+
+`035_project_scoped_autonomous_wiki.sql`은 `memory_proposals.project_id`와 `wiki_pages.source_project_id`를 추가한다. Worker는 confidence 0.8 이상인 저위험 지식을 현재 Project scope Wiki로 자율 저장하며, Project가 없거나 외부/권한/예산/보안/비밀 신호가 있는 후보만 승인 대기열에 둔다.
 
 ## 알려진 데이터 위험
 

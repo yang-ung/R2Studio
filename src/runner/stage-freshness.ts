@@ -8,6 +8,7 @@ import { fingerprintVerifierWorkspace } from "../shared/verifier-workspace.js";
 import { resolveWorkspaceReference, validateWorkspaceReference, type ResolvedWorkspaceReference } from "../worker/workspace-policy.js";
 import { RunnerRequestError } from "./contracts.js";
 import { resolveCurrentStageGeneration } from "./stage-generation.js";
+import { stageRunnerWorkspaces } from "./workspace-stage.js";
 
 const PROTOCOL_VERSION = 1;
 const MAX_MESSAGE_BYTES = 4 * 1024;
@@ -28,6 +29,7 @@ const freshnessExpectationSchema = z.object({
 }).strict();
 const requestSchema = z.discriminatedUnion("operation", [
   z.object({ version: z.literal(PROTOCOL_VERSION), operation: z.literal("probe") }).strict(),
+  z.object({ version: z.literal(PROTOCOL_VERSION), operation: z.literal("republish") }).strict(),
   z.object({ version: z.literal(PROTOCOL_VERSION), operation: z.literal("freshness"), workspace: workspaceReferenceSchema, expected: freshnessExpectationSchema }).strict()
 ]);
 const freshnessResponseSchema = z.discriminatedUnion("ok", [
@@ -36,6 +38,10 @@ const freshnessResponseSchema = z.discriminatedUnion("ok", [
 ]);
 const probeResponseSchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), ready: z.literal(true) }).strict(),
+  z.object({ ok: z.literal(false), error: z.string().min(1).max(160) }).strict()
+]);
+const republishResponseSchema = z.discriminatedUnion("ok", [
+  z.object({ ok: z.literal(true), generation: runnerGenerationSchema }).strict(),
   z.object({ ok: z.literal(false), error: z.string().min(1).max(160) }).strict()
 ]);
 
@@ -214,6 +220,15 @@ export async function assertStageFreshnessServerReady(socketPath: string, timeou
   await requestStageProbe(socketPath, assertTimeout(timeoutMs));
 }
 
+/** Runner는 raw source를 보지 않고, raw source mount를 가진 stager에게만 새 generation publish를 요청한다. */
+export async function requestStageRepublish(socketPath: string, timeoutMs = 30_000): Promise<RunnerGeneration> {
+  assertSocketPath(socketPath);
+  const response = await requestStageSocket(socketPath, { version: PROTOCOL_VERSION, operation: "republish" }, assertTimeout(timeoutMs));
+  const parsed = republishResponseSchema.parse(response);
+  if (!parsed.ok) throw new Error(parsed.error);
+  return parsed.generation;
+}
+
 export async function inspectStageFreshness(
   options: Pick<StageFreshnessServerOptions, "agentSource" | "projectSource" | "stageRoot">,
   workspace: RunnerWorkspaceReference,
@@ -283,6 +298,16 @@ async function handleSocket(
       activeControllers.add(controller);
       socket.once("close", abortForSocketClose);
       try {
+        if (request.operation === "republish") {
+          const staged = await awaitAbort(freshnessGate.run(() => stageRunnerWorkspaces({
+            agentSource: options.agentSource,
+            projectSource: options.projectSource,
+            targetRoot: options.stageRoot,
+            signal: controller.signal
+          })), controller.signal);
+          reply({ ok: true, generation: staged.generation });
+          return;
+        }
         const freshness = await awaitAbort(
           freshnessGate.run(async () => {
             assertInspectionActive(controller.signal);
@@ -296,8 +321,11 @@ async function handleSocket(
         activeControllers.delete(controller);
         socket.off("close", abortForSocketClose);
       }
-    } catch {
-      reply({ ok: false, error: "stage_freshness_unavailable" });
+    } catch (error: unknown) {
+      // 상태 코드는 외부 API에만 일반화된다. control socket은 trusted runner/stager
+      // 사이의 내부 경계이므로, 경로·credential 없이 재현 가능한 failure code만 전달한다.
+      const message = error instanceof Error ? error.message : "stage_freshness_unavailable";
+      reply({ ok: false, error: /^[a-z0-9_:-]{1,160}$/u.test(message) ? message : "stage_freshness_unavailable" });
     }
   };
   socket.on("data", (chunk: string) => {
@@ -400,7 +428,12 @@ async function resolveSourceWorkspace(
     throw new Error("unsupported_root");
   }
   const segments = workspace.relativePath.split("/");
-  if (segments[0] !== "default") throw new Error("unsupported_project");
+  // `projects/default`는 초기 단일-project stage의 호환 alias다. 실제 Project는
+  // source root 아래 자신의 logical 경로(예: `projects/tetris`)로 freshness를
+  // 비교해야 하며, verifier와 stager도 같은 경로를 사용한다.
+  if (segments[0] !== "default") {
+    return resolveWorkspaceReference({ rootKey: "source", relativePath: workspace.relativePath }, { source: options.projectSource });
+  }
   const sourceRelativePath = segments.slice(1).join("/");
   if (!sourceRelativePath) {
     return resolveWorkspaceReference({ rootKey: "source", relativePath: basename(options.projectSource) }, { source: dirname(options.projectSource) });

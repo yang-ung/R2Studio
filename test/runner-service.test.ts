@@ -303,7 +303,7 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
       }))
     });
     assert.equal(artifactOnly.status, 200);
-    assert.deepEqual(commandExecutor.requests.map((request) => request.verifierKey), ["npm.typecheck.v1", "npm.typecheck.v1"]);
+    assert.deepEqual(commandExecutor.requests.map((request) => request.verifierKey), ["npm.typecheck.v1"]);
 
     const commandBatch = await fetch(`${runner.baseUrl}/v1/jobs`, {
       method: "POST",
@@ -321,8 +321,8 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
     assert.equal(commandBatch.status, 200);
     assert.equal(commandBatchBody.result.environmentFingerprint.verifierImageDigest, commandExecutor.verifierImageDigest);
     assert.equal(commandExecutor.verifierImageDigestCalls, 3);
-    assert.deepEqual(commandExecutor.executionOptions.slice(2).map((options) => options.verifierImageDigest), [commandExecutor.verifierImageDigest, commandExecutor.verifierImageDigest]);
-    assert.deepEqual(commandExecutor.requests.map((request) => request.verifierKey), ["npm.typecheck.v1", "npm.typecheck.v1", "npm.typecheck.v1", "npm.test.v1"]);
+    assert.deepEqual(commandExecutor.executionOptions.slice(2).map((options) => options.verifierImageDigest), [commandExecutor.verifierImageDigest]);
+    assert.deepEqual(commandExecutor.requests.map((request) => request.verifierKey), ["npm.typecheck.v1", "npm.typecheck.v1", "npm.test.v1"]);
 
     const rawPath = await fetch(`${runner.baseUrl}/v1/jobs`, {
       method: "POST",
@@ -330,7 +330,7 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
       body: JSON.stringify({ ...verificationBatchRequest(), payload: { ...verificationBatchRequest().payload, workspaceFingerprint: "0".repeat(64) } })
     });
     assert.equal(rawPath.status, 400);
-    assert.equal(commandExecutor.requests.length, 4);
+    assert.equal(commandExecutor.requests.length, 3);
 
     const duplicateCriterion = await fetch(`${runner.baseUrl}/v1/jobs`, {
       method: "POST",
@@ -338,7 +338,7 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
       body: JSON.stringify({ ...verificationBatchRequest(), payload: { ...verificationBatchRequest().payload, criteria: [verificationBatchRequest().payload.criteria[0], { ...verificationBatchRequest().payload.criteria[0], verifierKey: "workspace.file.v1", artifactPath: "report.md" }] } })
     });
     assert.equal(duplicateCriterion.status, 400);
-    assert.equal(commandExecutor.requests.length, 4);
+    assert.equal(commandExecutor.requests.length, 3);
 
     const definitionMismatch = await fetch(`${runner.baseUrl}/v1/jobs`, {
       method: "POST",
@@ -346,7 +346,7 @@ test("runner verification batch는 하나의 stage fingerprint로 command·artif
       body: JSON.stringify(verificationBatchRequest({ criteria: [{ criterionId: "typecheck", verifierKey: "npm.typecheck.v1", verifierDefinitionDigest: "f".repeat(64) }] }))
     });
     assert.equal(definitionMismatch.status, 422);
-    assert.equal(commandExecutor.requests.length, 4);
+    assert.equal(commandExecutor.requests.length, 3);
   } finally {
     await runner.close();
     await rm(root, { recursive: true, force: true });
@@ -528,9 +528,7 @@ test("sealed candidate batch는 G2 current pointer와 무관하게 candidate vol
     assert.deepEqual(body.result.generation, candidatePin.generation);
     assert.equal(body.result.artifactManifest[0]?.relativePath, "src/candidate-only.ts");
     assert.equal(stageFreshnessValidator.requests.length, 0, "candidate pin은 source/current freshness를 요청하지 않아야 합니다.");
-    assert.equal(commandExecutor.requests.length, 1, "candidate batch도 control-plane baseline을 실행해야 합니다.");
-    assert.equal(commandExecutor.executionOptions[0]?.resolvedWorkspace?.inputVolumeName, "r2studio-test-candidate");
-    assert.equal(commandExecutor.executionOptions[0]?.resolvedWorkspace?.inputVolumeSubpath, `candidates/${candidatePin.executionId}/workspace`);
+    assert.equal(commandExecutor.requests.length, 0, "artifact-only candidate batch는 command baseline을 실행하지 않아야 합니다.");
 
     const requestsBeforeTamperedPin = commandExecutor.requests.length;
     const tamperedPinResponse = await fetch(`${runner.baseUrl}/v1/jobs`, {
@@ -556,7 +554,7 @@ test("sealed candidate batch는 G2 current pointer와 무관하게 candidate vol
   }
 });
 
-test("control-plane profile baseline 실패는 workspace.file-only batch도 PASS로 만들지 않는다", async () => {
+test("workspace.file-only batch는 control-plane source profile 없이 artifact verifier만 실행한다", async () => {
   const root = await mkdtemp(join(tmpdir(), "r2studio-runner-profile-baseline-"));
   const agentSource = join(root, "agents");
   const projectSource = join(root, "project");
@@ -595,8 +593,8 @@ test("control-plane profile baseline 실패는 workspace.file-only batch도 PASS
         }]
       }))
     });
-    assert.equal(response.status, 422);
-    assert.deepEqual(commandExecutor.requests.map((request) => request.verifierKey), ["npm.typecheck.v1"]);
+    assert.equal(response.status, 200);
+    assert.deepEqual(commandExecutor.requests, []);
   } finally {
     await runner.close();
     await rm(root, { recursive: true, force: true });

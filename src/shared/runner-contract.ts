@@ -231,8 +231,10 @@ export const runnerVerificationBatchResultSchema = z.object({
   resolvedVerificationTarget: runnerResolvedVerificationTargetSchema,
   workspaceFingerprint: sha256Schema,
   generation: runnerGenerationSchema,
-  controlProfile: runnerControlProfileSchema,
-  controlProfileReceipt: runnerControlProfileReceiptSchema,
+  // workspace.file 전용 업무는 실행 가능한 소스 트리가 아닐 수 있다. 이 경우 파일
+  // verifier 자체가 complete evidence이며 R2Studio code profile을 강제로 적용하지 않는다.
+  controlProfile: runnerControlProfileSchema.nullable(),
+  controlProfileReceipt: runnerControlProfileReceiptSchema.nullable(),
   environmentFingerprint: z.object({
     runner: z.string().min(1).max(120),
     node: z.string().min(1).max(120),

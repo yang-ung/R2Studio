@@ -469,7 +469,7 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
   });
   app.get("/api/issues/:id/activity", async (request, response) => {
     await assertIssue(pool, request.params.id);
-    const [comments, events, products, checkpoints, runs, verificationRuns, verificationResults, executionContracts, reviewSource] = await Promise.all([
+    const [comments, events, products, checkpoints, runs, verificationRuns, verificationResults, executionContracts, reviewSource, meetings] = await Promise.all([
       pool.query("SELECT id, actor_type AS \"actorType\", body_markdown AS \"bodyMarkdown\", created_at AS \"createdAt\" FROM issue_comments WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
       pool.query("SELECT id, actor_type AS \"actorType\", event_type AS \"eventType\", payload, created_at AS \"createdAt\" FROM activity_events WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
       pool.query("SELECT id, kind, title, reference, verification, created_at AS \"createdAt\" FROM work_products WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
@@ -480,8 +480,14 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
       pool.query("SELECT id, source, outcome, criteria_revision AS \"criteriaRevision\", execution_contract_revision AS \"executionContractRevision\", execution_contract_sha256 AS \"executionContractDigest\", registry_fingerprint_sha256 AS \"registryDigest\", criteria_fingerprint_sha256 AS \"contractDigest\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_fingerprint_sha256 END AS \"workspaceFingerprint\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_id END AS \"generationId\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_content_sha256 END AS \"generationContentSha256\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_stage_format_version END AS \"generationStageFormatVersion\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_root_key END AS \"generationWorkspaceRootKey\", CASE WHEN verification_target_kind = 'candidate' THEN NULL ELSE workspace_generation_relative_path END AS \"generationWorkspaceRelativePath\", verification_target_kind AS \"verificationTargetKind\", verifier_image_digest AS \"verifierImageDigest\", CASE WHEN verification_target_kind = 'candidate' THEN environment_fingerprint - 'controlProfileReceipt' ELSE environment_fingerprint END AS \"environmentFingerprint\", artifact_manifest AS \"artifactManifest\", artifact_manifest_sha256 AS \"artifactManifestSha256\", started_at AS \"startedAt\", finished_at AS \"finishedAt\" FROM issue_verification_runs WHERE issue_id = $1 ORDER BY finished_at DESC LIMIT 20", [request.params.id]),
       pool.query("SELECT verification_run_id AS \"verificationRunId\", criterion_id AS \"criterionId\", verifier_key AS \"verifierKey\", outcome, exit_code AS \"exitCode\", duration_ms AS \"durationMs\", output_excerpt AS \"outputExcerpt\", artifact_relative_path AS \"artifactRelativePath\", artifact_sha256 AS \"artifactSha256\", artifact_byte_size AS \"artifactByteSize\" FROM issue_verification_results WHERE issue_id = $1 ORDER BY created_at DESC", [request.params.id]),
       pool.query("SELECT execution_contract_revision AS \"executionContractRevision\", scope, allowed_tools AS \"allowedTools\", risk_class AS \"riskClass\", delivery_mode AS \"deliveryMode\", CASE WHEN delivery_mode IS NULL THEN 1 ELSE 2 END AS \"formatVersion\", max_iterations AS \"maxIterations\", max_runtime_seconds AS \"maxRuntimeSeconds\", max_cost_cents AS \"maxCostCents\", max_failures AS \"maxFailures\", max_external_actions AS \"maxExternalActions\", stop_conditions AS \"stopConditions\", rollback_strategy AS \"rollbackStrategy\", rollback_instructions AS \"rollbackInstructions\", escalation_owner AS \"escalationOwner\", contract_sha256 AS \"executionContractDigest\", created_at AS \"createdAt\" FROM issue_execution_contracts WHERE issue_id = $1 ORDER BY execution_contract_revision DESC", [request.params.id]),
-      pool.query("SELECT review_source_verification_run_id AS \"reviewSourceVerificationRunId\" FROM issues WHERE id = $1", [request.params.id])
-    ]); response.json({ comments: comments.rows, events: events.rows.map((event) => ({ ...event, payload: publicActivityEventPayload(event.payload) })), workProducts: products.rows, checkpoints: checkpoints.rows, runs: runs.rows, verificationRuns: verificationRuns.rows, verificationResults: verificationResults.rows, executionContracts: executionContracts.rows, reviewSourceVerificationRunId: reviewSource.rows[0]?.reviewSourceVerificationRunId ?? null });
+      pool.query("SELECT review_source_verification_run_id AS \"reviewSourceVerificationRunId\" FROM issues WHERE id = $1", [request.params.id]),
+      pool.query(`SELECT meeting.id, meeting.agenda, meeting.status, meeting.decision_markdown AS "decisionMarkdown", meeting.decision_reason AS "decisionReason", meeting.created_at AS "createdAt", meeting.decided_at AS "decidedAt",
+        COALESCE(json_agg(json_build_object('id', contribution.id, 'agentName', agent.name, 'kind', contribution.kind, 'bodyMarkdown', contribution.body_markdown, 'confidence', contribution.confidence, 'createdAt', contribution.created_at) ORDER BY contribution.created_at) FILTER (WHERE contribution.id IS NOT NULL), '[]'::json) AS contributions
+        FROM agent_meetings meeting LEFT JOIN agent_meeting_contributions contribution ON contribution.meeting_id = meeting.id
+        LEFT JOIN agents agent ON agent.id = contribution.agent_id
+        WHERE meeting.company_id = $1 AND meeting.issue_id = $2
+        GROUP BY meeting.id ORDER BY meeting.created_at DESC`, [currentCompanyId(), request.params.id])
+    ]); response.json({ comments: comments.rows, events: events.rows.map((event) => ({ ...event, payload: publicActivityEventPayload(event.payload) })), workProducts: products.rows, checkpoints: checkpoints.rows, runs: runs.rows, verificationRuns: verificationRuns.rows, verificationResults: verificationResults.rows, executionContracts: executionContracts.rows, reviewSourceVerificationRunId: reviewSource.rows[0]?.reviewSourceVerificationRunId ?? null, meetings: meetings.rows });
   });
 
   app.get("/api/agents", async (_request, response) => {
@@ -745,8 +751,8 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
 
   app.get("/api/memory-proposals", async (_request, response) => {
     const result = await pool.query(
-      `SELECT m.id, m.title, m.claim, m.evidence, m.reuse_when AS "reuseWhen", m.confidence::float AS confidence, m.visibility, m.status, m.created_at AS "createdAt", a.name AS "agentName", a.slug AS "agentSlug", t.title AS "taskTitle"
-       FROM memory_proposals m JOIN agents a ON a.id = m.source_agent_id LEFT JOIN tasks t ON t.id = m.task_id
+      `SELECT m.id, m.title, m.claim, m.evidence, m.reuse_when AS "reuseWhen", m.confidence::float AS confidence, m.visibility, m.status, m.created_at AS "createdAt", a.name AS "agentName", a.slug AS "agentSlug", t.title AS "taskTitle", p.slug AS "projectSlug", p.name AS "projectName"
+       FROM memory_proposals m JOIN agents a ON a.id = m.source_agent_id LEFT JOIN tasks t ON t.id = m.task_id LEFT JOIN projects p ON p.id = m.project_id AND p.company_id = m.company_id
        WHERE m.company_id = $1 ORDER BY CASE m.status WHEN 'pending' THEN 0 ELSE 1 END, m.created_at DESC`, [currentCompanyId()]
     );
     response.json(result.rows);
@@ -843,12 +849,14 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
       const agent = await client.query<{ slug: string }>("SELECT slug FROM agents WHERE id = $1 AND company_id = $2", [item.source_agent_id, currentCompanyId()]);
       const sourceSlug = agent.rows[0]?.slug;
       if (!sourceSlug) throw new Error("기억을 만든 직원을 찾을 수 없습니다.");
+      const project = item.project_id ? await client.query<{ slug: string }>("SELECT slug FROM projects WHERE id = $1 AND company_id = $2", [item.project_id, currentCompanyId()]) : undefined;
+      const projectSlug = project?.rows[0]?.slug;
       const isPersonal = item.visibility === "personal";
-      const path = isPersonal ? `agents/${sourceSlug}/memory/${slug(item.title)}-${item.id.slice(0, 8)}` : `company/knowledge/${slug(item.title)}-${item.id.slice(0, 8)}`;
+      const path = projectSlug ? `projects/${projectSlug}/knowledge/${slug(item.title)}-${item.id.slice(0, 8)}` : isPersonal ? `agents/${sourceSlug}/memory/${slug(item.title)}-${item.id.slice(0, 8)}` : `company/knowledge/${slug(item.title)}-${item.id.slice(0, 8)}`;
       await client.query(
-        `INSERT INTO wiki_pages (company_id, path, title, body_markdown, category, scope, scope_ref, source, source_agent_id)
-         VALUES ($1, $2, $3, $4, 'knowledge', $5, $6, 'approved_agent', $7)`,
-        [currentCompanyId(), path, item.title, renderKnowledge(item), isPersonal ? "agent" : "company", isPersonal ? sourceSlug : null, item.source_agent_id]
+        `INSERT INTO wiki_pages (company_id, path, title, body_markdown, category, scope, scope_ref, source, source_agent_id, source_project_id)
+         VALUES ($1, $2, $3, $4, 'knowledge', $5, $6, 'approved_agent', $7, $8)`,
+        [currentCompanyId(), path, item.title, renderKnowledge(item), projectSlug ? "project" : isPersonal ? "agent" : "company", projectSlug ?? (isPersonal ? sourceSlug : null), item.source_agent_id, item.project_id]
       );
       await audit(client, "human", null, "memory.approved", { proposalId: item.id, path });
       return { id: item.id, path };

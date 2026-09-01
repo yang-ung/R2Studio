@@ -62,13 +62,17 @@ command criterion은 sanitized runner generation 또는 P0-4b.1 full sealed cand
 
 P0-4a/4b.0 candidate primitive는 이 snapshot 흐름과 분리된 준비 단계다. 입력 generation을 새 candidate volume으로 복사해 hash·diff manifest와 Issue·heartbeat·실행 계약 digest binding을 `candidate.v2.json`으로 seal하고, exact pin은 manifest SHA-256까지 대조한다. P0-4b.1 candidate-only verifier는 runner 내부의 strict read-only target 해석을 제공한다. P0-4b.2는 trusted internal receipt consumer와 DB evidence binding만 제공한다. `candidate_required`는 full receipt를 current Builder claim과 재검증한 경우에만 target kind·candidate full pin·local verifier image ID를 Builder/Reviewer evidence에 저장하고, provider 부재는 checkout에서 `candidate_receipt_provider_unavailable`, completion receipt 부재는 `candidate_receipt_missing`으로 fail-closed한다. 이 두 경로는 stage fallback을 허용하지 않는다. `evidence_only`와 v1 legacy snapshot만 receipt가 없을 때 current-stage 검증을 계속한다. foreign replay·tamper·partial provenance·target/image mismatch·timeout은 fail-closed한다. candidate의 변경 경로 후검사는 Runtime의 read/write syscall·network를 격리하지 않으며, live candidate writer/provider, candidate diff/review bundle, source apply, Codex credential·egress는 P0-4c 승인 전까지 없다. v1 candidate는 재해석하지 않는다.
 
-모든 `verification_batch`는 `r2studio.project.v1`의 `npm.typecheck.v1` baseline을 먼저 실행한다. typecheck는 candidate `tsconfig` 없이 생성 compiler config와 baked suite를, build는 candidate Vite config 없이 고정 entry와 suite를 사용한다. test는 suite 뒤 candidate test corpus를 실행하므로 후보 assertion 약화는 기능 signal을 약하게 만들 수 있지만 profile receipt의 독립 근거는 아니다. Builder와 Reviewer는 profile 네 필드, exact target, local verifier image ID가 같고 각 receipt가 자기 generation/workspace fingerprint에 결속될 때만 gate를 통과한다. local Compose build의 trust level과 image ID는 `self_hosted_untrusted`이며 signed external evaluator가 아니다.
+command criterion이 하나라도 있는 `verification_batch`만 `r2studio.project.v1`의 `npm.typecheck.v1` baseline을 먼저 실행한다. typecheck는 candidate `tsconfig` 없이 생성 compiler config와 baked suite를, build는 candidate Vite config 없이 고정 entry와 suite를 사용한다. `workspace.file.v1`만 가진 artifact-only batch는 실행 가능한 R2Studio source tree를 전제하지 않으므로 control profile을 발급하지 않고, sealed generation의 canonical regular file·SHA-256·manifest만 근거로 사용한다. command batch의 Builder와 Reviewer는 profile 네 필드, exact target, local verifier image ID가 같고 각 receipt가 자기 generation/workspace fingerprint에 결속될 때만 gate를 통과한다. `low` + `evidence_only` 업무는 Reviewer PASS가 곧 자동 `done`이며 해당 협업 handoff도 완료한다. 그 밖의 위험도·delivery mode·외부 action·승인 요청은 사용자 결정 없이 완료하지 않는다. local Compose build의 trust level과 image ID는 `self_hosted_untrusted`이며 signed external evaluator가 아니다.
 
 모호한 “개선한다”, “완벽하게 만든다”를 그대로 종료 조건으로 사용하지 않는다. 예: “API를 개선한다” 대신 “OpenAPI lint 0건, 계약 테스트 통과, 기존 endpoint 호환성 유지”로 쓴다.
 
 ## 3. 반복 단위
 
 각 heartbeat는 하나의 **가설–행동–관찰**만 완결하는 것을 기본으로 한다.
+
+대표 heartbeat는 구현자처럼 파일을 고치지 않는다. Goal·Issue·직원 협업 요청을 관찰하고, pending 협업 요청은 수신 직원의 독립 검토 Issue로 분해한다. 결정마다 원 Issue activity와 comment에 담당자·후속 Issue·근거를 기록한다. 검토 Issue는 등록 verifier가 있는 low-risk 계약만 사용한다. 외부 행동, 배포, 결제, 삭제, 권한/예산 확대, 목표 scope 변경은 대표가 실행하지 않고 사용자 승인으로 이관한다.
+
+협업 회의의 표준 저위험 루프는 `제안 → 독립 검토 → 원 제안자의 반론 → 대표 결정`이다. 대표는 최초 handoff에서 회의 안건과 제안을 열고, 검토 결과가 독립 verifier를 통과하면 원 제안자에게 앞선 회의록 전체를 포함한 반론 Issue를 배정한다. 반론의 verifier PASS 전에는 `decided`를 기록하지 않는다. 중대 위험, 외부 action, 의견의 근거 부족은 반론 이후에도 `needs_approval`로 사용자에게 이관한다.
 
 1. 직전 checkpoint와 현재 repository/DB 상태를 다시 읽는다.
 2. 아직 충족되지 않은 가장 높은 우선순위 수락 조건을 선택한다.
@@ -90,6 +94,8 @@ Checkpoint는 다음을 포함한다.
 ```
 
 summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact는 workspace 안전 상대 경로 또는 credential·query·fragment 없는 HTTPS URL만 받지만, 파일 존재·canonical containment·content hash를 자동 검증하는 완료 근거는 아니다. HTTPS URL도 checkpoint 기록에는 허용되지만 자동 `in_review` evidence에는 사용할 수 없다. canonical containment·일반 파일 확인·SHA-256은 `workspace.file.v1`의 `verifierConfig.artifactPath`에만 적용된다. `verification`은 사람이 읽는 관찰 메모이며, criterion PASS의 권위 근거는 등록 verifier batch/result다.
+
+`blockers`는 수락 조건 또는 다음 담당자 인계를 실제로 막는 조건만 기록한다. 향후 개선, 추가 실험 제안, 이번 범위 밖의 체감 검증은 보고서의 `제한 사항`으로 남기며 완료한 업무를 blocker로 되돌리지 않는다.
 
 ## 4. Generator와 Evaluator 분리
 

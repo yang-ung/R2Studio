@@ -7,7 +7,7 @@ R2Studio는 여러 LLM 직원을 지속적으로 실행하면서도 업무 상�
 - DB가 업무·정책·실행 상태의 유일한 권위 저장소다.
 - Runtime은 교체 가능하며 동일한 구조화 결과 계약을 지킨다.
 - 완료는 모델의 선언이 아니라 실제 산출물과 검증 근거로 판정한다.
-- 장기기억은 승인된 Wiki이며 대화 전문이나 임의 embedding 저장소가 아니다.
+- 장기기억은 Project Wiki이며 대화 전문이나 임의 embedding 저장소가 아니다. 저위험 실행 지식은 해당 Project(동일 repository)에 즉시 축적되고, 중요 지식만 사람 승인 후보가 된다.
 - 외부·비가역 행동은 명시적 승인 경계 밖에서 실행하지 않는다.
 - Issue 실행은 revision된 실행 계약의 checkout preflight를 통과한 뒤에만 시작한다. 현재 미구현된 제어는 로드맵에 표시한다.
 - API request는 Bearer principal의 company membership/role로 범위를 정하고, transaction-local company context를 DB에 전달한다. API/Worker runtime role의 tenant RLS, tenant-qualified composite FK, derived-table tenant-reference trigger가 별도 row/reference boundary를 적용한다.
@@ -115,7 +115,7 @@ Web 업무 상세는 Shadcn식 `개요`·`활동`·`실행 기록` 탭으로 업
 3. 후보 지식: 근거·재사용 조건·신뢰도를 가진 memory proposal
 4. 장기 지식: 사람 승인 후 공용 Wiki 또는 해당 Agent의 개인 Wiki로 승격된 문서
 
-Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범위와 현재 업무 관련성을 함께 적용한다. Runtime은 공용 Wiki와 자신의 Agent scope Wiki만 읽고, 다른 직원의 개인 Wiki는 포함하지 않는다. 만료 문서는 Runtime 컨텍스트에서 제외한다.
+Wiki 선택 우선순위는 policy, decision, learned, reference 순이며 범위와 현재 업무 관련성을 함께 적용한다. Agent가 자율 축적한 지식은 `scope=project`, `scope_ref=project.slug`, `source_project_id`로 저장되어 같은 Project의 workspace/repository 업무에만 포함된다. Runtime은 회사 정책·자신의 Agent scope·현재 Project scope만 읽고, 다른 Project 또는 다른 직원의 개인 Wiki는 포함하지 않는다. 외부 행동·권한/예산 확대·보안·비밀 관련 지식이나 Project를 결정할 수 없는 후보만 `pending` 승인 흐름으로 남는다.
 
 ## Runtime 경계
 
@@ -137,7 +137,11 @@ Planner는 실행 계약을 생성할 권한이 없다. API가 조사·계획 �
 
 Owner는 Agency Agents 카탈로그에서 하나를 선택해 새 직원을 고용할 수 있다. 이때 API는 vendored snapshot의 frontmatter agent file만 허용하고, 원문을 새 직원의 `system_prompt`와 활성 prompt-profile v1에 같은 transaction으로 저장한다. 따라서 고용 순간의 upstream commit·파일 내용은 재현 가능하지만, 원본의 script·integration·tool 설정은 실행하지 않으며 새 직원의 허용 도구는 기본 `filesystem` 하나로 제한된다. 이후 커스터마이즈는 새 immutable prompt-profile revision을 만들고 owner가 승인·활성화한다.
 
-직원 협업은 `agent_collaboration_handoffs`의 Issue 기반 요청으로 모델링한다. 역할 프롬프트와 담당 Issue는 각 직원의 지속 책임을 정하고, handoff는 다른 전문 역할에 검토·재사용·자문을 요청하는 보조 컨텍스트다. API는 각 요청에 연결 Issue의 기록된 work product 제목을 조회해 수신 직원의 Runtime prompt에 최대 12건을 넣는다. 요청 상태 변경은 사람만 수행하며 Worker는 읽기 전용으로 소비한다.
+직원 협업은 `agent_collaboration_handoffs`의 Issue 기반 요청으로 모델링한다. 역할 프롬프트와 담당 Issue는 각 직원의 지속 책임을 정하고, handoff는 다른 전문 역할에 검토·재사용·자문을 요청하는 보조 컨텍스트다. API는 각 요청에 연결 Issue의 기록된 work product 제목을 조회해 수신 직원의 Runtime prompt에 최대 12건을 넣는다.
+
+대표가 handoff를 수락하면 `agent_meetings`에 안건을 열고, 요청자의 최초 제안·수신 직원의 checkpoint·Reviewer 결과를 `agent_meeting_contributions`로 분리해 남긴다. 표준 회의는 제안 → 독립 검토 → 원 제안자의 반론 순서로 진행되며, 반론 업무에는 앞선 회의록 전문을 전달한다. Issue 상세의 회의 탭은 안건, 참여자별 제안/검토/이견/권고, 대표 결정을 보여 준다. 마지막 반론 Issue가 low-risk `evidence_only` 계약에서 독립 verifier PASS를 받아야만 대표 결정이 자동 기록된다. 그 밖의 위험도, 외부 action, 또는 근거 부족은 `needs_approval`로 남아 사용자 판단을 요구한다.
+
+대표(`heartbeat_mode=executive`)는 일반 구현을 직접 수행하지 않는다. 매 heartbeat에서 아직 후속 업무가 없는 pending handoff 하나를 선택해 수신 직원에게 부모 Issue 기반의 독립 검토 Issue를 생성하고, handoff를 `accepted`로 전이한다. 새 Issue는 `review.md` 존재 verifier, 수신 직원의 기본 `filesystem` 도구만 쓰는 low-risk·외부 action 0 실행 계약을 사용한다. 이 대표 결정은 원 Issue의 `executive.meeting.decision` activity와 Markdown comment로 남는다. 배포·외부 발송·결제·삭제·권한 확대·예산 또는 scope 확장은 이 경로에서 생성할 수 없으며 사용자 승인 흐름으로 이관해야 한다.
 
 ### Codex CLI
 

@@ -209,7 +209,7 @@ services:
       R2STUDIO_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS: ${R2STUDIO_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS:-30000}
     volumes:
       - ${R2STUDIO_RUNNER_STAGE_AGENT_SOURCE_HOST_PATH:-./runtime/agents}:/source/agents:ro
-      - ${R2STUDIO_PROJECT_WORKSPACE_HOST_PATH:-.}:/source/project:ro
+      - ${R2STUDIO_PROJECT_WORKSPACE_HOST_PATH:-./runtime/projects}:/source/project:ro
       - runner_workspace_stage:/runner-stage
       - runner_stage_control:/runner-control
     network_mode: "none"

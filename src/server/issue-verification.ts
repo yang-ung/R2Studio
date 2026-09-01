@@ -108,7 +108,7 @@ export interface PinnedReviewSource {
   verificationRunId: string;
   target: RunnerResolvedVerificationTarget;
   verifierImageDigest: string;
-  controlProfile: RunnerControlProfile;
+  controlProfile: RunnerControlProfile | null;
 }
 
 export async function loadIssueCriteria(client: Queryable, issueId: string, criteriaRevision: number): Promise<IssueCriterionContract[]> {
@@ -282,9 +282,6 @@ export async function pinIssueReviewSource(client: pg.PoolClient, input: {
        AND vr.verifier_image_digest = $6
        AND vr.execution_contract_revision = $7
        AND vr.execution_contract_sha256 = $8
-       AND jsonb_typeof(vr.environment_fingerprint -> 'controlProfile') = 'object'
-       AND jsonb_typeof(vr.environment_fingerprint -> 'controlProfileReceipt') = 'object'
-       AND vr.environment_fingerprint -> 'controlProfileReceipt' -> 'result' ->> 'outcome' = 'pass'
      RETURNING i.id`,
     [input.verificationRunId, input.issueId, input.companyId, input.openingStatusVersion, source.target.kind, source.verifierImageDigest, issue.executionContractRevision, executionContractDigest]
   );
@@ -409,7 +406,7 @@ export async function hasCurrentPinnedReviewerVerificationBatch(client: Queryabl
     run
     && reviewerTarget
     && sameStoredVerificationTarget(reviewerTarget, source)
-    && sameControlProfile(controlProfileFromRow(run), source.controlProfile)
+    && sameControlProfile(controlProfileFromRow(run) ?? null, source.controlProfile)
     && await isStoredRunCompletePassing(client, criteria, run)
   );
 }
@@ -417,19 +414,24 @@ export async function hasCurrentPinnedReviewerVerificationBatch(client: Queryabl
 async function isStoredRunCompletePassing(client: Queryable, criteria: readonly IssueCriterionContract[], run: VerificationRunRow): Promise<boolean> {
   if (run.registryDigest !== VERIFIER_REGISTRY_DIGEST || run.contractDigest !== criteriaContractDigest(criteria)) return false;
   const target = storedVerificationTargetFromRun(run);
+  const requiresControlProfile = criteria.some((criterion) => criterion.verifierKey !== "workspace.file.v1");
   const controlProfileReceipt = controlProfileReceiptFromRow(run);
   const controlProfileVerifierDigest = verifierDefinitionDigest("npm.typecheck.v1");
   if (
     !target
-    || !controlProfileReceipt
-    || !controlProfileVerifierDigest
     || !hasRunGeneration(run)
+  ) return false;
+  if (requiresControlProfile && (
+    !controlProfileReceipt
+    || !controlProfileVerifierDigest
     || controlProfileReceipt.verifierDefinitionDigest !== controlProfileVerifierDigest
     || controlProfileReceipt.workspaceFingerprint !== run.workspaceFingerprint
     || controlProfileReceipt.generation.generationId !== run.generationId
     || controlProfileReceipt.generation.contentSha256 !== run.generationContentSha256
     || controlProfileReceipt.generation.stageFormatVersion !== run.generationStageFormatVersion
-  ) return false;
+  )) return false;
+  if ((controlProfileFromRow(run) === undefined) !== (controlProfileReceipt === undefined)) return false;
+  if (controlProfileReceipt && (controlProfileReceipt.result.outcome !== "pass" || controlProfileReceipt.result.exitCode !== 0)) return false;
   const result = await client.query<VerificationResultRow>(
     `SELECT criterion_id AS "criterionId", verifier_key AS "verifierKey", verifier_definition_sha256 AS "verifierDefinitionDigest",
             outcome, exit_code AS "exitCode", duration_ms AS "durationMs", stdout_sha256 AS "stdoutSha256", stderr_sha256 AS "stderrSha256",
@@ -451,7 +453,7 @@ async function isStoredRunCompletePassing(client: Queryable, criteria: readonly 
     registryDigest: run.registryDigest,
     contractDigest: run.contractDigest,
     controlProfile: controlProfileFromRow(run) ?? null,
-    controlProfileReceipt,
+    controlProfileReceipt: controlProfileReceipt ?? null,
     artifactManifest: run.artifactManifest,
     artifactManifestSha256: run.artifactManifestSha256
   }, result.rows);
@@ -467,8 +469,9 @@ function controlProfileReceiptFromRow(run: Pick<VerificationRunRow, "controlProf
   return parsed.success ? parsed.data : undefined;
 }
 
-function sameControlProfile(left: RunnerControlProfile | undefined, right: RunnerControlProfile): boolean {
-  return left?.id === right.id
+function sameControlProfile(left: RunnerControlProfile | null, right: RunnerControlProfile | null): boolean {
+  if (left === null || right === null) return left === right;
+  return left.id === right.id
     && left.digest === right.digest
     && left.suiteDigest === right.suiteDigest
     && left.trustLevel === right.trustLevel;
@@ -576,14 +579,14 @@ function pinnedReviewSourceFromRun(run: VerificationRunRow): PinnedReviewSource 
   if (run.source !== "worker") return undefined;
   const target = storedVerificationTargetFromRun(run);
   const controlProfile = controlProfileFromRow(run);
-  if (!target || !controlProfile) return undefined;
+  if (!target) return undefined;
   return {
     verificationRunId: run.id,
     // DB storage metadata는 Runner request DTO가 아니다. image/provenance를 target에
     // 섞으면 strict runner schema가 Reviewer request를 거부하므로 exact pin만 복원한다.
     target: runnerResolvedVerificationTargetSchema.parse({ kind: target.kind, pin: target.pin }),
     verifierImageDigest: target.verifierImageDigest,
-    controlProfile
+    controlProfile: controlProfile ?? null
   };
 }
 

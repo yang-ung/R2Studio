@@ -114,8 +114,8 @@ Worker는 prompt, Runtime 결과, checkpoint/audit payload, verifier output exce
 
 - title, claim, evidence, reuse condition이 모두 있어야 한다.
 - Worker는 confidence 0.8 미만 후보를 저장하지 않는다.
-- 저장된 후보도 `pending`이며 사람 승인 전에는 Wiki로 사용하지 않는다.
-- 승인 시 `approved_agent` provenance의 Wiki 문서가 생성된다.
+- confidence 0.8 이상이고 현재 Project가 있으며 중요 승인 신호가 없는 후보는 즉시 그 Project Wiki로 저장된다.
+- Project가 없거나 외부 행동·권한/예산·보안·비밀 신호가 있는 후보만 `pending`이며, 승인 시에도 연결 Project Wiki로 생성된다.
 
 ## Runtime 구현 체크리스트
 

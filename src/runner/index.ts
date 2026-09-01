@@ -4,7 +4,7 @@ import { createRunnerApp } from "./app.js";
 import { DockerCommandVerifierExecutor, dockerSandboxScope } from "./docker-job-executor.js";
 import { FixedVerificationBatchExecutor } from "./verification-batch-executor.js";
 import { FixedWorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
-import { assertStageFreshnessServerReady, UnixSocketStageFreshnessValidator } from "./stage-freshness.js";
+import { assertStageFreshnessServerReady, requestStageRepublish, UnixSocketStageFreshnessValidator } from "./stage-freshness.js";
 import { CandidateWorkspaceManager } from "./candidate-workspace.js";
 import { loadApprovedLiveWriterConfig } from "./live-writer-config.js";
 import { acquireRunnerSupervisorLease } from "./supervisor-lease.js";
@@ -102,6 +102,7 @@ async function main(): Promise<void> {
         await candidateWorkspaceManager.assertAvailable();
         return true;
       },
+      stagePublisher: () => requestStageRepublish(stageFreshnessSocket),
       maxConcurrentJobs,
       maxTimeoutMs
     });

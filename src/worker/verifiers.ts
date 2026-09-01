@@ -116,7 +116,7 @@ export interface VerificationBatchRequest {
   verificationTarget?: WorkerVerificationTarget;
   /** 기존 stage-only Reviewer caller와의 호환을 위한 legacy internal input이다. */
   pinnedGeneration?: RunnerGenerationPin;
-  pinnedControlProfile?: RunnerControlProfile;
+  pinnedControlProfile?: RunnerControlProfile | undefined;
   /** Reviewer가 Builder evidence와 동일한 verifier image를 재현하도록 강제한다. */
   expectedVerifierImageDigest?: string;
   runnerClient?: RunnerClient;
@@ -257,7 +257,11 @@ export function hasResolvedVerificationTarget(batch: Pick<VerificationBatch, "re
 }
 
 export function isCompletePassingBatch(criteria: readonly IssueCriterionContract[], batch: Pick<VerificationBatch, "outcome" | "registryDigest" | "contractDigest" | "controlProfile" | "controlProfileReceipt" | "artifactManifest" | "artifactManifestSha256">, results: readonly VerificationResult[]): boolean {
-  if (criteria.length === 0 || batch.outcome !== "passed" || batch.controlProfile === null || batch.controlProfileReceipt === null || batch.controlProfileReceipt.result.outcome !== "pass" || batch.controlProfileReceipt.result.exitCode !== 0 || batch.registryDigest !== VERIFIER_REGISTRY_DIGEST || batch.contractDigest !== criteriaContractDigest(criteria)) return false;
+  const requiresControlProfile = criteria.some((criterion) => criterion.verifierKey !== "workspace.file.v1");
+  if (criteria.length === 0 || batch.outcome !== "passed" || batch.registryDigest !== VERIFIER_REGISTRY_DIGEST || batch.contractDigest !== criteriaContractDigest(criteria)) return false;
+  if (requiresControlProfile && (batch.controlProfile === null || batch.controlProfileReceipt === null || batch.controlProfileReceipt.result.outcome !== "pass" || batch.controlProfileReceipt.result.exitCode !== 0)) return false;
+  if ((batch.controlProfile === null) !== (batch.controlProfileReceipt === null)) return false;
+  if (batch.controlProfileReceipt && (batch.controlProfileReceipt.result.outcome !== "pass" || batch.controlProfileReceipt.result.exitCode !== 0)) return false;
   if (batch.artifactManifestSha256 !== sha256(stableJson(batch.artifactManifest))) return false;
   const byCriterionId = new Map<string, VerificationResult>();
   for (const result of results) {
@@ -346,18 +350,26 @@ function validateRunnerBatchResponse(
   if (expectedVerifierImageDigest !== undefined && response.environmentFingerprint.verifierImageDigest !== expectedVerifierImageDigest) {
     throw new Error("runner verification batch verifier image digest가 Builder evidence와 일치하지 않습니다.");
   }
-  if (pinnedControlProfile && !sameControlProfile(response.controlProfile, pinnedControlProfile)) {
+  const requiresControlProfile = prepared.some((criterion) => criterion.definition.kind === "command");
+  if (requiresControlProfile && (!response.controlProfile || !response.controlProfileReceipt)) {
+    throw new Error("command verifier batch가 control-plane profile receipt를 누락했습니다.");
+  }
+  if ((response.controlProfile === null) !== (response.controlProfileReceipt === null)) {
+    throw new Error("runner verification batch control-plane profile과 receipt는 함께 존재하거나 함께 없어야 합니다.");
+  }
+  if (pinnedControlProfile && (!response.controlProfile || !sameControlProfile(response.controlProfile, pinnedControlProfile))) {
     throw new Error("runner verification batch control-plane profile이 Builder evidence와 일치하지 않습니다.");
   }
   const expectedControlProfileDigest = verifierDefinitionDigest("npm.typecheck.v1");
-  if (
+  const controlProfileReceipt = response.controlProfileReceipt;
+  if (requiresControlProfile && (!controlProfileReceipt || (
     !expectedControlProfileDigest
-    || response.controlProfileReceipt.verifierDefinitionDigest !== expectedControlProfileDigest
-    || response.controlProfileReceipt.workspaceFingerprint !== response.workspaceFingerprint
-    || !sameRunnerGeneration(response.controlProfileReceipt.generation, response.generation)
-    || response.controlProfileReceipt.result.outcome !== "pass"
-    || response.controlProfileReceipt.result.exitCode !== 0
-  ) {
+    || controlProfileReceipt.verifierDefinitionDigest !== expectedControlProfileDigest
+    || controlProfileReceipt.workspaceFingerprint !== response.workspaceFingerprint
+    || !sameRunnerGeneration(controlProfileReceipt.generation, response.generation)
+    || controlProfileReceipt.result.outcome !== "pass"
+    || controlProfileReceipt.result.exitCode !== 0
+  ))) {
     throw new Error("runner verification batch control-plane profile baseline receipt가 현재 generation과 일치하지 않습니다.");
   }
   const startedAt = Date.parse(response.startedAt);

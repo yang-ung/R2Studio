@@ -1,12 +1,14 @@
 import type pg from "pg";
+import { randomUUID } from "node:crypto";
 import { COMPANY_ID, contextualDatabasePool, runWithDatabaseContext, withTransaction, type DatabasePool } from "../server/db.js";
-import { loadIssueExecutionContract, type ExecutionContract, type StoredExecutionContract } from "../server/issue-execution-contract.js";
+import { insertIssueExecutionContract, loadIssueExecutionContract, type ExecutionContract, type StoredExecutionContract } from "../server/issue-execution-contract.js";
 import { clearIssueReviewSource, loadIssueCriteria, loadPinnedReviewSource, persistVerificationBatch, pinIssueReviewSource, type PinnedReviewSource } from "../server/issue-verification.js";
 import { transitionIssue, type IssueStatus } from "../server/issue-state.js";
 import { compilePrompt, selectWiki, type CheckpointContext, type SkillContext, type WikiContext } from "./prompt.js";
 import { createRunnerClientFromEnvironment, type IsolatedRunnerOperation, type RunnerClient } from "./runner-client.js";
 import { localCodexOauthExperimentalEnabled, localCodexOauthReadOnlyPolicyError, runtimeResultSchema, selectRuntime, workspaceReferenceForAgent, type LlmRuntime, type RuntimeAgent, type RuntimeResult } from "./runtime.js";
-import { VERIFIER_REGISTRY_DIGEST, evaluateVerificationBatch, getVerifierDefinition, hasResolvedVerificationTarget, hasVerificationGeneration, isCompletePassingBatch, sameResolvedVerificationTarget, type IssueCriterionContract, type VerificationBatch } from "./verifiers.js";
+import { VERIFIER_REGISTRY_DIGEST, criteriaFromInput, evaluateVerificationBatch, getVerifierDefinition, hasResolvedVerificationTarget, hasVerificationGeneration, isCompletePassingBatch, sameResolvedVerificationTarget, type IssueCriterionContract, type VerificationBatch } from "./verifiers.js";
+import { insertIssueCriteria } from "../server/issue-verification.js";
 import { validateWorkspaceReference, WorkspacePolicyError } from "./workspace-policy.js";
 import { classifyWorkerFailure } from "./failure-classification.js";
 import { redactText, redactValue } from "../shared/redaction.js";
@@ -20,6 +22,14 @@ const LEASE_GRACE_SECONDS = 90;
 const ISSUE_CANCELLATION_POLL_MS = 250;
 const WORKER_TICK_FENCE_SCOPE = "r2studio:worker-tick:v1";
 
+export function knowledgePathSegment(value: string): string {
+  return value.toLocaleLowerCase("ko-KR").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/(^-|-$)/g, "").slice(0, 64) || "knowledge";
+}
+
+export function memoryRequiresApproval(projectId: string | null, value: string): boolean {
+  return !projectId || /(배포|외부|권한|예산|보안|결제|삭제|비밀|credential|api[ _-]?key|토큰|password)/i.test(value);
+}
+
 /** public activity는 candidate pin의 execution ID와 동일한 generation ID를 보존하지 않는다. */
 function publicActivityGeneration(batch: VerificationBatch | undefined): { generationId: string | null; generationContentSha256: string | null } {
   if (!batch?.generation || batch.resolvedVerificationTarget?.kind === "candidate") {
@@ -31,7 +41,7 @@ function publicActivityGeneration(batch: VerificationBatch | undefined): { gener
   };
 }
 
-const issueSelectColumns = `i.id, i.title, i.description, i.status::text AS status, i.status_version AS "statusVersion",
+const issueSelectColumns = `i.id, i.project_id AS "projectId", i.title, i.description, i.status::text AS status, i.status_version AS "statusVersion",
   i.criteria_revision AS "criteriaRevision", i.execution_contract_revision AS "executionContractRevision", i.priority,
   i.execution_lock_id AS "executionLockId", i.execution_lock_expires_at AS "executionLockExpiresAt",
   i.review_source_verification_run_id AS "reviewSourceVerificationRunId",
@@ -74,6 +84,7 @@ interface TaskRow {
 
 interface IssueRow {
   id: string;
+  projectId: string | null;
   title: string;
   description: string;
   status: IssueStatus;
@@ -315,13 +326,104 @@ export class CompanyWorker {
       await this.executeTask(agent, task);
       return;
     }
-    if (agent.heartbeatMode === "executive") await this.recordIdleHeartbeat(agent);
+    if (agent.heartbeatMode === "executive") await this.runExecutiveMeeting(agent);
   }
 
-  private async recordIdleHeartbeat(agent: AgentRow): Promise<void> {
+  /**
+   * 대표는 일반 업무를 직접 구현하지 않는다. 직원이 남긴 협업 요청을 독립 Issue로
+   * 분해해 담당자·수락 조건·안전한 실행 계약을 확정하고, 그 결정 자체를 activity로 남긴다.
+   * 외부 행동이나 예산·권한 확대는 이 경로에서 만들 수 없어 사람 승인 없이 확장되지 않는다.
+   */
+  private async runExecutiveMeeting(agent: AgentRow): Promise<void> {
     await withTransaction(this.pool, async (client) => {
+      const pending = await client.query<{ handoffId: string; meetingId: string | null; issueId: string; issueIdentifier: string; issueTitle: string; projectId: string | null; goalId: string | null; toAgentId: string; toAgentName: string; kind: "review" | "reuse" | "consultation"; message: string }>(
+        `SELECT handoff.id AS "handoffId", issue.id AS "issueId", issue.identifier AS "issueIdentifier", issue.title AS "issueTitle",
+                issue.project_id AS "projectId", issue.goal_id AS "goalId", handoff.meeting_id AS "meetingId", handoff.to_agent_id AS "toAgentId", recipient.name AS "toAgentName", handoff.kind, handoff.message
+           FROM agent_collaboration_handoffs handoff
+           JOIN issues issue ON issue.id = handoff.issue_id AND issue.company_id = handoff.company_id
+           JOIN agents recipient ON recipient.id = handoff.to_agent_id AND recipient.company_id = handoff.company_id
+          WHERE handoff.company_id = $1 AND handoff.status = 'pending'
+            AND NOT EXISTS (
+              SELECT 1 FROM issues follow_up
+              WHERE follow_up.company_id = handoff.company_id AND follow_up.parent_issue_id = issue.id
+                AND follow_up.description LIKE ('%CEO_HANDOFF:' || handoff.id::text || '%')
+                AND follow_up.status <> 'cancelled'
+            )
+          ORDER BY handoff.created_at ASC
+          FOR UPDATE OF handoff SKIP LOCKED
+          LIMIT 1`,
+        [COMPANY_ID]
+      );
+      const handoff = pending.rows[0];
+      if (handoff) {
+        const isCritique = handoff.message.startsWith("[MEETING_CRITIQUE]");
+        const meeting = handoff.meetingId ? undefined : await client.query<{ id: string }>(
+          `INSERT INTO agent_meetings (company_id, issue_id, executive_agent_id, agenda)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [COMPANY_ID, handoff.issueId, agent.id, `${handoff.issueIdentifier} ${handoff.issueTitle}: ${handoff.message}`]
+        );
+        const meetingId = handoff.meetingId ?? meeting?.rows[0]?.id;
+        if (!meetingId) throw new Error("대표 회의 세션을 생성하지 못했습니다.");
+        if (!handoff.meetingId) await client.query(
+          "INSERT INTO agent_meeting_contributions (meeting_id, company_id, agent_id, kind, body_markdown, confidence) VALUES ($1, $2, (SELECT from_agent_id FROM agent_collaboration_handoffs WHERE id = $3), 'proposal', $4, 60)",
+          [meetingId, COMPANY_ID, handoff.handoffId, `## 최초 제안\n\n${handoff.message}\n\n## 요청 관점\n\n${handoff.kind}`]
+        );
+        const sequence = await client.query<{ next: string }>("SELECT nextval('issue_identifier_sequence')::text AS next");
+        const next = sequence.rows[0]?.next;
+        if (!next) throw new Error("대표 회의에서 Issue 식별자를 생성하지 못했습니다.");
+        const implementationFollowUp = !isCritique && (handoff.kind === "consultation" || handoff.kind === "reuse");
+        const priorDiscussion = isCritique
+          ? await client.query<{ agentName: string; kind: string; bodyMarkdown: string }>(
+            `SELECT agent.name AS "agentName", contribution.kind, contribution.body_markdown AS "bodyMarkdown"
+               FROM agent_meeting_contributions contribution
+               JOIN agents agent ON agent.id = contribution.agent_id
+              WHERE contribution.meeting_id = $1
+              ORDER BY contribution.created_at ASC`,
+            [meetingId]
+          )
+          : undefined;
+        const discussionMarkdown = priorDiscussion?.rows.map((entry) => `### ${entry.agentName} · ${entry.kind}\n${entry.bodyMarkdown}`).join("\n\n") ?? "";
+        const criteria = criteriaFromInput(isCritique
+          ? [{ id: "critique-report", description: "독립 검토 의견에 대한 반론·수용·대안을 적은 critique.md가 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "critique.md" } }]
+          : implementationFollowUp
+          ? [
+              { id: "implementation-report", description: "기획 검토를 반영한 구현 보고서 implementation.md가 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "implementation.md" } },
+              { id: "game-source", description: "게임 구현 소스 game.js가 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "game.js" } }
+            ]
+          : [{ id: "review-report", description: "협업 요청에 대한 검토 보고서 review.md가 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "review.md" } }]);
+        const followUpKind = isCritique ? "반론 검토" : implementationFollowUp ? "구현" : "독립 검토";
+        const followUpDescription = isCritique
+          ? `[CEO_HANDOFF:${handoff.handoffId}]\n[CEO_MEETING:${meetingId}]\n[MEETING_PHASE:critique]\n대표 요청: 아래 회의록의 독립 검토를 비판적으로 검토한다. 수용할 점, 반대 근거, 대안, 최종 권고를 critique.md에 Markdown으로 작성한다. 기존 제안을 반복하지 말고 검토 결과의 구체적 주장에 답한다.\n\n## 현재 회의록\n\n${discussionMarkdown}\n\n소스 변경, 배포, 외부 발송, 결제, 삭제, 권한 변경은 하지 않는다.`
+          : implementationFollowUp
+          ? `[CEO_HANDOFF:${handoff.handoffId}]\n대표 결정: ${handoff.toAgentName}이 ${handoff.issueIdentifier} ${handoff.issueTitle}의 기획 권고를 실제 게임 구현으로 반영한다.\n요청 내용: ${handoff.message}\nreview.md를 읽고 게임 동작을 개선한 뒤, 변경한 사용자 경험·검증 방법·남은 제한을 implementation.md에 Markdown으로 작성한다. 배포, 외부 발송, 결제, 삭제, 권한 변경은 하지 않는다.`
+          : `[CEO_HANDOFF:${handoff.handoffId}]\n[CEO_MEETING:${meetingId}]\n[MEETING_PHASE:review]\n대표 결정: ${handoff.toAgentName}이 ${handoff.issueIdentifier} ${handoff.issueTitle}의 ${handoff.kind} 요청을 독립 검토 업무로 수행한다.\n요청 내용: ${handoff.message}\n결과는 review.md에 근거·판단·후속 권고를 Markdown으로 작성한다. 소스 변경, 배포, 외부 발송, 결제, 삭제, 권한 변경은 하지 않는다.`;
+        const created = await client.query<{ id: string; identifier: string; criteriaRevision: number; executionContractRevision: number }>(
+          `INSERT INTO issues (company_id, project_id, goal_id, parent_issue_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority, execution_contract_revision)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 2, 1)
+           RETURNING id, identifier, criteria_revision AS "criteriaRevision", execution_contract_revision AS "executionContractRevision"`,
+          [COMPANY_ID, handoff.projectId, handoff.goalId, handoff.issueId, handoff.toAgentId, `R2-${next}`, `${handoff.issueIdentifier} ${followUpKind}`, followUpDescription, JSON.stringify(criteria.map((criterion) => criterion.description))]
+        );
+        const issue = created.rows[0];
+        if (!issue) throw new Error("대표 회의에서 생성한 협업 Issue를 읽지 못했습니다.");
+        await insertIssueCriteria(client, issue.id, issue.criteriaRevision, criteria);
+        const contract = await insertIssueExecutionContract(client, {
+          issueId: issue.id,
+          revision: issue.executionContractRevision,
+          contract: {
+            scope: { includePaths: ["."], excludePaths: [], summary: isCritique ? "직원 간 검토 결과에 반론과 대안을 작성하는 저위험 내부 회의 업무다." : implementationFollowUp ? "기획 검토를 게임 구현과 implementation.md 근거 보고서로 반영하는 저위험 내부 업무다." : "직원 간 협업 요청을 검토하고 review.md 근거 보고서를 남기는 읽기 중심 업무다." },
+            allowedTools: ["filesystem"], riskClass: "low", deliveryMode: "evidence_only",
+            budget: { maxIterations: 2, maxRuntimeSeconds: 600, maxCostCents: 100, maxFailures: 1, maxExternalActions: 0 },
+            stopConditions: { stopOnScopeViolation: true, stopOnSensitiveInput: true, stopOnApprovalRequired: true, stopOnVerifierConflict: true },
+            rollbackPlan: { strategy: "not_applicable", instructions: implementationFollowUp ? "게임 파일과 구현 보고서는 workspace 안에서만 변경한다. 잘못된 구현은 다음 실행에서 교체한다." : "회의 보고서 외 변경을 만들지 않는다. 잘못된 보고서는 다음 실행에서 교체한다." },
+            escalationOwner: "회사 대표 및 사용자"
+          }
+        });
+        await client.query("UPDATE agent_collaboration_handoffs SET status = 'accepted', meeting_id = $2 WHERE id = $1 AND status = 'pending'", [handoff.handoffId, meetingId]);
+        await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'executive.meeting.decision', $4)", [COMPANY_ID, handoff.issueId, agent.id, JSON.stringify({ decision: "collaboration_follow_up_created", handoffId: handoff.handoffId, followUpIssueId: issue.id, followUpIdentifier: issue.identifier, assigneeAgentId: handoff.toAgentId, executionContractDigest: contract.digest })]);
+        await client.query("INSERT INTO issue_comments (issue_id, actor_type, actor_id, body_markdown) VALUES ($1, 'agent', $2, $3)", [handoff.issueId, agent.id, `## 대표 회의 개시\n\n안건: ${handoff.message}\n\n${handoff.toAgentName}에게 ${issue.identifier} ${followUpKind} 업무를 배정했습니다. 제안·검토 근거가 모일 때까지 자동 결론을 내리지 않습니다.`]);
+      }
       await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
-      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'system', $2, 'heartbeat.idle', $3)", [COMPANY_ID, agent.id, JSON.stringify({ reason: "할당된 실행 가능 업무 없음" })]);
+      await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'executive.meeting.completed', $3)", [COMPANY_ID, agent.id, JSON.stringify({ outcome: handoff ? "collaboration_follow_up_created" : "no_decision_needed", handoffId: handoff?.handoffId ?? null })]);
     });
   }
 
@@ -367,7 +469,7 @@ export class CompanyWorker {
         if (result.checkpoint) {
           await client.query("INSERT INTO task_checkpoints (task_id, agent_id, run_id, summary, artifacts, verification, blockers, next_action) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [task.id, agent.id, runId, result.summary, JSON.stringify(result.checkpoint.artifacts), JSON.stringify(result.checkpoint.verification), JSON.stringify(result.checkpoint.blockers), result.checkpoint.nextAction]);
         }
-        await this.persistMemoryCandidates(client, agent.id, task.id, result.memoryCandidates);
+        await this.persistMemoryCandidates(client, agent.id, task.id, await this.projectIdForSlug(client, task.project_slug), task.project_slug, result.memoryCandidates);
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
         await client.query("UPDATE heartbeat_runs SET status = 'succeeded', summary = $1, finished_at = now() WHERE id = $2", [result.summary, runId]);
         await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'heartbeat.succeeded', $3)", [COMPANY_ID, agent.id, JSON.stringify({ runId, taskId: task.id })]);
@@ -385,7 +487,9 @@ export class CompanyWorker {
       const work = this.issueWork(issue, criteria, contract.contract);
       const context = await this.loadRuntimeContext(agent, executionAgent, work, "issue", issue.id);
       await this.pool.query("UPDATE heartbeat_runs SET effective_prompt_sha256 = $1 WHERE id = $2 AND status = 'started'", [effectivePromptSha256(context.prompt), runId]);
-      const result = redactRuntimeResult(await this.runIssueRuntimeWithCancellationWatch(agent.id, claim, context.runtime, { prompt: context.prompt, agent: executionAgent, task: work, wiki: context.wiki, skills: context.skills }));
+      // 직원 정책보다 Issue 계약의 실행 시간이 짧으면 계약을 우선해 무한 대기를 막는다.
+      const boundedExecutionAgent = { ...executionAgent, maxRuntimeSeconds: Math.min(executionAgent.maxRuntimeSeconds, contract.contract.budget.maxRuntimeSeconds) };
+      const result = redactRuntimeResult(await this.runIssueRuntimeWithCancellationWatch(agent.id, claim, context.runtime, { prompt: context.prompt, agent: boundedExecutionAgent, task: work, wiki: context.wiki, skills: context.skills }));
       const requestedStatus = result.taskPatch?.status;
       const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
       // legacy criterion은 독립 verifier가 아닌 사람 검토 문장이다. 읽기 전용 조사 결과까지
@@ -397,6 +501,13 @@ export class CompanyWorker {
         && (result.checkpoint?.blockers.length ?? 1) === 0;
       const canEvaluate = completionRequested && Boolean(result.checkpoint) && (result.checkpoint?.blockers.length ?? 1) === 0;
       const workspace = canEvaluate ? this.logicalWorkspaceReference(executionAgent) : null;
+      // 로컬 Codex가 raw workspace에 만든 산출물은 기존 immutable stage에 없으므로,
+      // verifier 직전에 raw source mount를 가진 trusted stager에게 새 generation을 요청한다.
+      // Worker는 source 경로나 bytes를 읽지 않으며 Runner가 인증된 control endpoint만 연다.
+      if (canEvaluate && workspace && localCodexOauthExperimentalEnabled() && agent.runtimeType === "codex_cli") {
+        if (!this.runnerClient.republishStage) throw new Error("현재 Runner client는 stage 재발행 capability를 제공하지 않습니다.");
+        await this.runnerClient.republishStage();
+      }
       const candidateRequired = contract.contract.deliveryMode === "candidate_required";
       const candidateReceipt = canEvaluate && workspace
         ? await this.resolveTrustedCandidateReceipt({ issue, runId, contract, workspace })
@@ -499,8 +610,24 @@ export class CompanyWorker {
               [COMPANY_ID, issue.id, agent.id, kind, reference.split("/").filter(Boolean).at(-1) ?? reference, reference, result.checkpoint.verification.length ? `Runtime annotation only: ${result.checkpoint.verification.join("\n")}` : null]
             );
           }
+          // 재시도된 같은 실행이 회의 발언 수를 부풀리지 않게 첫 근거만 남긴다.
+          await client.query(
+            `INSERT INTO agent_meeting_contributions (meeting_id, company_id, agent_id, kind, body_markdown, confidence)
+             SELECT handoff.meeting_id, $1, $2,
+                    CASE WHEN $5::text LIKE '%MEETING_PHASE:critique%' THEN 'objection' WHEN handoff.kind = 'review' THEN 'review' ELSE 'recommendation' END,
+                    $3, 70
+               FROM agent_collaboration_handoffs handoff
+              WHERE handoff.meeting_id IS NOT NULL
+                AND handoff.id::text = substring($4 from 'CEO_HANDOFF:([0-9a-f-]{36})')
+                AND NOT EXISTS (
+                  SELECT 1 FROM agent_meeting_contributions existing
+                   WHERE existing.meeting_id = handoff.meeting_id AND existing.agent_id = $2
+                     AND existing.kind = CASE WHEN $5::text LIKE '%MEETING_PHASE:critique%' THEN 'objection' WHEN handoff.kind = 'review' THEN 'review' ELSE 'recommendation' END
+                )`,
+            [COMPANY_ID, agent.id, result.summary, issue.description, issue.description]
+          );
         }
-        await this.persistMemoryCandidates(client, agent.id, null, result.memoryCandidates);
+        await this.persistMemoryCandidates(client, agent.id, null, issue.projectId, issue.project_slug, result.memoryCandidates);
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
         await client.query("UPDATE heartbeat_runs SET status = $1, summary = $2, error_message = $3, error_class = $4, error_fingerprint = $5, finished_at = now() WHERE id = $6", [verifierRejectedCompletion ? "failed" : "succeeded", result.summary, failure?.message ?? null, failure?.errorClass ?? null, failure?.errorFingerprint ?? null, runId]);
         await this.releaseIssueLease(client, issue.id, runId);
@@ -582,12 +709,13 @@ export class CompanyWorker {
   private async verifyIssueForReview(agent: AgentRow, claim: ReviewExecutionClaim): Promise<void> {
     const { issue, criteria, contract, runId } = claim;
     const watch = this.watchIssueExecution(agent.id, claim);
+    let reviewStep = "verification batch";
     try {
       const batch = await evaluateVerificationBatch({
         criteria,
         workspace: claim.reviewSource.target.pin.workspace,
         verificationTarget: claim.reviewSource.target,
-        pinnedControlProfile: claim.reviewSource.controlProfile,
+        pinnedControlProfile: claim.reviewSource.controlProfile ?? undefined,
         expectedVerifierImageDigest: claim.reviewSource.verifierImageDigest,
         runnerClient: this.runnerClient
       });
@@ -596,11 +724,7 @@ export class CompanyWorker {
         && hasResolvedVerificationTarget(batch)
         && sameResolvedVerificationTarget(batch.resolvedVerificationTarget, claim.reviewSource.target)
         && batch.environmentFingerprint.verifierImageDigest === claim.reviewSource.verifierImageDigest
-        && batch.controlProfile !== null
-        && batch.controlProfile.id === claim.reviewSource.controlProfile.id
-        && batch.controlProfile.digest === claim.reviewSource.controlProfile.digest
-        && batch.controlProfile.suiteDigest === claim.reviewSource.controlProfile.suiteDigest
-        && batch.controlProfile.trustLevel === claim.reviewSource.controlProfile.trustLevel
+        && this.sameOptionalControlProfile(batch.controlProfile, claim.reviewSource.controlProfile)
         && isCompletePassingBatch(criteria, batch, batch.results);
       await withTransaction(this.pool, async (client) => {
         await this.assertIssueLease(client, claim);
@@ -618,7 +742,48 @@ export class CompanyWorker {
         });
         let persistedStatus = issue.status;
         let persistedStatusVersion = issue.statusVersion;
-        if (!evidenceComplete) {
+        if (evidenceComplete && contract.contract.riskClass === "low" && contract.contract.deliveryMode === "evidence_only") {
+          const transition = await transitionIssue(client, { issueId: issue.id, companyId: COMPANY_ID, actor: "reviewer", expectedStatusVersion: issue.statusVersion, targetStatus: "done", executionLockId: runId });
+          persistedStatus = transition.status;
+          persistedStatusVersion = transition.statusVersion;
+          reviewStep = "협업 요청 완료";
+          await client.query(
+            `UPDATE agent_collaboration_handoffs
+                SET status = 'completed', completed_at = now()
+              WHERE id::text = substring($1 from 'CEO_HANDOFF:([0-9a-f-]{36})')
+                AND status = 'accepted'`,
+            [issue.description]
+          );
+          reviewStep = "대표 결정 기록";
+          if (issue.description.includes("MEETING_PHASE:critique")) await client.query(
+            `UPDATE agent_meetings meeting
+                SET status = CASE WHEN $4::text = 'low' AND $5::text = 'evidence_only' THEN 'decided' ELSE 'needs_approval' END,
+                    decision_markdown = $1,
+                    decision_reason = $2,
+                    decided_at = CASE WHEN $4::text = 'low' AND $5::text = 'evidence_only' THEN now() ELSE NULL END
+              WHERE meeting.id = (
+                SELECT handoff.meeting_id FROM agent_collaboration_handoffs handoff
+                 WHERE handoff.id::text = substring($3 from 'CEO_HANDOFF:([0-9a-f-]{36})')
+              ) AND meeting.status = 'open' AND $3 LIKE '%MEETING_PHASE:critique%'`,
+            ["## 대표 결정\n\n독립 Reviewer의 verifier PASS를 근거로 저위험 내부 후속 업무를 진행합니다.\n\n## 후속 조치\n\n검토 권고는 구현 담당자에게 연결되며, 외부 행동·권한 확대·고위험 변경은 사용자 승인을 요청합니다.", "Reviewer verifier PASS와 고정된 실행 계약을 확인했습니다.", issue.description, contract.contract.riskClass, contract.contract.deliveryMode]
+          );
+          reviewStep = "반론 요청 생성";
+          if (issue.description.includes("MEETING_PHASE:review")) await client.query(
+            `INSERT INTO agent_collaboration_handoffs (company_id, issue_id, from_agent_id, to_agent_id, meeting_id, kind, message)
+             SELECT h.company_id, h.issue_id, h.to_agent_id, h.from_agent_id, h.meeting_id, 'review',
+                    '[MEETING_CRITIQUE] 독립 검토의 주장·근거·대안을 비판적으로 검토하고, 수용/반대/수정 권고를 critique.md에 남겨 달라.'
+               FROM agent_collaboration_handoffs h
+              WHERE h.id::text = substring($1 from 'CEO_HANDOFF:([0-9a-f-]{36})')
+                AND h.kind = 'review'
+                AND $1 LIKE '%MEETING_PHASE:review%'
+                AND NOT EXISTS (
+                  SELECT 1 FROM agent_collaboration_handoffs next
+                   WHERE next.meeting_id = h.meeting_id AND next.message LIKE '[MEETING_CRITIQUE]%'
+                )`,
+            [issue.description]
+          );
+          await client.query("INSERT INTO issue_comments (issue_id, actor_type, actor_id, body_markdown) VALUES ($1, 'agent', $2, $3)", [issue.id, agent.id, "## 검토 완료\n\n저위험 evidence-only 업무의 모든 수락 조건을 독립 verifier로 재확인했습니다. 대표가 다음 협업 결정을 진행할 수 있도록 완료 처리합니다."]);
+        } else if (!evidenceComplete) {
           const transition = await transitionIssue(client, { issueId: issue.id, companyId: COMPANY_ID, actor: "reviewer", expectedStatusVersion: issue.statusVersion, targetStatus: "blocked", executionLockId: runId });
           persistedStatus = transition.status;
           persistedStatusVersion = transition.statusVersion;
@@ -626,11 +791,12 @@ export class CompanyWorker {
         }
         await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'issue.review.verification.completed', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ runId, verificationRunId, criteriaRevision: issue.criteriaRevision, executionContractRevision: contract.revision, executionContractDigest: contract.digest, verificationOutcome: batch.outcome, evidenceComplete, verificationTargetKind: batch.resolvedVerificationTarget?.kind ?? null, ...publicActivityGeneration(batch), reviewSourceVerificationRunId: claim.reviewSource.verificationRunId, status: persistedStatus, statusVersion: persistedStatusVersion })]);
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
-        await client.query("UPDATE heartbeat_runs SET status = 'succeeded', summary = $1, finished_at = now() WHERE id = $2", [evidenceComplete ? "Reviewer verifier batch가 모든 criterion을 통과했습니다. 신뢰된 내부 운영자의 최종 결정을 기다립니다." : "Reviewer verifier batch가 실패하여 Issue를 blocked로 전환했습니다.", runId]);
+        await client.query("UPDATE heartbeat_runs SET status = 'succeeded', summary = $1, finished_at = now() WHERE id = $2", [evidenceComplete ? (persistedStatus === "done" ? "Reviewer verifier batch가 모든 criterion을 통과해 저위험 업무를 자동 완료했습니다." : "Reviewer verifier batch가 모든 criterion을 통과했습니다. 신뢰된 내부 운영자의 최종 결정을 기다립니다.") : "Reviewer verifier batch가 실패하여 Issue를 blocked로 전환했습니다.", runId]);
         await this.releaseIssueLease(client, issue.id, runId);
         await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'heartbeat.review.verification.succeeded', $3)", [COMPANY_ID, agent.id, JSON.stringify({ runId, issueId: issue.id, verificationRunId, evidenceComplete, executionContractRevision: contract.revision })]);
       });
     } catch (error: unknown) {
+      if (!(error instanceof IssueLeaseLostError)) error = new Error(`Reviewer ${reviewStep} 단계 실패: ${error instanceof Error ? error.message : String(error)}`);
       if (error instanceof IssueLeaseLostError) await this.supersedeRun(agent.id, runId, error.message);
       else await this.failClaimedIssueRun(agent.id, claim, "reviewer", error);
     } finally {
@@ -638,6 +804,11 @@ export class CompanyWorker {
       await watch.done;
       await this.pool.query("DELETE FROM agent_execution_locks WHERE agent_id = $1 AND run_id = $2", [agent.id, runId]);
     }
+  }
+
+  private sameOptionalControlProfile(left: import("../shared/runner-contract.js").RunnerControlProfile | null, right: import("../shared/runner-contract.js").RunnerControlProfile | null): boolean {
+    if (left === null || right === null) return left === right;
+    return left.id === right.id && left.digest === right.digest && left.suiteDigest === right.suiteDigest && left.trustLevel === right.trustLevel;
   }
 
   private async claimIssueForExecution(agent: AgentRow): Promise<IssueExecutionClaim | CheckoutBlocked | undefined> {
@@ -1087,10 +1258,25 @@ export class CompanyWorker {
     return { runtime: this.fallbackRuntime ?? selectRuntime(executionAgent, this.runnerClient), prompt, wiki: selectedWiki, skills: skills.rows };
   }
 
-  private async persistMemoryCandidates(client: pg.PoolClient, agentId: string, taskId: string | null, candidates: readonly { title: string; claim: string; evidence: string; reuseWhen: string; confidence: number; visibility: "personal" | "shared" }[] | undefined): Promise<void> {
+  private async projectIdForSlug(client: pg.PoolClient, projectSlug: string): Promise<string | null> {
+    const project = await client.query<{ id: string }>("SELECT id FROM projects WHERE company_id = $1 AND slug = $2", [COMPANY_ID, projectSlug]);
+    return project.rows[0]?.id ?? null;
+  }
+
+  private async persistMemoryCandidates(client: pg.PoolClient, agentId: string, taskId: string | null, projectId: string | null, projectSlug: string, candidates: readonly { title: string; claim: string; evidence: string; reuseWhen: string; confidence: number; visibility: "personal" | "shared" }[] | undefined): Promise<void> {
     for (const memory of candidates ?? []) {
       if (memory.confidence < 0.8) continue;
-      await client.query("INSERT INTO memory_proposals (company_id, source_agent_id, task_id, title, claim, evidence, reuse_when, confidence, visibility) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)", [COMPANY_ID, agentId, taskId, redactText(memory.title), redactText(memory.claim), redactText(memory.evidence), redactText(memory.reuseWhen), memory.confidence, memory.visibility]);
+      const title = redactText(memory.title); const claim = redactText(memory.claim); const evidence = redactText(memory.evidence); const reuseWhen = redactText(memory.reuseWhen);
+      const requiresApproval = memoryRequiresApproval(projectId, `${title}\n${claim}\n${evidence}\n${reuseWhen}`);
+      if (requiresApproval) {
+        await client.query("INSERT INTO memory_proposals (company_id, source_agent_id, task_id, project_id, title, claim, evidence, reuse_when, confidence, visibility) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'shared')", [COMPANY_ID, agentId, taskId, projectId, title, claim, evidence, reuseWhen, memory.confidence]);
+        continue;
+      }
+      const path = `projects/${projectSlug}/knowledge/${knowledgePathSegment(title)}-${randomUUID().slice(0, 8)}`;
+      await client.query(
+        "INSERT INTO wiki_pages (company_id, path, title, body_markdown, category, scope, scope_ref, source, source_agent_id, source_project_id) VALUES ($1, $2, $3, $4, 'knowledge', 'project', $5, 'agent_autonomous', $6, $7)",
+        [COMPANY_ID, path, title, `## 주장\n\n${claim}\n\n## 근거\n\n${evidence}\n\n## 재사용 조건\n\n${reuseWhen}`, projectSlug, agentId, projectId]
+      );
     }
   }
 

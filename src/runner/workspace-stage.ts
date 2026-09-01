@@ -107,7 +107,11 @@ async function stageRunnerWorkspacesWithinDeadline(
     const counters = { stagedAgents: 0, stagedProjectFiles: 0, excludedEntries: 0 };
     const copyBudget = new VerifierWorkspaceTraversalBudget(limits);
     await copyTree(agentSource, agentsTarget, [], counters, "agents", copyBudget, cancellation);
+    // legacy `projects/default` verifier generation을 보존하면서, 실제 Project의
+    // logical relativePath(예: tetris)도 같은 generation root에서 해석할 수 있게 한다.
+    // 두 copy 모두 동일한 trusted source에서 한 publish transaction 안에 생성된다.
     await copyTree(projectSource, join(projectsTarget, "default"), [], counters, "project", copyBudget, cancellation);
+    await copyTree(projectSource, projectsTarget, [], { stagedAgents: 0, stagedProjectFiles: 0, excludedEntries: 0 }, "project", copyBudget, cancellation);
     const copied = copyBudget.snapshot();
 
     const [agentsFingerprintAfter, projectsFingerprintAfter] = await sourceFingerprints(agentSource, projectSource, limits, cancellation);

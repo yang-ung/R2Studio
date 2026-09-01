@@ -71,7 +71,10 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
       });
     }
 
-    const controlProfileResult = await this.executeControlProfileBaseline(target, verifierImageDigest);
+    const requiresControlProfile = input.criteria.some((criterion) => criterion.verifierKey !== "workspace.file.v1");
+    const controlProfileResult = requiresControlProfile
+      ? await this.executeControlProfileBaseline(target, verifierImageDigest)
+      : null;
     const results: RunnerVerificationBatchCriterionResult[] = [];
     for (const criterion of input.criteria) {
       if (criterion.verifierKey === "workspace.file.v1") {
@@ -100,6 +103,7 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
           workspaceFingerprint: target.workspaceFingerprint,
           workspace: target.workspace
         }, { resolvedWorkspace: target.verifierWorkspace, verifierImageDigest });
+      if (result === null) throw new RunnerRequestError(422, "command verifier batch에 control-plane baseline이 없습니다.");
       results.push({ criterionId: criterion.criterionId, verifierKey: criterion.verifierKey, verifierDefinitionDigest: criterion.verifierDefinitionDigest, artifact: null, ...result });
     }
 
@@ -122,14 +126,14 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
       resolvedVerificationTarget: target.resolvedVerificationTarget,
       workspaceFingerprint: target.workspaceFingerprint,
       generation: target.generation,
-      controlProfile: CONTROL_PLANE_VERIFIER_PROFILE_EVIDENCE,
-      controlProfileReceipt: {
+      controlProfile: requiresControlProfile ? CONTROL_PLANE_VERIFIER_PROFILE_EVIDENCE : null,
+      controlProfileReceipt: controlProfileResult ? {
         verifierKey: "npm.typecheck.v1",
         verifierDefinitionDigest: verifierDefinitionDigest("npm.typecheck.v1")!,
         workspaceFingerprint: target.workspaceFingerprint,
         generation: target.generation,
         result: controlProfileResult
-      },
+      } : null,
       environmentFingerprint: {
         runner: "r2studio-runner.v1",
         node: process.version,

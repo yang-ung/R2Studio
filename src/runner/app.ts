@@ -15,6 +15,7 @@ export interface RunnerAppOptions {
   verificationBatchExecutor?: VerificationBatchExecutor;
   enableLegacyVerifierOperations?: boolean;
   readinessProbe?: () => Promise<boolean>;
+  stagePublisher?: () => Promise<unknown>;
   maxConcurrentJobs: number;
   maxTimeoutMs: number;
 }
@@ -57,6 +58,14 @@ export function createRunnerApp(options: RunnerAppOptions): express.Express {
       limits: { maxConcurrentJobs: options.maxConcurrentJobs, maxTimeoutMs: options.maxTimeoutMs }
     }));
   });
+  app.post("/v1/stage/rebuild", async (request, response, next) => {
+    if (!hasValidBearerToken(request, options.token)) return response.status(401).json({ error: "unauthorized" });
+    if (!options.stagePublisher) return response.status(409).json({ error: "stage_rebuild_unavailable" });
+    try {
+      const result = await executeWithinCapacity<unknown>(1, options.stagePublisher);
+      response.status(200).json({ result });
+    } catch (error: unknown) { next(error); }
+  });
 
   app.post("/v1/jobs", async (request, response, next) => {
     if (!hasValidBearerToken(request, options.token)) {
@@ -89,6 +98,9 @@ export function createRunnerApp(options: RunnerAppOptions): express.Express {
   });
 
   app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
+    // Runner client에는 내부 경로를 노출하지 않되, supervisor log에는 거절 사유를 남겨
+    // 운영자가 verifier 계약/스테이징 오류를 재현할 수 있게 한다.
+    if (error instanceof Error) console.error(`runner request rejected: ${error.message}`);
     if (error instanceof RunnerRequestError) {
       response.status(error.status).json({ error: "invalid_runner_job" });
       return;

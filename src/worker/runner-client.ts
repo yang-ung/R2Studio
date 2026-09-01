@@ -57,6 +57,7 @@ export interface RunnerClient {
   runCommandVerifier(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult>;
   runWorkspaceFileVerifier(input: RunnerWorkspaceFileVerifierRequest): Promise<RunnerWorkspaceFileVerifierResult>;
   runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult>;
+  republishStage?(): Promise<void>;
 }
 
 export class RunnerUnavailableError extends Error {
@@ -107,6 +108,7 @@ export class UnavailableRunnerClient implements RunnerClient {
   public async runVerificationBatch(_input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult> {
     throw new RunnerUnavailableError("verification_batch", this.reason);
   }
+  public async republishStage(): Promise<void> { throw new RunnerUnavailableError("verification_batch", this.reason); }
 }
 
 export type RunnerFetch = typeof fetch;
@@ -118,6 +120,7 @@ export type RunnerFetch = typeof fetch;
 export class HttpRunnerClient implements RunnerClient {
   private readonly jobsEndpoint: URL;
   private readonly healthEndpoint: URL;
+  private readonly stageRebuildEndpoint: URL;
   private healthInFlight: Promise<RunnerHealth> | undefined;
 
   public constructor(
@@ -128,6 +131,7 @@ export class HttpRunnerClient implements RunnerClient {
   ) {
     this.jobsEndpoint = runnerEndpoint(endpoint, "v1/jobs");
     this.healthEndpoint = runnerEndpoint(endpoint, "v1/health");
+    this.stageRebuildEndpoint = runnerEndpoint(endpoint, "v1/stage/rebuild");
     if (Buffer.byteLength(token, "utf8") < RUNNER_TOKEN_MIN_BYTES) {
       throw new Error(`${RUNNER_TOKEN_ENV}은 최소 ${RUNNER_TOKEN_MIN_BYTES} byte의 무작위 값이어야 합니다.`);
     }
@@ -183,11 +187,23 @@ export class HttpRunnerClient implements RunnerClient {
     );
     try {
       const parsed = parseRunnerVerificationBatchResult(result);
-      this.assertExpectedControlProfile(parsed.controlProfile, "verification_batch");
+      if (parsed.controlProfile !== null) this.assertExpectedControlProfile(parsed.controlProfile, "verification_batch");
       return parsed;
     } catch (error: unknown) {
       throw new RunnerUnavailableError("verification_batch", redactText(`runner verification batch 응답 계약 위반: ${error instanceof Error ? error.message : String(error)}`));
     }
+  }
+
+  public async republishStage(): Promise<void> {
+    await this.assertReady("verification_batch");
+    let response: Response;
+    try {
+      response = await this.fetchImplementation(this.stageRebuildEndpoint, { method: "POST", headers: { authorization: `Bearer ${this.token}`, accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(45_000) });
+    } catch (error: unknown) {
+      throw new RunnerUnavailableError("verification_batch", redactText(`runner stage 재발행 요청 실패: ${error instanceof Error ? error.message : String(error)}`));
+    }
+    if (!response.ok) throw new RunnerUnavailableError("verification_batch", `runner stage 재발행 HTTP ${response.status}`);
+    await response.json().catch(() => { throw new RunnerUnavailableError("verification_batch", "runner stage 재발행 응답이 JSON이 아닙니다."); });
   }
 
   private async getHealth(operation: IsolatedRunnerOperation): Promise<RunnerHealth> {

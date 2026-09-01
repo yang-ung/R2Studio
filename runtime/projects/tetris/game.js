@@ -17,6 +17,10 @@ const BOARD_H = 20;
 const CELL = 30;
 const BOARD_WIDTH_PX = BOARD_W * CELL;
 const BOARD_HEIGHT_PX = BOARD_H * CELL;
+const HARD_DROP_SCORE_PER_CELL = 2;
+const DROP_INTERVAL_BASE_MS = 750;
+const DROP_INTERVAL_STEP_MS = 60;
+const DROP_INTERVAL_MIN_MS = 120;
 
 const SHAPES = [
   [[1, 1, 1, 1]],
@@ -81,7 +85,7 @@ function reset() {
   activePiece = makePiece();
   nextPiece = makePiece();
   mode = 'ready';
-  messageEl.textContent = '게임 시작 버튼을 눌러 시작하세요.';
+  messageEl.textContent = 'Enter 또는 게임 시작 버튼으로 시작하세요.';
   startButton.textContent = '게임 시작';
   draw();
 }
@@ -95,7 +99,7 @@ function spawn() {
 
   if (collides(activePiece)) {
     mode = 'over';
-    messageEl.textContent = '게임오버: R 또는 시작 버튼으로 재시작';
+    messageEl.textContent = '게임오버: Enter 또는 R, 시작 버튼으로 재시작';
     return false;
   }
   return true;
@@ -133,8 +137,9 @@ function loop(ts) {
   startFrame(ts);
 }
 
-function gameDropInterval() {
-  return Math.max(120, 750 - (level - 1) * 60);
+function gameDropInterval(currentLevel = level) {
+  const normalizedLevel = Math.max(1, currentLevel);
+  return Math.max(DROP_INTERVAL_MIN_MS, DROP_INTERVAL_BASE_MS - (normalizedLevel - 1) * DROP_INTERVAL_STEP_MS);
 }
 
 function canPlace(piece, x, y, shape) {
@@ -188,6 +193,21 @@ function rotatePiece() {
   }
 }
 
+function applyHardDropScore(distance) {
+  if (distance > 0) {
+    score += distance * HARD_DROP_SCORE_PER_CELL;
+  }
+}
+
+function applyLineClearScore(removedLines) {
+  if (removedLines <= 0) {
+    return;
+  }
+
+  const base = [0, 100, 300, 500, 800];
+  score += base[removedLines] * level;
+}
+
 function hardDrop() {
   if (mode !== 'playing' || !activePiece) {
     return;
@@ -198,7 +218,7 @@ function hardDrop() {
     activePiece.y += 1;
     distance += 1;
   }
-  score += distance * 2;
+  applyHardDropScore(distance);
   lockPiece();
 }
 
@@ -244,8 +264,7 @@ function lockPiece() {
 
   const removed = clearFullLines();
   if (removed > 0) {
-    const base = [0, 100, 300, 500, 800];
-    score += base[removed] * level;
+    applyLineClearScore(removed);
     lines += removed;
     level = 1 + Math.floor(lines / 10);
   }
@@ -333,7 +352,7 @@ function drawBoard(context, width, height, scale, preview = false) {
     context.textAlign = 'center';
     context.fillText(mode === 'over' ? 'GAME OVER' : 'READY', width / 2, 44);
     context.font = '14px sans-serif';
-    context.fillText('SPACE/Enter', width / 2, 72);
+    context.fillText('Enter 시작 · Space 하드 드롭', width / 2, 72);
   }
 }
 
@@ -422,6 +441,7 @@ function onKeyDown(event) {
   else if (key === 'ArrowUp') rotatePiece();
   else if (key === 'ArrowDown') softDrop();
   else if (key === ' ') hardDrop();
+  else if (key === 'Enter' && (mode === 'ready' || mode === 'over')) start();
   else if (key.toLowerCase() === 'r') start();
 
   draw();
