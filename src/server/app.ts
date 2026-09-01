@@ -255,9 +255,13 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     requireAnyRole("owner", "operator");
     const input = projectInput.parse(request.body);
     if (input.goalId) await assertGoal(pool, input.goalId);
-    const workspace = input.workspace === null ? null : configuredWorkspaceReference(input.workspace);
+    // Project는 Issue 실행·Wiki·산출물이 공유하는 repository 단위이므로, 별도 경로를
+    // 지정하지 않은 경우에도 slug 기반 프로젝트 workspace를 반드시 부여한다.
+    const workspace = input.workspace === null
+      ? { rootKey: "projects", relativePath: input.slug }
+      : configuredWorkspaceReference(input.workspace);
     // 첫 업무가 존재하지 않는 workspace에서 막히지 않도록, 검증된 허용 root 안에서만 project directory를 준비한다.
-    if (workspace) await ensureWorkspaceReference(workspace);
+    await ensureWorkspaceReference(workspace);
     const result = await withTransaction(pool, async (client) => {
       const created = await client.query("INSERT INTO projects (company_id, goal_id, slug, name, description, workspace_root_key, workspace_relative_path) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, slug, name, status, workspace_root_key AS \"workspaceRootKey\", workspace_relative_path AS \"workspaceRelativePath\"", [currentCompanyId(), input.goalId, input.slug, input.name, input.description, workspace?.rootKey ?? null, workspace?.relativePath ?? null]);
       const project = created.rows[0];

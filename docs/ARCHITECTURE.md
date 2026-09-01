@@ -85,7 +85,7 @@ Web 업무 상세는 Shadcn식 `개요`·`활동`·`실행 기록` 탭으로 업
     Runtime은 전문 판단이 필요할 때 최대 세 건의 구조화 `collaborationRequests`를 반환할 수 있다. 실행 계약의 `collaborationPlan`은 Runtime 응답 누락에도 적용되는 필수 내부 전달 계획이다. Worker는 두 원천을 합쳐 동일 회사의 활성 직원 slug만 해석하고 자기 자신·알 수 없는 대상·같은 pending/accepted 요청은 무시한다. 유효 요청은 같은 transaction에서 handoff와 활동 기록으로 저장되며, 대표 heartbeat가 회의와 후속 Issue로 전환한다.
     `consultation`과 `review`는 수신 직원의 전문 판단을 받는 검토 Issue로, `reuse`만 수신 직원에게 실제 구현·재사용 업무를 위임하는 Issue로 전환한다. 하나의 기획 결과에 검토와 구현이 모두 필요하면 계약의 전달 계획에 두 요청을 분리해 기록한다.
 13. `in_review` Issue는 Reviewer Worker가 pin된 Builder exact target·local verifier image ID·logical workspace·generation에서 현재 `criteriaRevision`·`statusVersion`·실행 계약 revision/digest·registry digest용 verifier를 별도 heartbeat에서 재실행한다. Reviewer batch는 Builder의 target/image, generation·workspace fingerprint 및 control profile 네 필드가 정확히 같고 자신의 baseline receipt도 그 target/generation/fingerprint에 결속돼야 하며, raw source의 현재 상태는 Reviewer 판정에 사용하지 않는다. target/image/candidate provenance가 없는 legacy·partial `in_review` Issue는 fail-closed로 `blocked`다. PASS 뒤 같은 회사의 인증된 `owner` 또는 `reviewer` review action이 `done`을 확정한다.
-14. Agent lease를 해제하고 다음 scheduler tick을 기다린다.
+14. Agent lease를 해제하고 다음 scheduler tick을 기다린다. 같은 tick에서 due 직원은 최대 4명까지 병렬 heartbeat로 처리한다. Issue·agent lease와 회사 advisory fence가 서로 다른 직원의 실행 충돌 및 tick 중첩을 막으므로, 긴 Codex 실행이 대표·Reviewer·다른 담당자의 독립 업무를 직렬로 막지 않는다.
 
 일반 직원은 배정된 runnable Issue·Task 또는 Reviewer 검토 대상이 없으면 scheduler 후보가 되지 않는다. 회사 전체총괄 한 명만 주기 점검에서 유휴 상태를 기록할 수 있다.
 
@@ -143,7 +143,7 @@ Owner는 Agency Agents 카탈로그에서 하나를 선택해 새 직원을 고�
 
 대표가 handoff를 수락하면 `agent_meetings`에 안건을 열고, 요청자의 최초 제안·수신 직원의 checkpoint·Reviewer 결과를 `agent_meeting_contributions`로 분리해 남긴다. 표준 회의는 제안 → 독립 검토 → 원 제안자의 반론 순서로 진행되며, 반론 업무에는 앞선 회의록 전문을 전달한다. Issue 상세의 회의 탭은 안건, 참여자별 제안/검토/이견/권고, 대표 결정을 보여 준다. 마지막 반론 Issue가 low-risk `evidence_only` 계약에서 독립 verifier PASS를 받아야만 대표 결정이 자동 기록된다. 그 밖의 위험도, 외부 action, 또는 근거 부족은 `needs_approval`로 남아 사용자 판단을 요구한다.
 
-대표(`heartbeat_mode=executive`)는 일반 구현을 직접 수행하지 않는다. 매 heartbeat에서 아직 후속 업무가 없는 pending handoff 하나를 선택해 수신 직원에게 부모 Issue 기반의 독립 검토 Issue를 생성하고, handoff를 `accepted`로 전이한다. 새 Issue는 `review.md` 존재 verifier, 수신 직원의 기본 `filesystem` 도구만 쓰는 low-risk·외부 action 0 실행 계약을 사용한다. 이 대표 결정은 원 Issue의 `executive.meeting.decision` activity와 Markdown comment로 남는다. pending handoff가 없을 때는 직원의 heartbeat 시각만 갱신하며 회의·감사 이벤트를 남기지 않는다. 배포·외부 발송·결제·삭제·권한 확대·예산 또는 scope 확장은 이 경로에서 생성할 수 없으며 사용자 승인 흐름으로 이관해야 한다.
+대표(`heartbeat_mode=executive`)는 일반 구현을 직접 수행하지 않는다. 매 heartbeat에서 아직 후속 업무가 없는 pending handoff 하나를 선택해 수신 직원에게 부모 Issue 기반 후속 업무를 생성하고, handoff를 `accepted`로 전이한다. `consultation`·`review`는 `review.md` 존재 verifier를 가진 독립 검토 업무로, `reuse`는 `index.html`·`game.js`·`implementation.md` 존재 verifier를 모두 가진 실제 구현 업무로 전환한다. 구현 지시는 `review.md`가 있을 때만 이를 반영하고, 항상 프로젝트 기획 문서도 근거로 사용한다. 모든 후속 업무는 수신 직원의 기본 `filesystem` 도구만 쓰는 low-risk·외부 action 0 실행 계약을 사용한다. 이 대표 결정은 원 Issue의 `executive.meeting.decision` activity와 Markdown comment로 남는다. pending handoff가 없을 때는 직원의 heartbeat 시각만 갱신하며 회의·감사 이벤트를 남기지 않는다. 배포·외부 발송·결제·삭제·권한 확대·예산 또는 scope 확장은 이 경로에서 생성할 수 없으며 사용자 승인 흐름으로 이관해야 한다.
 
 ### Codex CLI
 

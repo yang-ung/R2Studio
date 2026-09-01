@@ -21,6 +21,7 @@ const VERIFIER_MAX_SECONDS = 120;
 const LEASE_GRACE_SECONDS = 90;
 const ISSUE_CANCELLATION_POLL_MS = 250;
 const WORKER_TICK_FENCE_SCOPE = "r2studio:worker-tick:v1";
+const MAX_PARALLEL_HEARTBEATS = 4;
 
 export function knowledgePathSegment(value: string): string {
   return value.toLocaleLowerCase("ko-KR").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/(^-|-$)/g, "").slice(0, 64) || "knowledge";
@@ -249,15 +250,30 @@ export class CompanyWorker {
        ORDER BY CASE WHEN a.heartbeat_mode = 'task_assigned' THEN 0 ELSE 1 END, a.last_heartbeat_at NULLS FIRST`,
       [COMPANY_ID]
     );
-    for (const agent of due.rows) {
-      try {
-        await this.heartbeat(agent);
-      } catch (error: unknown) {
-        // 한 직원의 transient failure가 뒤에 대기 중인 독립 직원의 heartbeat까지 멈추게 하지 않는다.
-        console.error("worker heartbeat failed", redactValue({ agentId: agent.id, agentSlug: agent.slug, error }));
-      }
-    }
+    await this.runDueHeartbeats(due.rows);
     return due.rowCount ?? 0;
+  }
+
+  /**
+   * 직원별 Issue·agent lease가 독립적이므로, 한 Codex 실행이 대표나 다른 직원의
+   * heartbeat를 막지 않도록 제한된 수만 병렬 처리한다. 전역 scheduler fence는 tick
+   * 중첩만 막고 이 내부 병렬성은 제한하지 않는다.
+   */
+  private async runDueHeartbeats(agents: readonly AgentRow[]): Promise<void> {
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(MAX_PARALLEL_HEARTBEATS, agents.length) }, async () => {
+      while (true) {
+        const agent = agents[cursor++];
+        if (!agent) return;
+        try {
+          await this.heartbeat(agent);
+        } catch (error: unknown) {
+          // 한 직원의 transient failure가 뒤에 대기 중인 독립 직원의 heartbeat까지 멈추게 하지 않는다.
+          console.error("worker heartbeat failed", redactValue({ agentId: agent.id, agentSlug: agent.slug, error }));
+        }
+      }
+    });
+    await Promise.all(workers);
   }
 
   /**
@@ -390,6 +406,7 @@ export class CompanyWorker {
           : implementationFollowUp
           ? [
               { id: "implementation-report", description: "기획 검토를 반영한 구현 보고서 implementation.md가 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "implementation.md" } },
+              { id: "game-entry", description: "브라우저에서 열 수 있는 게임 진입점 index.html이 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "index.html" } },
               { id: "game-source", description: "게임 구현 소스 game.js가 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "game.js" } }
             ]
           : [{ id: "review-report", description: "협업 요청에 대한 검토 보고서 review.md가 프로젝트 workspace에 존재한다.", verifierKey: "workspace.file.v1", verifierConfig: { artifactPath: "review.md" } }]);
@@ -397,7 +414,7 @@ export class CompanyWorker {
         const followUpDescription = isCritique
           ? `[CEO_HANDOFF:${handoff.handoffId}]\n[CEO_MEETING:${meetingId}]\n[MEETING_PHASE:critique]\n대표 요청: 아래 회의록의 독립 검토를 비판적으로 검토한다. 수용할 점, 반대 근거, 대안, 최종 권고를 critique.md에 Markdown으로 작성한다. 기존 제안을 반복하지 말고 검토 결과의 구체적 주장에 답한다.\n\n## 현재 회의록\n\n${discussionMarkdown}\n\n소스 변경, 배포, 외부 발송, 결제, 삭제, 권한 변경은 하지 않는다.`
           : implementationFollowUp
-          ? `[CEO_HANDOFF:${handoff.handoffId}]\n대표 결정: ${handoff.toAgentName}이 ${handoff.issueIdentifier} ${handoff.issueTitle}의 기획 권고를 실제 게임 구현으로 반영한다.\n요청 내용: ${handoff.message}\nreview.md를 읽고 게임 동작을 개선한 뒤, 변경한 사용자 경험·검증 방법·남은 제한을 implementation.md에 Markdown으로 작성한다. 배포, 외부 발송, 결제, 삭제, 권한 변경은 하지 않는다.`
+          ? `[CEO_HANDOFF:${handoff.handoffId}]\n대표 결정: ${handoff.toAgentName}이 ${handoff.issueIdentifier} ${handoff.issueTitle}의 기획 권고를 실제 게임 구현으로 반영한다.\n요청 내용: ${handoff.message}\n프로젝트 workspace의 기획 문서와 review.md가 존재하면 그 검토 권고를 읽은 뒤, 브라우저에서 직접 열 수 있는 index.html과 연결된 game.js를 구현한다. 변경한 사용자 경험·검증 방법·남은 제한은 implementation.md에 Markdown으로 작성한다. 배포, 외부 발송, 결제, 삭제, 권한 변경은 하지 않는다.`
           : `[CEO_HANDOFF:${handoff.handoffId}]\n[CEO_MEETING:${meetingId}]\n[MEETING_PHASE:review]\n대표 결정: ${handoff.toAgentName}이 ${handoff.issueIdentifier} ${handoff.issueTitle}의 ${handoff.kind} 요청을 독립 검토 업무로 수행한다.\n요청 내용: ${handoff.message}\n결과는 review.md에 근거·판단·후속 권고를 Markdown으로 작성한다. 소스 변경, 배포, 외부 발송, 결제, 삭제, 권한 변경은 하지 않는다.`;
         const created = await client.query<{ id: string; identifier: string; criteriaRevision: number; executionContractRevision: number }>(
           `INSERT INTO issues (company_id, project_id, goal_id, parent_issue_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority, execution_contract_revision)
