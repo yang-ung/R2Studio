@@ -294,6 +294,9 @@ test("Docker create payload와 inspect verifier는 network, privilege, mount dri
 
   const inspect = safeInspect(spec, imageId);
   assert.doesNotThrow(() => assertDockerSandboxInspect(inspect, spec));
+  const nullPortBindings = structuredClone(inspect) as Record<string, unknown>;
+  (nullPortBindings.HostConfig as Record<string, unknown>).PortBindings = null;
+  assert.doesNotThrow(() => assertDockerSandboxInspect(nullPortBindings, spec));
   const networkDrift = structuredClone(inspect) as Record<string, unknown>;
   (networkDrift.HostConfig as Record<string, unknown>).NetworkMode = "bridge";
   assert.throws(() => assertDockerSandboxInspect(networkDrift, spec));

@@ -877,7 +877,9 @@ export function assertDockerSandboxInspect(value: unknown, spec: DockerJobSpec):
   if (
     hostConfig.NetworkMode !== "none"
     || hostConfig.PublishAllPorts !== false
-    || !isEmptyRecord(hostConfig.PortBindings)
+    // Docker Engine은 port를 전혀 선언하지 않은 create payload를 inspect할 때 `{}` 또는
+    // `null`로 직렬화한다. 둘 다 publish 경로가 없다는 같은 안전 상태다.
+    || !isAbsentOrEmptyRecord(hostConfig.PortBindings)
     || hostConfig.ReadonlyRootfs !== true
     || hostConfig.Privileged !== false
     || hostConfig.Init !== true
