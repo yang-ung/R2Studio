@@ -5,7 +5,7 @@
 - Base URL: `/api`
 - 요청·응답: `application/json` (`204 No Content` 제외)
 - 요청 본문 제한: 256 KiB
-- CORS: `Origin` header가 없는 same-origin·non-browser 요청은 유지한다. browser cross-origin 요청은 `R2STUDIO_API_CORS_ALLOWED_ORIGINS`의 exact HTTPS origin만 허용하며, 허용된 preflight는 `GET, POST, PUT, PATCH`와 `Authorization, Content-Type, X-R2-Company-Id, X-Request-Id`만 열고 cookie credential은 허용하지 않는다.
+- CORS: Web의 `/api` same-origin proxy는 browser `Origin` header를 API에 전달하지 않아 내부 proxy 요청이 cross-origin 요청으로 오인되지 않는다. API 직접 browser 요청은 `R2STUDIO_API_CORS_ALLOWED_ORIGINS`의 exact HTTPS origin만 허용하며, 허용된 preflight는 `GET, POST, PUT, PATCH`와 `Authorization, Content-Type, X-R2-Company-Id, X-Request-Id`만 열고 cookie credential은 허용하지 않는다.
 - 요청 제한: `/health`, `/ready`, 성공한 CORS preflight를 제외한 `/api` 요청은 socket peer IP별 고정 window rate limit을 적용한다. `X-Forwarded-For`는 신뢰하지 않으므로 trusted proxy 배포에는 별도 edge limiter가 필요하다.
 - 인증: `GET /health`, `GET /ready`를 제외한 모든 endpoint는 `Authorization: Bearer <opaque-token>`을 요구한다.
 - 회사 범위: token의 활성 membership 하나를 사용한다. 활성 membership이 둘 이상이면 `X-R2-Company-Id: <uuid>`로 하나를 선택해야 한다. 이 header는 하이픈 UUID 표기 하나여야 하며 빈 값, 복수 값, 비 UUID 값은 token DB 조회 전에 거부한다.

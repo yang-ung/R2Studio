@@ -19,7 +19,7 @@
 | 직원 운영 | 구현 | prompt profile revision, project-scoped Wiki, 역할별 Skill, heartbeat 정책, 협업 handoff와 대표 회의/분해 흐름을 제공한다. |
 | Prime continuity | 부분 구현 | verifier PASS 근거에 결속한 learning proposal, Issue 기반 inbox receipt, Goal/run 읽기 모델을 제공한다. proposal의 활성화·rollback은 owner 승인만 가능하며, 메시지는 실행 권한·계약·완료 근거를 바꾸지 못한다. |
 | 프로젝트 납품 | 부분 구현 | 대표가 검증된 Issue를 집계해 Project/Goal을 완료 처리한다. `web_game`은 gameplay QA, `web_app`과 `web_game`은 독립 web UI QA gate를 추가로 요구한다. |
-| 운영 UI | 구현 | Issue 중심 보드·상세 탭·활동·댓글·Wiki·Skill·프로젝트 gate를 React 대시보드에서 제공한다. 2026-09-02에 shadcn 스타일의 공통 UI로 통합했다. |
+| 운영 UI | 구현 | Issue 중심 보드·상세 탭·활동·댓글·Wiki·Skill·프로젝트 gate를 React 대시보드에서 제공한다. 2026-09-02에 shadcn 스타일의 공통 UI로 통합했고, Web `/api` proxy의 Origin 전달을 제거해 same-origin 로그인 경로를 복구했다. |
 
 ## 최근 반영 사항
 
@@ -30,6 +30,7 @@
 - 게임 개발과 웹 UI 품질을 위한 provenance 포함 Skill 카탈로그와 역할별 기본 배정을 추가했다.
 - candidate writer 요청과 receipt 요청을 분리하고 sealed workspace에서만 receipt를 만들도록 경계를 강화했다. 이 경계는 실제 provider 실행 권한이 아니다.
 - 대시보드의 Issue 상세·활동·보드 화면을 정리하고 최근 UI 스타일을 통합했다.
+- 격리된 bootstrap QA stack에서 browser Origin이 Web `/api` proxy를 거쳐 API CORS에 전달되어 로그인 요청이 거부되던 결함을 수정했다. proxy는 Origin을 제거하고, API 직접 browser 요청의 exact HTTPS CORS allowlist는 유지한다.
 - Prime continual harness와 A2A의 안전한 일부를 추가했다. 학습 제안은 PASS evidence와 owner 승인에 결속하고, inbox receipt와 Goal timeline은 상태 전이 권한과 분리한다. persistent REPL·자율 source apply는 범위 밖이다.
 
 ## 검증 기준선
@@ -45,6 +46,7 @@
 | `npm run test:integration` | PASS — 44 pass, skip 0 | 일회성 PostgreSQL 17 컨테이너에서 role bootstrap, fresh initialize, migration `001`~`043`, auth bootstrap, preprovisioned API를 기동해 검증했다. 기존 개발 Compose volume의 관리자 암호 불일치는 별도 환경 설정 문제로 남아 있다. |
 | `npm run test:e2e:runner` | PASS | 고유 Compose stack에서 stage/candidate exact mount, control-profile baseline, sandbox inspect, orphan scope와 cleanup을 검증했다. |
 | `npm run test:e2e:compose-ready` | PASS | 고유 Compose stack에서 API/Web/Worker readiness와 OCI revision 계약을 검증했다. |
+| 격리 Web UI QA | PASS | bootstrap 인증 QA stack에서 1440px·768px·390px 화면을 관찰했다. 모든 viewport의 document 폭은 viewport 폭과 같았고, 로그인 후 대시보드 렌더링 및 console error 0건을 확인했다. |
 
 ## 현재 환경 관찰
 
@@ -55,7 +57,7 @@
 ## 미충족 조건과 다음 행동
 
 1. **개발 Compose 환경 정합성**: 기존 volume의 실제 관리자 DSN을 안전하게 설정하거나 새 개발 volume을 사용한다. 기존 스택 교체는 실행 중 데이터·서비스에 영향을 주므로 운영자 승인 후 수행한다.
-2. **UI 납품 gate 실증 — blocked**: 2026-09-02 브라우저 관찰에서 기본 Web은 `/login`으로 이동했고 비밀번호 입력을 요구했다. 1440px·768px·390px screenshot, overflow·keyboard focus·console evidence를 수집하려면 비밀을 저장하지 않는 authenticated local session 또는 별도 격리 QA stack이 필요하다.
+2. **UI 납품 gate의 독립 reviewer evidence**: 이번 검증은 로컬 bootstrap QA stack의 기능·반응형 smoke evidence다. 실제 Project gate를 통과하려면 구현자와 다른 reviewer가 특정 Project/Issue에 결속한 세 viewport screenshot과 접근성 판정을 남겨야 한다.
 3. **P0-4c 승인 전까지 live writer 금지**: provider, egress, secret reference, immutable non-root image, timeout/revoke/cleanup evidence가 승인·검증되기 전에는 candidate writer capability, provider credential, source apply를 열지 않는다. 상세는 [P0-4c 승인 게이트](P0_4C_APPROVAL_GATE.md)를 따른다.
 
 ## 배포 판단

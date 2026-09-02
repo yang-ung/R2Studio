@@ -3,6 +3,15 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const appPath = new URL("../web/src/app.tsx", import.meta.url);
+const viteConfigPath = new URL("../web/vite.config.ts", import.meta.url);
+
+test("Web same-origin API proxy는 browser Origin을 API CORS 계층으로 전달하지 않는다", async () => {
+  const viteConfig = await readFile(viteConfigPath, "utf8");
+
+  assert.match(viteConfig, /proxy:\s*\{\s*"\/api":\s*\{/s);
+  assert.match(viteConfig, /target:\s*process\.env\.API_PROXY_TARGET/);
+  assert.match(viteConfig, /headers:\s*\{\s*origin:\s*""\s*\}/);
+});
 
 test("웹의 신규 업무 경로는 Issue만 생성하고 legacy Task 생성 호출을 두지 않는다", async () => {
   const app = await readFile(appPath, "utf8");
