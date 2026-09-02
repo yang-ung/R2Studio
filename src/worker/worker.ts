@@ -160,6 +160,7 @@ interface ReviewExecutionClaim {
  */
 export interface TrustedCandidateReceiptProvider {
   resolveBuilderCandidateReceipt(input: TrustedCandidateReceiptRequest): Promise<RunnerCandidateReceipt | null>;
+  preflight?(): Promise<void>;
 }
 
 export interface TrustedCandidateReceiptRequest {
@@ -172,6 +173,7 @@ export interface TrustedCandidateReceiptRequest {
     excludePaths: string[];
   };
   workspace: RunnerWorkspaceReference;
+  instruction: string;
 }
 
 class IssueLeaseLostError extends Error {
@@ -1346,6 +1348,17 @@ export class CompanyWorker {
         nextAction: "candidate workspace만 쓰는 trusted producer/provider를 Worker에 연결하고, Issue/run/계약/workspace/scope binding을 검증한 sealed receipt를 제공한 뒤 todo로 재개하십시오."
       };
     }
+    if (contract.contract.deliveryMode === "candidate_required" && this.trustedCandidateReceiptProvider?.preflight) {
+      try {
+        await this.trustedCandidateReceiptProvider.preflight();
+      } catch (error: unknown) {
+        return {
+          code: "candidate_writer_unavailable",
+          message: `candidate writer가 준비되지 않았습니다: ${redactText(error instanceof Error ? error.message : String(error))}`,
+          nextAction: "승인된 writer manifest와 격리 runner의 candidate_writer capability를 확인한 뒤 Issue를 todo로 재개하십시오."
+        };
+      }
+    }
     const unavailableTools = contract.contract.allowedTools.filter((tool) => !policy.allowedTools.includes(tool));
     if (unavailableTools.length > 0) return { code: "tool_policy_mismatch", message: `실행 계약이 요구한 도구(${unavailableTools.join(", ")})가 담당 Agent 정책에 없습니다.`, nextAction: "Agent 정책을 확장하거나 실행 계약의 allowedTools를 담당 Agent 권한의 부분집합으로 수정하십시오." };
     if (localCodexOauthExperimentalEnabled() && agent.runtimeType === "codex_cli" && contract.contract.deliveryMode !== "evidence_only") {
@@ -1773,7 +1786,8 @@ export class CompanyWorker {
         includePaths: [...input.contract.contract.scope.includePaths],
         excludePaths: [...input.contract.contract.scope.excludePaths]
       },
-      workspace: { ...input.workspace }
+      workspace: { ...input.workspace },
+      instruction: this.candidateWriterInstruction(input.issue, input.contract)
     };
     const rawReceipt = await provider.resolveBuilderCandidateReceipt(request);
     if (rawReceipt === null) return null;
@@ -1798,6 +1812,16 @@ export class CompanyWorker {
       throw new Error("trusted candidate receipt의 canonical scope hash가 현재 execution contract와 일치하지 않습니다.");
     }
     return receipt;
+  }
+
+  private candidateWriterInstruction(issue: IssueRow, contract: StoredExecutionContract): string {
+    return [
+      `Issue: ${issue.title}`,
+      `목표: ${issue.description}`,
+      `수정 허용 범위: ${contract.contract.scope.includePaths.join(", ")}`,
+      `제외 범위: ${contract.contract.scope.excludePaths.join(", ") || "없음"}`,
+      "현재 candidate workspace 안에서만 최소 변경을 수행하고, source apply·Git push·배포·외부 발송은 하지 마십시오."
+    ].join("\n");
   }
 
   private workspacePolicyBlocker(error: unknown): CheckoutBlocker {
