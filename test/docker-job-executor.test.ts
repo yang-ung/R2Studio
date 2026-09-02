@@ -183,6 +183,8 @@ test("Docker supervisor failure는 PASS로 승격되지 않고 invalid generatio
     });
     assert.equal(failure.outcome, "error");
     assert.equal(failure.exitCode, null);
+    assert.match(failure.outputExcerpt, /Docker Engine supervisor internal error/u);
+    assert.doesNotMatch(failure.outputExcerpt, /daemon unavailable/u);
     assert.equal(sandbox.jobs.length, 1);
 
     await assert.rejects(
