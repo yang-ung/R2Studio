@@ -369,7 +369,7 @@ async function copyCandidateProject(destination: string, kind: CandidateKind): P
       "  await new Promise<void>((resolveHold) => setTimeout(resolveHold, 4_000));",
       "});",
       ""
-    ].join("\n"), { encoding: "utf8", mode: 0o600 });
+    ].join("\n"), { encoding: "utf8", mode: 0o644 });
     return;
   }
   await writeFile(join(destination, "src", "runner-compose-e2e-negative.ts"), [
@@ -377,7 +377,7 @@ async function copyCandidateProject(destination: string, kind: CandidateKind): P
     "const mustBeString: string = 42;",
     "void mustBeString;",
     ""
-  ].join("\n"), { encoding: "utf8", mode: 0o600 });
+  ].join("\n"), { encoding: "utf8", mode: 0o644 });
 }
 
 async function startStack(stack: E2eStack): Promise<void> {
