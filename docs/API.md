@@ -466,3 +466,8 @@ Wiki의 `scope`는 `company | department | agent | project`, `authority`는 `pol
 ## 호환성과 변경 정책
 
 현재 API는 version prefix가 없는 `v0`이다. 호환성을 깨는 변경 전에는 `/api/v1` 도입, OpenAPI 생성, 오류 코드 표준화가 선행되어야 한다. DB column이나 내부 enum을 API 계약으로 암묵적으로 노출하지 않는다.
+# Prime continuity API
+
+- `GET /api/goals/:id/timeline`: Goal의 Issue, 최신 checkpoint, run, 현재 계약 예산 사용량을 읽기 전용으로 반환한다.
+- `GET|POST /api/learning-proposals`, `POST /api/learning-proposals/:id/:decision`: PASS verifier와 execution-contract revision/digest에 결속된 학습 후보를 조회·제안·approve/reject/rollback한다. approve는 target별 Wiki/prompt profile/Skill/subagent spec revision을 적용하며, Runtime은 이 endpoint를 호출할 수 없다.
+- `PATCH /api/agent-inbox/:handoffId`: `queued → delivered → acknowledged → acted`의 순방향 CAS 상태만 바꾼다. 다른 회사의 receipt는 404이며 collaboration handoff나 Issue 상태를 직접 바꾸지 않는다.

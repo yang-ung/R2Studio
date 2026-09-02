@@ -32,6 +32,59 @@ test("운영 화면은 업무 맥락을 탭으로 분리하고 기본 화면을 
   assert.match(app, /activeView === "operations"/);
 });
 
+test("검증 기반 개선 제안은 지식 화면에서 승인 전 비활성 상태로 표시한다", async () => {
+  const app = await readFile(appPath, "utf8");
+  const server = await readFile(new URL("../src/server/app.ts", import.meta.url), "utf8");
+
+  assert.match(app, /get<LearningProposal\[]>\("\/api\/learning-proposals"/);
+  assert.match(app, /검증 기반 개선 제안/);
+  assert.match(app, /승인 전에는 실행 규칙에 적용되지 않습니다/);
+  assert.match(app, /decideLearning\(proposal\.id, "approve", refresh\)/);
+  assert.match(server, /학습 제안은 같은 Issue·계약의 PASS verification run에만 결속할 수 있습니다/);
+  assert.match(server, /app\.post\("\/api\/learning-proposals\/:id\/:decision"/);
+  assert.match(server, /applyLearningProposal/);
+  assert.match(server, /rollbackLearningProposal/);
+  assert.match(server, /현재 PASS verifier evidence와 계약 결속이 유지되지 않아/);
+  assert.match(server, /outcome !== "passed"/);
+});
+
+test("Prime식 지속 개선은 Runtime 후보·Worker 증거 결속·승인 적용을 모두 거친다", async () => {
+  const worker = await readFile(new URL("../src/worker/worker.ts", import.meta.url), "utf8");
+  const runtime = await readFile(new URL("../src/worker/runtime.ts", import.meta.url), "utf8");
+  const migration = await readFile(new URL("../db/migrations/043_prime_continuity_adoption.sql", import.meta.url), "utf8");
+
+  assert.match(runtime, /learningCandidates/);
+  assert.match(runtime, /targetKind: z\.literal\("subagent_spec"\)/);
+  assert.match(worker, /persistLearningCandidates/);
+  assert.match(worker, /verificationRunId/);
+  assert.match(worker, /agent_subagent_specs/);
+  assert.match(migration, /CREATE TABLE learning_proposals/);
+  assert.match(migration, /CREATE TABLE agent_subagent_specs/);
+  assert.match(migration, /execution_contract_sha256/);
+  assert.match(migration, /GRANT SELECT, INSERT ON public\.learning_proposals TO r2studio_worker/);
+  assert.match(migration, /r2studio_worker_insert_learning_proposals/);
+});
+
+test("Inbox receipt는 순방향 CAS 상태 전이만 허용하고 acted 메시지를 Worker prompt에서 제외한다", async () => {
+  const server = await readFile(new URL("../src/server/app.ts", import.meta.url), "utf8");
+  const worker = await readFile(new URL("../src/worker/worker.ts", import.meta.url), "utf8");
+
+  assert.match(server, /\$1 = 'delivered' AND status = 'queued'/);
+  assert.match(server, /\$1 = 'acknowledged' AND status = 'delivered'/);
+  assert.match(server, /\$1 = 'acted' AND status = 'acknowledged'/);
+  assert.match(worker, /receipt\.status IN \('queued', 'delivered', 'acknowledged'\)/);
+});
+
+test("Goal timeline은 lease·다음 wake·review evidence·run 분류를 읽기 전용으로 투영한다", async () => {
+  const server = await readFile(new URL("../src/server/app.ts", import.meta.url), "utf8");
+  assert.match(server, /\/api\/goals\/:id\/timeline/);
+  assert.match(server, /leaseExpiresAt/);
+  assert.match(server, /nextEligibleWakeAt/);
+  assert.match(server, /reviewSourceVerificationRunId/);
+  assert.match(server, /errorClass/);
+  assert.match(server, /executionContractRevision/);
+});
+
 test("프로젝트 화면은 실제 Issue 실행 근거와 게임 플레이 QA 게이트를 분리해 표시한다", async () => {
   const app = await readFile(appPath, "utf8");
   const server = await readFile(new URL("../src/server/app.ts", import.meta.url), "utf8");

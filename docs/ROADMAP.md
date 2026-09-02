@@ -146,6 +146,11 @@ Legacy Task의 Approval 데이터 모델은 있으나 Issue Approval과 실제 a
 
 ## P1 — 정확성과 검증 가능성
 
+### Prime continuity adoption — 구현 중
+
+- 현재 slice는 Runtime 자동 후보를 Worker의 PASS verifier·execution-contract digest에 결속하고, owner approval로 Wiki/prompt profile/Skill/subagent spec을 실제 적용·rollback한다. `043`은 이 흐름의 schema/RBAC와 Inbox receipt·Goal timeline 기반도 설치한다.
+- 다음 slice는 이 학습 target들의 효과 측정과 Inbox/Goal 기능의 독립 acceptance loop다.
+
 ### Verifier registry — 부분 구현
 
 - Issue criterion ID와 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`의 source-controlled verifier를 연결했다.

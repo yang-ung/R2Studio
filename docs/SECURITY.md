@@ -49,7 +49,7 @@ endpoint role 판정은 application-level 인증/인가다. 다만 API role은 `
 
 - Project/Agent workspace는 raw absolute path가 아니라 `{ rootKey, relativePath }`다. `R2STUDIO_WORKSPACE_ROOTS_JSON`은 key→절대 root JSON map만 받는다.
 - Worker는 logical reference의 절대 경로, `..`, 역슬래시, 빈/`.` segment를 형식 단계에서 거부한다. 허용 root의 실제 directory·`realpath` containment·symlink escape는 source를 가진 trusted runner만 검사한다. Agent 기본 workspace는 `agents/<slug>/workspace`다.
-- legacy `workspace_path`만 가진 Runtime은 실행하지 않고 checkout을 `blocked`로 남긴다. owner는 Agent policy에서 logical reference 또는 기본 workspace로 전환할 수 있다.
+- legacy `workspace_path`만 가진 Runtime은 실행하지 않고 checkout을 `blocked`로 남긴다. owner는 Agent policy에서 logical reference 또는 기본 workspace로 전환할 수 있다. 현재 Compose 기본값은 로컬 Codex OAuth Runtime에 `workspace-write`를 켜므로 Agent가 배정된 Issue의 논리 workspace 안에서 파일 변경·테스트·Git 작업을 수행할 수 있다. logical workspace 밖 접근과 외부 발송·배포·결제·권한 변경은 이 권한에 포함되지 않는다.
 - `codex_cli`, `npm.*.v1`, `workspace.file.v1` verifier는 Worker가 직접 process로 실행하지 않는다. `R2STUDIO_RUNNER_URL`과 token, 인증된 `/v1/health`의 `ready=true`, 필요한 capability, registry digest가 없으면 Builder·Reviewer·Legacy Task는 heartbeat run·lease·비용 예약 전에 `isolated_runner_unavailable`으로 차단되며 local fallback은 없다. 등록 criterion은 한 번의 `verification_batch`로만 보내며 request에는 UUID request ID, criterion contract digest, logical workspace, criterion ID/key/definition digest와 file의 안전한 `artifactPath`만 포함한다. raw path, source fingerprint, command/argv/env/timeout은 Worker payload에 없다.
 - HTTP Runtime은 `R2STUDIO_HTTP_RUNTIME_ORIGINS`의 canonical exact HTTPS origin만 호출한다. userinfo, fragment, 모든 IP literal, loopback host, allowlist 밖 origin과 redirect를 거부한다.
 

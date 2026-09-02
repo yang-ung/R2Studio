@@ -17,6 +17,7 @@ test("최종 프롬프트는 역할 템플릿과 직원별 지침을 분리하�
     checkpoint: undefined,
     wiki: [],
     skills: [],
+    subagentSpecs: [{ slug: "evidence-review", title: "근거 검토 분업", version: 2, invocationWhen: "검증 근거가 서로 충돌할 때", instructionsMarkdown: "독립적으로 근거를 대조하고, 결론과 불확실성을 분리한다." }],
     handoffs: [{ fromAgentName: "Ada", issueIdentifier: "R2-42", issueTitle: "접근성 개선", kind: "review", message: "구현안을 검토하세요.", workProductTitles: ["접근성 점검 보고서"] }]
   });
   assert.match(prompt, /적용 역할 템플릿: builder-v1/);
@@ -24,5 +25,7 @@ test("최종 프롬프트는 역할 템플릿과 직원별 지침을 분리하�
   assert.match(prompt, /UI 변경은 화면 캡처를 남긴다/);
   assert.match(prompt, /# 수신 협업 요청/);
   assert.match(prompt, /접근성 점검 보고서/);
+  assert.match(prompt, /# 승인된 subagent 실행 지침/);
+  assert.match(prompt, /근거 검토 분업 \(evidence-review v2\)/);
   assert.equal(effectivePromptSha256(prompt), effectivePromptSha256(prompt));
 });

@@ -208,3 +208,6 @@ command와 workspace file verifier는 같은 client의 단일 `verification_batc
 - benchmark suite 부재
 
 구현 우선순위와 완료 정의는 [로드맵](ROADMAP.md)에 있다.
+# Prime continuity adoption
+
+Prime의 continual harness와 A2A는 Worker 실행 권한과 분리된다. `learning_proposals`는 Builder verifier PASS 뒤에만 만들 수 있고 승인 전에는 prompt profile, Skill, subagent spec을 활성화하지 않는다. collaboration handoff는 기존 Issue 중심 책임 모델을 유지하며 `agent_inbox_receipts`가 전달·수신 상태만 추적한다. Goal timeline은 lease·checkpoint·run을 읽기 전용으로 투영한다. 상세 계약은 [PRIME_CONTINUITY_ADOPTION.md](PRIME_CONTINUITY_ADOPTION.md)에 있다.

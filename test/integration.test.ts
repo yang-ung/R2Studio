@@ -513,6 +513,44 @@ test("owner는 직원 프롬프트 프로필을 draft·승인·활성화하고 �
   assert.equal(builder?.activePromptProfileDigest, created.contentSha256);
 });
 
+test("Inbox는 회사 내 handoff를 순방향 CAS로만 전이하고 교차 tenant를 숨긴다", { skip: integrationSkip }, async () => {
+  const issue = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Inbox CAS Issue", description: "협업 메시지의 수신 상태를 중복 없이 전이합니다.", acceptanceCriteria: [workspaceCriterion()], priority: 3 });
+  try {
+    const handoff = await request<{ id: string }>("/api/collaboration-handoffs", "POST", { issueId: issue.id, fromAgentId: builderAgentId, toAgentId: reviewerAgentId, kind: "review", message: "검증 근거를 독립적으로 검토하세요." });
+    const delivered = await request<{ status: string; statusVersion: number }>(`/api/agent-inbox/${handoff.id}`, "PATCH", { status: "delivered", expectedStatusVersion: 1 });
+    assert.deepEqual(delivered, { status: "delivered", statusVersion: 2 });
+    const duplicated = await fetch(`${apiBase}/api/agent-inbox/${handoff.id}`, { method: "PATCH", headers: authenticatedHeaders(), body: JSON.stringify({ status: "delivered", expectedStatusVersion: 1 }) });
+    assert.equal(duplicated.status, 409);
+    const skipped = await fetch(`${apiBase}/api/agent-inbox/${handoff.id}`, { method: "PATCH", headers: authenticatedHeaders(), body: JSON.stringify({ status: "acted", expectedStatusVersion: 2 }) });
+    assert.equal(skipped.status, 409);
+    const acknowledged = await request<{ status: string; statusVersion: number }>(`/api/agent-inbox/${handoff.id}`, "PATCH", { status: "acknowledged", expectedStatusVersion: 2 });
+    assert.deepEqual(acknowledged, { status: "acknowledged", statusVersion: 3 });
+    const acted = await request<{ status: string; statusVersion: number }>(`/api/agent-inbox/${handoff.id}`, "PATCH", { status: "acted", expectedStatusVersion: 3 });
+    assert.deepEqual(acted, { status: "acted", statusVersion: 4 });
+    const foreign = await fetch(`${apiBase}/api/agent-inbox/${handoff.id}`, { method: "PATCH", headers: authenticatedHeaders(currentAuthenticationFixtures().otherOwner), body: JSON.stringify({ status: "cancelled", expectedStatusVersion: 4 }) });
+    assert.equal(foreign.status, 404);
+  } finally {
+    const pool = new pg.Pool({ connectionString: databaseUrl });
+    try { await pool.query("DELETE FROM issues WHERE id = $1", [issue.id]); } finally { await pool.end(); }
+  }
+});
+
+test("Goal timeline은 빈 Goal과 연결 Issue의 wake·lease·run·budget을 읽기 전용으로 반환한다", { skip: integrationSkip }, async () => {
+  const goal = await request<{ id: string }>("/api/goals", "POST", { title: "Timeline Goal", description: "Goal 실행 관찰성 읽기 모델을 검증합니다.", acceptanceCriteria: ["상태를 변경하지 않고 실행 정보를 반환한다."], ownerAgentId: builderAgentId, parentGoalId: null, targetAt: null });
+  let issueId: string | undefined;
+  try {
+    const empty = await request<{ issues: unknown[]; runs: unknown[]; budgets: unknown[] }>(`/api/goals/${goal.id}/timeline`, "GET");
+    assert.deepEqual(empty.issues, []); assert.deepEqual(empty.runs, []); assert.deepEqual(empty.budgets, []);
+    const issue = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: goal.id, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Timeline Issue", description: "lease와 다음 wake를 읽기 모델에서 표시합니다.", acceptanceCriteria: [workspaceCriterion()], priority: 2 });
+    issueId = issue.id;
+    const timeline = await request<{ issues: Array<{ id: string; status: string; nextEligibleWakeAt: string; leaseExpiresAt: string | null; reviewSourceVerificationRunId: string | null }>; budgets: Array<{ issueId: string; reservedCents: number; runCount: number }> }>(`/api/goals/${goal.id}/timeline`, "GET");
+    assert.equal(timeline.issues[0]?.id, issue.id); assert.equal(timeline.issues[0]?.status, "todo"); assert.ok(timeline.issues[0]?.nextEligibleWakeAt); assert.equal(timeline.issues[0]?.leaseExpiresAt, null); assert.equal(timeline.issues[0]?.reviewSourceVerificationRunId, null); assert.equal(timeline.budgets[0]?.issueId, issue.id); assert.equal(timeline.budgets[0]?.reservedCents, 0); assert.equal(timeline.budgets[0]?.runCount, 0);
+  } finally {
+    const pool = new pg.Pool({ connectionString: databaseUrl });
+    try { if (issueId) await pool.query("DELETE FROM issues WHERE id = $1", [issueId]); await pool.query("DELETE FROM goals WHERE id = $1", [goal.id]); } finally { await pool.end(); }
+  }
+});
+
 test("다른 회사 owner는 현재 회사 resource를 404로 관찰한다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   let goalId: string | undefined;
@@ -1522,6 +1560,7 @@ test("owner API는 legacy Agent를 logical workspace로 전환해 Worker 실행�
 
     const beforeProfiles = await request<Array<{ id: string; workspaceConfigured: boolean }>>("/api/agents/execution-profiles", "GET");
     assert.equal(beforeProfiles.find((profile) => profile.id === builderAgentId)?.workspaceConfigured, false);
+    await pool.query("UPDATE agents SET heartbeat_mode = 'executive' WHERE id = $1", [reviewerAgentId]);
 
     const updated = await request<{ workspaceRootKey: string | null; workspaceRelativePath: string | null }>(`/api/agents/${builderAgentId}/policy`, "PATCH", {
       runtimeType: builder.runtimeType,
@@ -2970,6 +3009,114 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
     await restoreAgents(pool, priorAgents);
     await rm(workspace, { recursive: true, force: true });
     await rm(reviewerWorkspace, { recursive: true, force: true });
+    await pool.end();
+  }
+});
+
+test("Continual Harness는 PASS evidence 후보만 승인 적용하고 rollback한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const workspaceRoot = join(process.cwd(), "runtime", "agents");
+  await mkdir(workspaceRoot, { recursive: true });
+  const workspace = await mkdtemp(join(workspaceRoot, "r2studio-learning-proposal-"));
+  const issueIds: string[] = [];
+  const wikiIds: string[] = [];
+  const priorAgents = await snapshotAgents(pool);
+  const runner = integrationRunner();
+
+  class LearningRuntime implements LlmRuntime {
+    public async run(): Promise<RuntimeResult> {
+      return {
+        summary: "PASS evidence에 근거한 재사용 규칙 후보를 만들었습니다.",
+        taskPatch: { status: "in_review", nextAction: "검증 근거를 검토합니다." },
+        checkpoint: { artifacts: ["report.md"], verification: ["workspace.file.v1 PASS"], blockers: [], nextAction: "검증 근거를 검토합니다." },
+        learningCandidates: [{
+          targetKind: "memory",
+          scope: "company",
+          title: "보고서 artifact 검증 순서",
+          rationale: "동일한 artifact 누락 실패를 예방하려면 저장 전 verifier 결과를 확인해야 합니다.",
+          expectedOutcome: "후속 Issue에서 artifact 누락으로 인한 재실행을 줄입니다.",
+          payload: { claim: "보고서 artifact는 verifier PASS 뒤에만 완료 근거로 사용한다.", evidence: "workspace.file.v1이 report.md를 PASS로 기록했다.", reuseWhen: "파일 산출물을 완료 근거로 제출할 때", confidence: 0.95, visibility: "shared" }
+        }]
+      };
+    }
+  }
+
+  try {
+    await writeFile(join(workspace, "report.md"), "learning proposal evidence", "utf8");
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, basename(workspace), JSON.stringify(["filesystem", "git", "test"])]);
+    const issue = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Continual Harness evidence", description: "검증을 통과한 재사용 규칙만 학습 후보로 제안합니다.", acceptanceCriteria: [workspaceCriterion("report", "report.md")], executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 4, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 2, maxExternalActions: 0 } }), priority: 1 });
+    issueIds.push(issue.id);
+    assert.equal(await workerWithTestRunner(pool, new LearningRuntime(), runner).tick(), 1);
+
+    const proposals = await request<Array<{ id: string; issueId: string; verificationRunId: string; targetKind: string; status: string }>>("/api/learning-proposals", "GET");
+    const proposal = proposals.find((item) => item.issueId === issue.id);
+    assert.ok(proposal);
+    assert.equal(proposal.targetKind, "memory");
+    assert.equal(proposal.status, "pending_review");
+    assert.match(proposal.verificationRunId, /^[0-9a-f-]{36}$/);
+
+    const approved = await request<{ status: string; appliedTargetId: string; appliedRevision: number }>(`/api/learning-proposals/${proposal.id}/approve`, "POST", { decisionNote: "PASS evidence와 현재 execution contract 결속을 확인했다." });
+    assert.equal(approved.status, "approved");
+    assert.match(approved.appliedTargetId, /^[0-9a-f-]{36}$/);
+    assert.equal(approved.appliedRevision, 1);
+    wikiIds.push(approved.appliedTargetId);
+    const approvedWiki = await pool.query<{ authority: string; source: string; status: string }>("SELECT authority, source, status::text AS status FROM wiki_pages WHERE id = $1", [approved.appliedTargetId]);
+    assert.deepEqual(approvedWiki.rows[0], { authority: "learned", source: "approved_agent", status: "approved" });
+
+    const rolledBack = await request<{ status: string; appliedTargetId: string }>(`/api/learning-proposals/${proposal.id}/rollback`, "POST", { decisionNote: "후속 검토에서 해당 규칙의 적용을 중단한다." });
+    assert.equal(rolledBack.status, "rolled_back");
+    const rolledBackWiki = await pool.query<{ status: string }>("SELECT status::text AS status FROM wiki_pages WHERE id = $1", [approved.appliedTargetId]);
+    assert.equal(rolledBackWiki.rows[0]?.status, "rejected");
+
+    const failedIssue = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Continual Harness 실패 evidence", description: "실패한 verifier 결과에서는 학습 후보를 저장하면 안 됩니다.", acceptanceCriteria: [workspaceCriterion("missing", "missing.md")], executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 4, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 2, maxExternalActions: 0 } }), priority: 1 });
+    issueIds.push(failedIssue.id);
+    await pool.query("UPDATE agents SET last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
+    assert.equal(await workerWithTestRunner(pool, new LearningRuntime(), runner).tick(), 1);
+    const failedProposals = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM learning_proposals WHERE company_id = $1 AND issue_id = $2", [COMPANY_ID, failedIssue.id]);
+    assert.equal(failedProposals.rows[0]?.count, 0);
+  } finally {
+    if (wikiIds.length) await pool.query("DELETE FROM wiki_pages WHERE id = ANY($1::uuid[])", [wikiIds]);
+    if (issueIds.length) await pool.query("DELETE FROM issues WHERE id = ANY($1::uuid[])", [issueIds]);
+    await restoreAgents(pool, priorAgents);
+    await rm(workspace, { recursive: true, force: true });
+    await pool.end();
+  }
+});
+
+test("Worker는 수신 handoff를 prompt에 전달한 뒤 queued receipt를 한 번만 delivered로 바꾼다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const workspaceRoot = join(process.cwd(), "runtime", "agents");
+  await mkdir(workspaceRoot, { recursive: true });
+  const workspace = await mkdtemp(join(workspaceRoot, "r2studio-inbox-delivery-"));
+  const priorAgents = await snapshotAgents(pool);
+  let issueId: string | undefined;
+  try {
+    await writeFile(join(workspace, "report.md"), "inbox delivery evidence", "utf8");
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await pool.query("UPDATE agents SET status = 'active', last_heartbeat_at = NULL, workspace_path = NULL, workspace_root_key = 'agents', workspace_relative_path = $2, allowed_tools = $3 WHERE id = $1", [builderAgentId, basename(workspace), JSON.stringify(["filesystem", "git", "test"])]);
+    const issue = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: "Inbox delivery Issue", description: "Worker가 수신 handoff를 prompt에 넣은 시점에만 delivery를 기록합니다.", acceptanceCriteria: [workspaceCriterion("report", "report.md")], executionContract: executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 4, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures: 2, maxExternalActions: 0 } }), priority: 1 });
+    issueId = issue.id;
+    const handoff = await request<{ id: string }>("/api/collaboration-handoffs", "POST", { issueId: issue.id, fromAgentId: reviewerAgentId, toAgentId: builderAgentId, kind: "consultation", message: "검증 근거가 Issue 수락 기준을 충족하는지 확인하세요." });
+    class InboxRuntime implements LlmRuntime {
+      public prompt = "";
+      public async run(input: RuntimeInvocation): Promise<RuntimeResult> {
+        this.prompt = input.prompt;
+        return { summary: "Inbox를 포함해 검증했습니다.", taskPatch: { status: "in_review", nextAction: "검증 결과를 검토합니다." }, checkpoint: { artifacts: ["report.md"], verification: ["workspace.file.v1 PASS"], blockers: [], nextAction: "검증 결과를 검토합니다." } };
+      }
+    }
+    const runtime = new InboxRuntime();
+    assert.equal(await workerWithTestRunner(pool, runtime, integrationRunner()).tick(), 1);
+    assert.match(runtime.prompt, /# 수신 협업 요청/);
+    assert.match(runtime.prompt, /검증 근거가 Issue 수락 기준을 충족하는지 확인하세요/);
+    const delivered = await pool.query<{ status: string; statusVersion: number; deliveredAt: Date | null }>("SELECT status, status_version AS \"statusVersion\", delivered_at AS \"deliveredAt\" FROM agent_inbox_receipts WHERE handoff_id = $1", [handoff.id]);
+    assert.equal(delivered.rows[0]?.status, "delivered");
+    assert.equal(delivered.rows[0]?.statusVersion, 2);
+    assert.ok(delivered.rows[0]?.deliveredAt);
+  } finally {
+    if (issueId) await pool.query("DELETE FROM issues WHERE id = $1", [issueId]);
+    await restoreAgents(pool, priorAgents);
+    await rm(workspace, { recursive: true, force: true });
     await pool.end();
   }
 });

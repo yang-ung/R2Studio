@@ -950,6 +950,18 @@ export class CompanyWorker {
         }
         await this.persistIssueCollaborationRequests(client, agent, issue.id, [...(result.collaborationRequests ?? []), ...contract.contract.collaborationPlan]);
         await this.persistMemoryCandidates(client, agent.id, null, issue.projectId, issue.project_slug, result.memoryCandidates);
+        if (evidenceComplete && verificationRunId) {
+          await this.persistLearningCandidates(client, {
+            agentId: agent.id,
+            issueId: issue.id,
+            projectId: issue.projectId,
+            heartbeatRunId: runId,
+            verificationRunId,
+            executionContractRevision: contract.revision,
+            executionContractDigest: contract.digest,
+            candidates: result.learningCandidates
+          });
+        }
         await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
         await client.query("UPDATE heartbeat_runs SET status = $1, summary = $2, error_message = $3, error_class = $4, error_fingerprint = $5, finished_at = now() WHERE id = $6", [verifierRejectedCompletion ? "failed" : "succeeded", result.summary, failure?.message ?? null, failure?.errorClass ?? null, failure?.errorFingerprint ?? null, runId]);
         await this.releaseIssueLease(client, issue.id, runId);
@@ -1580,17 +1592,21 @@ export class CompanyWorker {
   }
 
   private async loadRuntimeContext(agent: AgentRow, executionAgent: AgentRow, work: TaskRow, checkpointKind: "task" | "issue", checkpointId: string): Promise<{ runtime: LlmRuntime; prompt: string; wiki: WikiContext[]; skills: unknown[] }> {
-    const [company, wiki, checkpoint, skills, collaborators, handoffs, project] = await Promise.all([
+    const [company, wiki, checkpoint, skills, subagentSpecs, collaborators, handoffs, project] = await Promise.all([
       this.pool.query<{ mission: string }>("SELECT mission FROM companies WHERE id = $1", [COMPANY_ID]),
       this.pool.query<WikiContext>("SELECT path, title, body_markdown AS \"bodyMarkdown\", scope, scope_ref AS \"scopeRef\", tags, authority, expires_at AS \"expiresAt\", updated_at AS \"updatedAt\" FROM wiki_pages WHERE company_id = $1 AND status = 'approved'", [COMPANY_ID]),
       this.pool.query<CheckpointContext>(checkpointKind === "issue" ? "SELECT summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM issue_checkpoints WHERE issue_id = $1 ORDER BY created_at DESC LIMIT 1" : "SELECT summary, artifacts, verification, blockers, next_action AS \"nextAction\", created_at AS \"createdAt\" FROM task_checkpoints WHERE task_id = $1 ORDER BY created_at DESC LIMIT 1", [checkpointId]),
       this.pool.query<SkillContext>("SELECT s.slug, s.title, s.description, s.content_markdown AS \"contentMarkdown\", s.objective, s.acceptance_criteria AS \"acceptanceCriteria\", s.verification_plan AS \"verificationPlan\", s.origin_name AS \"originName\", s.origin_revision AS \"originRevision\" FROM skills s JOIN agent_skill_assignments asa ON asa.skill_id = s.id WHERE asa.agent_id = $1 AND asa.enabled = true AND s.status = 'approved' ORDER BY asa.required DESC, s.updated_at DESC", [agent.id]),
+      this.pool.query<{ slug: string; title: string; instructionsMarkdown: string; invocationWhen: string; version: number }>("SELECT slug, title, instructions_markdown AS \"instructionsMarkdown\", invocation_when AS \"invocationWhen\", version FROM agent_subagent_specs WHERE company_id = $1 AND agent_id = $2 AND status = 'active' ORDER BY slug", [COMPANY_ID, agent.id]),
       this.pool.query<CollaboratorContext>("SELECT slug, name, role FROM agents WHERE company_id = $1 AND id <> $2 AND status = 'active' ORDER BY role, name LIMIT 20", [COMPANY_ID, agent.id]),
-      this.pool.query<{ fromAgentName: string; issueIdentifier: string; issueTitle: string; kind: string; message: string; workProductTitles: string[] }>("SELECT source.name AS \"fromAgentName\", issue.identifier AS \"issueIdentifier\", issue.title AS \"issueTitle\", handoff.kind, handoff.message, COALESCE(array_agg(DISTINCT product.title) FILTER (WHERE product.id IS NOT NULL), '{}') AS \"workProductTitles\" FROM agent_collaboration_handoffs handoff JOIN agents source ON source.id = handoff.from_agent_id JOIN issues issue ON issue.id = handoff.issue_id LEFT JOIN work_products product ON product.issue_id = issue.id WHERE handoff.company_id = $1 AND handoff.to_agent_id = $2 AND handoff.status IN ('pending', 'accepted') GROUP BY handoff.id, source.name, issue.identifier, issue.title ORDER BY handoff.created_at ASC LIMIT 12", [COMPANY_ID, agent.id]),
+      this.pool.query<{ fromAgentName: string; issueIdentifier: string; issueTitle: string; kind: string; message: string; workProductTitles: string[] }>("SELECT source.name AS \"fromAgentName\", issue.identifier AS \"issueIdentifier\", issue.title AS \"issueTitle\", handoff.kind, handoff.message, COALESCE(array_agg(DISTINCT product.title) FILTER (WHERE product.id IS NOT NULL), '{}') AS \"workProductTitles\" FROM agent_collaboration_handoffs handoff JOIN agent_inbox_receipts receipt ON receipt.handoff_id = handoff.id AND receipt.company_id = handoff.company_id JOIN agents source ON source.id = handoff.from_agent_id JOIN issues issue ON issue.id = handoff.issue_id LEFT JOIN work_products product ON product.issue_id = issue.id WHERE handoff.company_id = $1 AND handoff.to_agent_id = $2 AND handoff.status IN ('pending', 'accepted') AND receipt.status IN ('queued', 'delivered', 'acknowledged') GROUP BY handoff.id, source.name, issue.identifier, issue.title ORDER BY handoff.created_at ASC LIMIT 12", [COMPANY_ID, agent.id]),
       this.pool.query<{ engineProfile: string }>("SELECT game_engine_profile AS \"engineProfile\" FROM projects WHERE company_id = $1 AND slug = $2", [COMPANY_ID, work.project_slug])
     ]);
+    // 메시지를 prompt에 넣은 시점만 delivered로 기록한다. Runtime 성공이나 Issue 완료는
+    // 별도 acted evidence가 있어야 하므로 여기서 receipt를 완료 처리하지 않는다.
+    await this.pool.query("UPDATE agent_inbox_receipts SET status = 'delivered', status_version = status_version + 1, delivered_at = now() WHERE company_id = $1 AND recipient_agent_id = $2 AND status = 'queued'", [COMPANY_ID, agent.id]);
     const selectedWiki = selectWiki(wiki.rows, { departmentSlug: agent.department_slug, agentSlug: agent.slug, projectSlug: work.project_slug, taskText: [work.title, work.objective, work.next_action].join(" ") });
-    const prompt = redactText(compilePrompt({ companyMission: company.rows[0]?.mission ?? "", agent: { name: agent.name, role: agent.role, roleTemplateName: agent.roleTemplateName, roleTemplateMarkdown: agent.roleTemplateMarkdown, agentOverlayMarkdown: agent.agentOverlayMarkdown, departmentPolicy: agent.department_policy, allowedActions: agent.allowed_actions, allowedTools: executionAgent.allowedTools }, task: { title: work.title, objective: work.objective, nextAction: work.next_action, status: work.status, engineProfile: project.rows[0]?.engineProfile ?? "해당 없음" }, checkpoint: checkpoint.rows[0], wiki: selectedWiki, skills: skills.rows, collaborators: collaborators.rows, handoffs: handoffs.rows }));
+    const prompt = redactText(compilePrompt({ companyMission: company.rows[0]?.mission ?? "", agent: { name: agent.name, role: agent.role, roleTemplateName: agent.roleTemplateName, roleTemplateMarkdown: agent.roleTemplateMarkdown, agentOverlayMarkdown: agent.agentOverlayMarkdown, departmentPolicy: agent.department_policy, allowedActions: agent.allowed_actions, allowedTools: executionAgent.allowedTools }, task: { title: work.title, objective: work.objective, nextAction: work.next_action, status: work.status, engineProfile: project.rows[0]?.engineProfile ?? "해당 없음" }, checkpoint: checkpoint.rows[0], wiki: selectedWiki, skills: skills.rows, subagentSpecs: subagentSpecs.rows, collaborators: collaborators.rows, handoffs: handoffs.rows }));
     return { runtime: this.fallbackRuntime ?? selectRuntime(executionAgent, this.runnerClient), prompt, wiki: selectedWiki, skills: skills.rows };
   }
 
@@ -1619,6 +1635,7 @@ export class CompanyWorker {
         [COMPANY_ID, issueId, agent.id, recipientId, request.kind, request.message]
       );
       if (created.rows[0]) {
+        await client.query("INSERT INTO agent_inbox_receipts (company_id, handoff_id, recipient_agent_id) VALUES ($1, $2, $3)", [COMPANY_ID, created.rows[0].id, recipientId]);
         await client.query(
           "INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'agent.collaboration.requested', $4)",
           [COMPANY_ID, issueId, agent.id, JSON.stringify({ handoffId: created.rows[0].id, toAgentSlug: request.toAgentSlug, kind: request.kind })]
@@ -1630,6 +1647,39 @@ export class CompanyWorker {
   private async projectIdForSlug(client: pg.PoolClient, projectSlug: string): Promise<string | null> {
     const project = await client.query<{ id: string }>("SELECT id FROM projects WHERE company_id = $1 AND slug = $2", [COMPANY_ID, projectSlug]);
     return project.rows[0]?.id ?? null;
+  }
+
+  private async persistLearningCandidates(client: pg.PoolClient, input: {
+    agentId: string;
+    issueId: string;
+    projectId: string | null;
+    heartbeatRunId: string;
+    verificationRunId: string;
+    executionContractRevision: number;
+    executionContractDigest: string;
+    candidates: RuntimeResult["learningCandidates"];
+  }): Promise<void> {
+    for (const candidate of input.candidates ?? []) {
+      // issue scope는 단일 실행의 사실만 다루므로 재사용 가능한 memory 이외의 실행 규칙은 금지한다.
+      if (candidate.scope === "issue" && candidate.targetKind !== "memory") continue;
+      if (candidate.scope === "project" && !input.projectId) continue;
+      const result = await client.query<{ id: string }>(
+        `INSERT INTO learning_proposals (company_id, issue_id, source_agent_id, heartbeat_run_id, verification_run_id, execution_contract_revision, execution_contract_sha256, target_kind, scope, title, rationale, expected_outcome, payload)
+         SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13
+          WHERE NOT EXISTS (
+            SELECT 1 FROM learning_proposals
+             WHERE company_id = $1 AND verification_run_id = $5 AND target_kind = $8 AND title = $10
+          )
+         RETURNING id`,
+        [COMPANY_ID, input.issueId, input.agentId, input.heartbeatRunId, input.verificationRunId, input.executionContractRevision, input.executionContractDigest, candidate.targetKind, candidate.scope, redactText(candidate.title), redactText(candidate.rationale), redactText(candidate.expectedOutcome), JSON.stringify(redactValue(candidate.payload))]
+      );
+      const proposal = result.rows[0];
+      if (!proposal) continue;
+      await client.query(
+        "INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'learning.proposed', $4)",
+        [COMPANY_ID, input.issueId, input.agentId, JSON.stringify({ learningProposalId: proposal.id, targetKind: candidate.targetKind, verificationRunId: input.verificationRunId, executionContractRevision: input.executionContractRevision, executionContractDigest: input.executionContractDigest })]
+      );
+    }
   }
 
   private async persistMemoryCandidates(client: pg.PoolClient, agentId: string, taskId: string | null, projectId: string | null, projectSlug: string, candidates: readonly { title: string; claim: string; evidence: string; reuseWhen: string; confidence: number; visibility: "personal" | "shared" }[] | undefined): Promise<void> {

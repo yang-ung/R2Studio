@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "
 import test from "node:test";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { CodexCliRuntime, LocalCodexOauthReadOnlyRuntime, codexExecutionBridgeConfigured, codexRunDirectoryPrefix, loadCodexExecutionBridgeConfig, localCodexOauthExperimentalEnabled, localCodexOauthWorkspaceWriteExperimentalEnabled, runtimeResultJsonSchema, runtimeResultSchema, workspaceReferenceForAgent, type RuntimeAgent } from "../src/worker/runtime.js";
+import { CodexCliRuntime, LocalCodexOauthReadOnlyRuntime, codexExecutionBridgeConfigured, codexRunDirectoryPrefix, loadCodexExecutionBridgeConfig, localCodexOauthExperimentalEnabled, localCodexOauthReadOnlyPolicyError, localCodexOauthWorkspaceWriteExperimentalEnabled, runtimeResultJsonSchema, runtimeResultSchema, workspaceReferenceForAgent, type RuntimeAgent } from "../src/worker/runtime.js";
 import { WorkspacePolicyError } from "../src/worker/workspace-policy.js";
 
 type SettledResult<T> =
@@ -162,6 +162,14 @@ test("로컬 OAuth 실험 플래그는 정확히 1일 때만 켜진다", () => {
   assert.equal(localCodexOauthWorkspaceWriteExperimentalEnabled({ R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL: "1", R2STUDIO_LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_EXPERIMENTAL: "true" }), false);
 });
 
+test("workspace write 모드에서는 로컬 OAuth Runtime이 workspace 도구를 허용한다", () => {
+  const priorExperimental = process.env.R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL;
+  const priorWrite = process.env.R2STUDIO_LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_EXPERIMENTAL;
+  process.env.R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL = "1";
+  process.env.R2STUDIO_LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_EXPERIMENTAL = "1";
+  try { assert.equal(localCodexOauthReadOnlyPolicyError(["filesystem", "git", "test"]), undefined); } finally { restoreEnvironment("R2STUDIO_LOCAL_CODEX_OAUTH_EXPERIMENTAL", priorExperimental); restoreEnvironment("R2STUDIO_LOCAL_CODEX_OAUTH_WORKSPACE_WRITE_EXPERIMENTAL", priorWrite); }
+});
+
 test("호스트 Codex 실행 bridge는 local runtime endpoint와 token을 함께 요구한다", () => {
   assert.equal(codexExecutionBridgeConfigured({}), false);
   assert.equal(codexExecutionBridgeConfigured({ R2STUDIO_CODEX_EXECUTION_BRIDGE_URL: "http://host.docker.internal:3004/v1/runtime" }), true);
@@ -174,10 +182,31 @@ test("호스트 Codex 실행 bridge는 local runtime endpoint와 token을 함께
   });
 });
 
-test("Codex 결과 schema는 협업 요청 배열을 명시한다", () => {
+test("Codex 결과 schema는 협업 요청과 검증 결속 학습 후보 배열을 명시한다", () => {
   const schema = runtimeResultJsonSchema() as { required?: string[]; properties?: Record<string, unknown> };
   assert.ok(schema.required?.includes("collaborationRequests"));
   assert.ok(schema.properties?.collaborationRequests);
+  assert.ok(schema.required?.includes("learningCandidates"));
+  assert.ok(schema.properties?.learningCandidates);
+});
+
+test("학습 후보는 target별 strict payload와 scope 제약을 강제한다", () => {
+  const valid = runtimeResultSchema.safeParse({
+    summary: "검증 완료",
+    learningCandidates: [{
+      targetKind: "skill", scope: "project", title: "검증 규칙", rationale: "반복된 실패를 예방한다.", expectedOutcome: "다음 실행에서 누락을 줄인다.",
+      payload: { slug: "verification-rule", description: "검증 순서를 강제하는 Skill", contentMarkdown: "## 절차\n검증 명령을 실행하고 근거를 남긴다.", scopeRef: null, targetAgentSlugs: ["builder"] }
+    }]
+  });
+  assert.equal(valid.success, true);
+  const invalid = runtimeResultSchema.safeParse({
+    summary: "검증 완료",
+    learningCandidates: [{
+      targetKind: "skill", scope: "issue", title: "검증 규칙", rationale: "반복된 실패를 예방한다.", expectedOutcome: "다음 실행에서 누락을 줄인다.",
+      payload: { slug: "verification-rule", description: "검증 순서를 강제하는 Skill", contentMarkdown: "## 절차\n검증 명령을 실행하고 근거를 남긴다.", scopeRef: null, targetAgentSlugs: ["builder"] }
+    }]
+  });
+  assert.equal(invalid.success, false);
 });
 
 test("Codex 실패 run도 schema와 result 임시 디렉터리를 정리한다", async () => {

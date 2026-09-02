@@ -45,6 +45,12 @@ const agentPolicyInput = z.object({ runtimeType: z.enum(["deterministic", "opena
 const agentHireInput = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), name: z.string().trim().min(2).max(180), templateSlug: z.string().trim().min(3).max(500), runtimeType: z.enum(["deterministic", "openai_responses", "codex_cli", "http"]).default("codex_cli"), model: z.string().trim().max(120).nullable().default(null) }).strict();
 const collaborationHandoffInput = z.object({ issueId: z.string().uuid(), fromAgentId: z.string().uuid(), toAgentId: z.string().uuid(), kind: z.enum(["review", "reuse", "consultation"]), message: z.string().trim().min(3).max(2_000) }).strict();
 const collaborationHandoffStatusInput = z.object({ status: z.enum(["accepted", "completed", "cancelled"]) }).strict();
+const inboxReceiptStatusInput = z.object({ status: z.enum(["delivered", "acknowledged", "acted", "expired", "cancelled"]), expectedStatusVersion: z.number().int().min(1) }).strict();
+const learningProposalInput = z.object({ issueId: z.string().uuid(), sourceAgentId: z.string().uuid().nullable().default(null), heartbeatRunId: z.string().uuid().nullable().default(null), verificationRunId: z.string().uuid(), executionContractRevision: z.number().int().min(1), executionContractDigest: z.string().regex(/^[0-9a-f]{64}$/), targetKind: z.enum(["memory", "prompt_profile", "skill", "subagent_spec"]), scope: z.enum(["issue", "project", "company"]), title: z.string().trim().min(3).max(180), rationale: z.string().trim().min(10).max(5_000), expectedOutcome: z.string().trim().min(10).max(2_000), payload: z.record(z.string(), z.unknown()) }).strict();
+const learningMemoryPayload = z.object({ claim: z.string().min(10).max(5_000), evidence: z.string().min(5).max(5_000), reuseWhen: z.string().min(5).max(2_000), confidence: z.number().min(0).max(1), visibility: z.enum(["personal", "shared"]).default("shared") }).strict();
+const learningPromptProfilePayload = z.object({ targetAgentSlug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), roleTemplateName: z.string().min(2).max(120), roleTemplateMarkdown: z.string().min(10).max(50_000), agentOverlayMarkdown: z.string().max(50_000).default("") }).strict();
+const learningSkillPayload = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), description: z.string().min(10).max(1_000), contentMarkdown: z.string().min(20).max(50_000), scopeRef: z.string().max(100).nullable().default(null), targetAgentSlugs: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/)).min(1).max(12) }).strict();
+const learningSubagentPayload = z.object({ targetAgentSlug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), instructionsMarkdown: z.string().min(20).max(50_000), invocationWhen: z.string().min(10).max(2_000) }).strict();
 const promptProfileInput = z.object({
   roleTemplateName: z.string().trim().min(2).max(120),
   roleTemplateMarkdown: z.string().trim().min(10).max(50_000),
@@ -115,6 +121,23 @@ const sessionCookieName = "r2studio_session";
 interface CuratedSkillAssignmentResult {
   assigned: number;
   skillSlugs: string[];
+}
+
+interface LearningProposalRow {
+  id: string;
+  issue_id: string;
+  source_agent_id: string | null;
+  verification_run_id: string;
+  execution_contract_revision: number;
+  execution_contract_sha256: string;
+  target_kind: "memory" | "prompt_profile" | "skill" | "subagent_spec";
+  scope: "issue" | "project" | "company";
+  title: string;
+  payload: unknown;
+  rollback_state: unknown;
+  applied_target_id: string | null;
+  applied_revision: number | null;
+  projectId: string | null;
 }
 
 /** Skill은 직원 권한을 넓히지 않는다. 역할에 맞는 승인된 지침만 명시적으로 배정한다. */
@@ -243,6 +266,18 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
   app.get("/api/goals", async (_request, response) => {
     const result = await pool.query("SELECT g.id, g.parent_goal_id AS \"parentGoalId\", g.title, g.description, g.acceptance_criteria AS \"acceptanceCriteria\", g.status, g.target_at AS \"targetAt\", g.updated_at AS \"updatedAt\", a.name AS \"ownerName\", (SELECT count(*)::int FROM issues i WHERE i.goal_id = g.id) AS \"issueCount\", (SELECT count(*)::int FROM issues i WHERE i.goal_id = g.id AND i.status = 'done') AS \"doneIssueCount\", (SELECT count(*)::int FROM work_products wp JOIN issues i ON i.id = wp.issue_id WHERE i.goal_id = g.id) AS \"workProductCount\" FROM goals g LEFT JOIN agents a ON a.id = g.owner_agent_id WHERE g.company_id = $1 ORDER BY g.status, g.updated_at DESC", [currentCompanyId()]);
     response.json(result.rows);
+  });
+  app.get("/api/goals/:id/timeline", async (request, response) => {
+    await assertGoal(pool, request.params.id);
+    const [goal, issues, checkpoints, runs, budgets] = await Promise.all([
+      pool.query(`SELECT id, title, status, updated_at AS "updatedAt" FROM goals WHERE id = $1 AND company_id = $2`, [request.params.id, currentCompanyId()]),
+      pool.query(`SELECT i.id, i.identifier, i.title, i.status, i.execution_lock_expires_at AS "leaseExpiresAt", i.review_source_verification_run_id AS "reviewSourceVerificationRunId", a.name AS "assigneeName", a.wake_interval_seconds AS "wakeIntervalSeconds", a.last_heartbeat_at AS "lastHeartbeatAt", CASE WHEN a.last_heartbeat_at IS NULL THEN now() ELSE a.last_heartbeat_at + a.wake_interval_seconds * interval '1 second' END AS "nextEligibleWakeAt", i.updated_at AS "updatedAt" FROM issues i LEFT JOIN agents a ON a.id = i.assignee_agent_id AND a.company_id = i.company_id WHERE i.goal_id = $1 AND i.company_id = $2 ORDER BY i.updated_at DESC`, [request.params.id, currentCompanyId()]),
+      pool.query(`SELECT DISTINCT ON (i.id) i.id AS "issueId", c.summary, c.next_action AS "nextAction", c.blockers, c.created_at AS "createdAt" FROM issues i LEFT JOIN issue_checkpoints c ON c.issue_id = i.id WHERE i.goal_id = $1 AND i.company_id = $2 ORDER BY i.id, c.created_at DESC`, [request.params.id, currentCompanyId()]),
+      pool.query(`SELECT h.issue_id AS "issueId", h.id, h.status, h.started_at AS "startedAt", h.finished_at AS "finishedAt", h.summary, h.error_message AS "errorMessage", h.error_class AS "errorClass", h.execution_contract_revision AS "executionContractRevision" FROM heartbeat_runs h JOIN issues i ON i.id = h.issue_id WHERE i.goal_id = $1 AND h.company_id = $2 ORDER BY h.started_at DESC LIMIT 50`, [request.params.id, currentCompanyId()]),
+      pool.query(`SELECT i.id AS "issueId", COALESCE(SUM(h.reserved_cents), 0)::int AS "reservedCents", c.max_cost_cents AS "maxCostCents", count(h.id)::int AS "runCount", c.max_iterations AS "maxIterations" FROM issues i LEFT JOIN heartbeat_runs h ON h.issue_id = i.id AND h.execution_contract_revision = i.execution_contract_revision LEFT JOIN issue_execution_contracts c ON c.issue_id = i.id AND c.execution_contract_revision = i.execution_contract_revision WHERE i.goal_id = $1 AND i.company_id = $2 GROUP BY i.id, c.max_cost_cents, c.max_iterations`, [request.params.id, currentCompanyId()])
+    ]);
+    if (!goal.rows[0]) throw new ResourceNotFoundError("목표를 찾을 수 없습니다.");
+    response.json({ goal: goal.rows[0], issues: issues.rows, checkpoints: checkpoints.rows, runs: runs.rows, budgets: budgets.rows, generatedAt: new Date().toISOString() });
   });
   app.post("/api/commands", async (request, response) => {
     requireAnyRole("owner", "operator");
@@ -696,19 +731,46 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
   });
 
   app.get("/api/collaboration-handoffs", async (_request, response) => {
-    const result = await pool.query(`SELECT h.id, h.issue_id AS "issueId", i.identifier AS "issueIdentifier", i.title AS "issueTitle", h.from_agent_id AS "fromAgentId", source.name AS "fromAgentName", h.to_agent_id AS "toAgentId", recipient.name AS "toAgentName", h.kind, h.message, h.status, h.created_at AS "createdAt", h.completed_at AS "completedAt", COALESCE(array_agg(DISTINCT product.title) FILTER (WHERE product.id IS NOT NULL), '{}') AS "workProductTitles" FROM agent_collaboration_handoffs h JOIN issues i ON i.id = h.issue_id AND i.company_id = h.company_id JOIN agents source ON source.id = h.from_agent_id AND source.company_id = h.company_id JOIN agents recipient ON recipient.id = h.to_agent_id AND recipient.company_id = h.company_id LEFT JOIN work_products product ON product.issue_id = i.id AND product.company_id = h.company_id WHERE h.company_id = $1 GROUP BY h.id, i.identifier, i.title, source.name, recipient.name ORDER BY CASE h.status WHEN 'pending' THEN 0 WHEN 'accepted' THEN 1 ELSE 2 END, h.created_at DESC`, [currentCompanyId()]);
+    const result = await pool.query(`SELECT h.id, h.issue_id AS "issueId", i.identifier AS "issueIdentifier", i.title AS "issueTitle", h.from_agent_id AS "fromAgentId", source.name AS "fromAgentName", h.to_agent_id AS "toAgentId", recipient.name AS "toAgentName", h.kind, h.message, h.status, h.created_at AS "createdAt", h.completed_at AS "completedAt", receipt.status AS "inboxStatus", receipt.status_version AS "inboxStatusVersion", receipt.delivered_at AS "deliveredAt", receipt.acknowledged_at AS "acknowledgedAt", receipt.acted_at AS "actedAt", COALESCE(array_agg(DISTINCT product.title) FILTER (WHERE product.id IS NOT NULL), '{}') AS "workProductTitles" FROM agent_collaboration_handoffs h JOIN issues i ON i.id = h.issue_id AND i.company_id = h.company_id JOIN agents source ON source.id = h.from_agent_id AND source.company_id = h.company_id JOIN agents recipient ON recipient.id = h.to_agent_id AND recipient.company_id = h.company_id LEFT JOIN agent_inbox_receipts receipt ON receipt.handoff_id = h.id AND receipt.company_id = h.company_id LEFT JOIN work_products product ON product.issue_id = i.id AND product.company_id = h.company_id WHERE h.company_id = $1 GROUP BY h.id, i.identifier, i.title, source.name, recipient.name, receipt.status, receipt.status_version, receipt.delivered_at, receipt.acknowledged_at, receipt.acted_at ORDER BY CASE receipt.status WHEN 'queued' THEN 0 WHEN 'delivered' THEN 1 WHEN 'acknowledged' THEN 2 ELSE 3 END, h.created_at DESC`, [currentCompanyId()]);
     response.json(result.rows);
   });
   app.post("/api/collaboration-handoffs", async (request, response) => {
     requireAnyRole("owner", "operator");
     const input = collaborationHandoffInput.parse(request.body);
     const result = await withTransaction(pool, async (client) => {
+      if (input.fromAgentId === input.toAgentId) throw new BadRequestError("협업 요청의 발신자와 수신자는 서로 달라야 합니다.");
+      await assertAgent(client, input.fromAgentId);
+      await assertAgent(client, input.toAgentId);
       const created = await client.query(`INSERT INTO agent_collaboration_handoffs (company_id, issue_id, from_agent_id, to_agent_id, kind, message) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, issue_id AS "issueId", from_agent_id AS "fromAgentId", to_agent_id AS "toAgentId", kind, message, status, created_at AS "createdAt"`, [currentCompanyId(), input.issueId, input.fromAgentId, input.toAgentId, input.kind, input.message]);
       if (!created.rows[0]) throw new Error("협업 요청을 만들지 못했습니다.");
+      await client.query("INSERT INTO agent_inbox_receipts (company_id, handoff_id, recipient_agent_id) VALUES ($1, $2, $3)", [currentCompanyId(), created.rows[0].id, input.toAgentId]);
       await activity(client, input.issueId, "human", null, "agent.collaboration.requested", { handoffId: created.rows[0].id, fromAgentId: input.fromAgentId, toAgentId: input.toAgentId, kind: input.kind });
       return created.rows[0];
     });
     response.status(201).json(result);
+  });
+  app.patch("/api/agent-inbox/:handoffId", async (request, response) => {
+    requireAnyRole("owner", "operator");
+    const input = inboxReceiptStatusInput.parse(request.body);
+    const result = await pool.query(`UPDATE agent_inbox_receipts
+      SET status = $1, status_version = status_version + 1,
+          delivered_at = CASE WHEN $1 = 'delivered' THEN now() ELSE delivered_at END,
+          acknowledged_at = CASE WHEN $1 = 'acknowledged' THEN now() ELSE acknowledged_at END,
+          acted_at = CASE WHEN $1 = 'acted' THEN now() ELSE acted_at END
+      WHERE handoff_id = $2 AND company_id = $3 AND status_version = $4
+        AND (
+          ($1 = 'delivered' AND status = 'queued')
+          OR ($1 = 'acknowledged' AND status = 'delivered')
+          OR ($1 = 'acted' AND status = 'acknowledged')
+          OR ($1 IN ('expired', 'cancelled') AND status IN ('queued', 'delivered', 'acknowledged'))
+        )
+      RETURNING status, status_version AS "statusVersion"`, [input.status, request.params.handoffId, currentCompanyId(), input.expectedStatusVersion]);
+    if (!result.rows[0]) {
+      const receipt = await pool.query("SELECT 1 FROM agent_inbox_receipts WHERE handoff_id = $1 AND company_id = $2", [request.params.handoffId, currentCompanyId()]);
+      if (!receipt.rowCount) throw new ResourceNotFoundError("Inbox receipt를 찾을 수 없습니다.");
+      return response.status(409).json({ error: "Inbox receipt가 이미 변경되었거나 허용되지 않은 전이입니다." });
+    }
+    response.json(result.rows[0]);
   });
   app.patch("/api/collaboration-handoffs/:id", async (request, response) => {
     requireAnyRole("owner", "operator");
@@ -1092,6 +1154,52 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     response.json({ id: request.params.id, status: "rejected" });
   });
 
+  app.get("/api/learning-proposals", async (_request, response) => {
+    const result = await pool.query(`SELECT proposal.id, proposal.issue_id AS "issueId", issue.identifier AS "issueIdentifier", proposal.source_agent_id AS "sourceAgentId", agent.name AS "sourceAgentName", proposal.heartbeat_run_id AS "heartbeatRunId", proposal.verification_run_id AS "verificationRunId", proposal.target_kind AS "targetKind", proposal.scope, proposal.title, proposal.rationale, proposal.expected_outcome AS "expectedOutcome", proposal.payload, proposal.status, proposal.decision_note AS "decisionNote", proposal.decided_at AS "decidedAt", proposal.rollback_of_id AS "rollbackOfId", proposal.created_at AS "createdAt" FROM learning_proposals proposal JOIN issues issue ON issue.id = proposal.issue_id AND issue.company_id = proposal.company_id LEFT JOIN agents agent ON agent.id = proposal.source_agent_id AND agent.company_id = proposal.company_id WHERE proposal.company_id = $1 ORDER BY CASE proposal.status WHEN 'pending_review' THEN 0 ELSE 1 END, proposal.created_at DESC`, [currentCompanyId()]);
+    response.json(result.rows);
+  });
+  app.post("/api/learning-proposals", async (request, response) => {
+    requireAnyRole("owner", "operator");
+    const input = learningProposalInput.parse(request.body);
+    const created = await withTransaction(pool, async (client) => {
+      const evidence = await client.query<{ issueId: string; outcome: string; executionContractRevision: number; executionContractDigest: string }>("SELECT issue_id AS \"issueId\", outcome, execution_contract_revision AS \"executionContractRevision\", execution_contract_sha256 AS \"executionContractDigest\" FROM issue_verification_runs WHERE id = $1 AND company_id = $2", [input.verificationRunId, currentCompanyId()]);
+      if (evidence.rows[0]?.issueId !== input.issueId || evidence.rows[0]?.outcome !== "passed" || evidence.rows[0].executionContractRevision !== input.executionContractRevision || evidence.rows[0].executionContractDigest !== input.executionContractDigest) throw new BadRequestError("학습 제안은 같은 Issue·계약의 PASS verification run에만 결속할 수 있습니다.");
+      if (input.sourceAgentId) await assertAgent(client, input.sourceAgentId);
+      if (input.heartbeatRunId) {
+        const run = await client.query("SELECT 1 FROM heartbeat_runs WHERE id = $1 AND issue_id = $2 AND company_id = $3", [input.heartbeatRunId, input.issueId, currentCompanyId()]);
+        if (!run.rowCount) throw new BadRequestError("heartbeat run이 source Issue에 결속되지 않았습니다.");
+      }
+      const row = await client.query(`INSERT INTO learning_proposals (company_id, issue_id, source_agent_id, heartbeat_run_id, verification_run_id, execution_contract_revision, execution_contract_sha256, target_kind, scope, title, rationale, expected_outcome, payload) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id, status, created_at AS "createdAt"`, [currentCompanyId(), input.issueId, input.sourceAgentId, input.heartbeatRunId, input.verificationRunId, input.executionContractRevision, input.executionContractDigest, input.targetKind, input.scope, input.title, input.rationale, input.expectedOutcome, JSON.stringify(input.payload)]);
+      if (!row.rows[0]) throw new Error("학습 제안을 만들지 못했습니다.");
+      await activity(client, input.issueId, "human", null, "learning.proposed", { learningProposalId: row.rows[0].id, targetKind: input.targetKind, verificationRunId: input.verificationRunId });
+      await audit(client, "human", null, "learning.proposed", { learningProposalId: row.rows[0].id, issueId: input.issueId });
+      return row.rows[0];
+    });
+    response.status(201).json(created);
+  });
+  app.post("/api/learning-proposals/:id/:decision", async (request, response) => {
+    requireAnyRole("owner", "approver");
+    const decision = z.enum(["approve", "reject", "rollback"]).parse(request.params.decision);
+    const input = decisionInput.parse(request.body);
+    const status = decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "rolled_back";
+    const result = await withTransaction(pool, async (client) => {
+      const proposal = await client.query<LearningProposalRow>(`SELECT proposal.*, issue.project_id AS "projectId" FROM learning_proposals proposal JOIN issues issue ON issue.id = proposal.issue_id AND issue.company_id = proposal.company_id WHERE proposal.id = $1 AND proposal.company_id = $2 AND proposal.status = $3 FOR UPDATE`, [request.params.id, currentCompanyId(), decision === "rollback" ? "approved" : "pending_review"]);
+      const row = proposal.rows[0];
+      if (!row) return undefined;
+      const evidence = await client.query<{ outcome: string; executionContractRevision: number; executionContractDigest: string }>("SELECT outcome, execution_contract_revision AS \"executionContractRevision\", execution_contract_sha256 AS \"executionContractDigest\" FROM issue_verification_runs WHERE id = $1 AND company_id = $2", [row.verification_run_id, currentCompanyId()]);
+      if (decision === "approve" && (evidence.rows[0]?.outcome !== "passed" || evidence.rows[0].executionContractRevision !== row.execution_contract_revision || evidence.rows[0].executionContractDigest !== row.execution_contract_sha256)) throw new BadRequestError("현재 PASS verifier evidence와 계약 결속이 유지되지 않아 학습 제안을 적용할 수 없습니다.");
+      const applied = decision === "approve" ? await applyLearningProposal(client, row, currentCompanyId()) : decision === "rollback" ? await rollbackLearningProposal(client, row, currentCompanyId()) : null;
+      const updated = await client.query(`UPDATE learning_proposals SET status = $1, decision_note = $2, decided_at = now(), decided_by_principal_id = $3, applied_target_id = COALESCE($4, applied_target_id), applied_revision = COALESCE($5, applied_revision), rollback_state = COALESCE($6, rollback_state) WHERE id = $7 AND company_id = $8 RETURNING id, issue_id AS "issueId", target_kind AS "targetKind", status, applied_target_id AS "appliedTargetId", applied_revision AS "appliedRevision"`, [status, input.decisionNote, currentAuth().principalId, applied?.targetId ?? null, applied?.revision ?? null, applied?.rollbackState ? JSON.stringify(applied.rollbackState) : null, row.id, currentCompanyId()]);
+      const outcome = updated.rows[0];
+      if (!outcome) throw new Error("학습 제안 결정을 저장하지 못했습니다.");
+      await activity(client, outcome.issueId, "human", null, `learning.${status}`, { learningProposalId: outcome.id, targetKind: outcome.targetKind, appliedTargetId: outcome.appliedTargetId, appliedRevision: outcome.appliedRevision });
+      await audit(client, "human", null, `learning.${status}`, { learningProposalId: outcome.id, note: input.decisionNote, appliedTargetId: outcome.appliedTargetId, appliedRevision: outcome.appliedRevision });
+      return outcome;
+    });
+    if (!result) return response.status(404).json({ error: "결정 가능한 학습 제안을 찾을 수 없습니다." });
+    response.json(result);
+  });
+
   app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
     if (isPayloadTooLargeError(error)) return response.status(413).json({ error: "요청 본문은 256 KiB 이하여야 합니다.", code: "REQUEST_BODY_TOO_LARGE" });
     if (error instanceof AuthenticationError || error instanceof AuthorizationError || error instanceof BadRequestError) return response.status(error.statusCode).json({ error: error.message, code: error.code });
@@ -1103,6 +1211,84 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     response.status(500).json({ error: "서버 오류가 발생했습니다." });
   });
   return app;
+}
+
+async function applyLearningProposal(client: DatabaseQueryable, proposal: LearningProposalRow, companyId: string): Promise<{ targetId: string; revision: number; rollbackState: Record<string, unknown> }> {
+  if (proposal.target_kind === "memory") {
+    const payload = learningMemoryPayload.parse(proposal.payload);
+    const project = proposal.scope === "project" && proposal.projectId
+      ? await client.query<{ slug: string }>("SELECT slug FROM projects WHERE id = $1 AND company_id = $2", [proposal.projectId, companyId])
+      : undefined;
+    const projectSlug = project?.rows[0]?.slug ?? null;
+    if (proposal.scope === "project" && !projectSlug) throw new BadRequestError("Project scope 학습 제안에는 source Project가 필요합니다.");
+    const path = projectSlug ? `projects/${projectSlug}/knowledge/${slug(proposal.title)}-${proposal.id.slice(0, 8)}` : `company/knowledge/${slug(proposal.title)}-${proposal.id.slice(0, 8)}`;
+    const created = await client.query<{ id: string; version: number }>("INSERT INTO wiki_pages (company_id, path, title, body_markdown, category, scope, scope_ref, authority, source, source_agent_id, source_project_id) VALUES ($1,$2,$3,$4,'knowledge',$5,$6,'learned','approved_agent',$7,$8) RETURNING id, version", [companyId, path, proposal.title, `## 주장\n\n${payload.claim}\n\n## 근거\n\n${payload.evidence}\n\n## 재사용 조건\n\n${payload.reuseWhen}`, projectSlug ? "project" : "company", projectSlug, proposal.source_agent_id, proposal.projectId]);
+    const row = created.rows[0]; if (!row) throw new Error("학습 memory Wiki를 만들지 못했습니다.");
+    return { targetId: row.id, revision: row.version, rollbackState: { path } };
+  }
+  if (proposal.target_kind === "prompt_profile") {
+    const payload = learningPromptProfilePayload.parse(proposal.payload);
+    const agent = await client.query<{ id: string; activeProfileId: string }>("SELECT id, active_prompt_profile_id AS \"activeProfileId\" FROM agents WHERE company_id = $1 AND slug = $2 FOR UPDATE", [companyId, payload.targetAgentSlug]);
+    const target = agent.rows[0]; if (!target) throw new BadRequestError("prompt profile 대상 Agent를 찾을 수 없습니다.");
+    await client.query("SET CONSTRAINTS agents_active_prompt_profile_fk DEFERRED");
+    const version = await client.query<{ version: number }>("SELECT COALESCE(MAX(version), 0)::int + 1 AS version FROM agent_prompt_profiles WHERE company_id = $1 AND agent_id = $2", [companyId, target.id]);
+    const next = version.rows[0]?.version; if (!next) throw new Error("prompt profile revision을 계산하지 못했습니다.");
+    await client.query("UPDATE agent_prompt_profiles SET status = 'retired' WHERE id = $1 AND company_id = $2 AND status = 'active'", [target.activeProfileId, companyId]);
+    const created = await client.query<{ id: string }>("INSERT INTO agent_prompt_profiles (company_id, agent_id, version, status, role_template_name, role_template_markdown, agent_overlay_markdown, content_sha256, approved_at, activated_at) VALUES ($1,$2,$3,'active',$4,$5,$6,$7,now(),now()) RETURNING id", [companyId, target.id, next, payload.roleTemplateName, payload.roleTemplateMarkdown, payload.agentOverlayMarkdown, promptProfileContentSha256(payload)]);
+    const row = created.rows[0]; if (!row) throw new Error("승인된 prompt profile revision을 만들지 못했습니다.");
+    await client.query("UPDATE agents SET active_prompt_profile_id = $1 WHERE id = $2 AND company_id = $3", [row.id, target.id, companyId]);
+    return { targetId: row.id, revision: next, rollbackState: { previousActiveProfileId: target.activeProfileId, agentId: target.id } };
+  }
+  if (proposal.target_kind === "skill") {
+    const payload = learningSkillPayload.parse(proposal.payload);
+    const project = proposal.scope === "project" && proposal.projectId ? await client.query<{ slug: string }>("SELECT slug FROM projects WHERE id = $1 AND company_id = $2", [proposal.projectId, companyId]) : undefined;
+    const scopeRef = proposal.scope === "project" ? project?.rows[0]?.slug ?? null : payload.scopeRef;
+    if (proposal.scope === "project" && !scopeRef) throw new BadRequestError("Project scope Skill에는 source Project가 필요합니다.");
+    const version = await client.query<{ version: number }>("SELECT COALESCE(MAX(version), 0)::int + 1 AS version FROM skills WHERE company_id = $1 AND slug = $2", [companyId, payload.slug]);
+    const next = version.rows[0]?.version; if (!next) throw new Error("Skill revision을 계산하지 못했습니다.");
+    const created = await client.query<{ id: string }>("INSERT INTO skills (company_id, slug, title, description, content_markdown, scope, scope_ref, version, status, source) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'approved','approved_agent') RETURNING id", [companyId, payload.slug, proposal.title, payload.description, payload.contentMarkdown, proposal.scope === "project" ? "project" : "company", scopeRef, next]);
+    const row = created.rows[0]; if (!row) throw new Error("승인된 Skill revision을 만들지 못했습니다.");
+    const agents = await client.query<{ id: string }>("SELECT id FROM agents WHERE company_id = $1 AND slug = ANY($2::text[]) AND status = 'active'", [companyId, payload.targetAgentSlugs]);
+    if (agents.rowCount !== payload.targetAgentSlugs.length) throw new BadRequestError("Skill 대상 Agent가 없거나 inactive 상태입니다.");
+    for (const agent of agents.rows) await client.query("INSERT INTO agent_skill_assignments (agent_id, skill_id, required, enabled) VALUES ($1,$2,false,true)", [agent.id, row.id]);
+    return { targetId: row.id, revision: next, rollbackState: { assignedAgentIds: agents.rows.map((agent) => agent.id) } };
+  }
+  const payload = learningSubagentPayload.parse(proposal.payload);
+  const agent = await client.query<{ id: string }>("SELECT id FROM agents WHERE company_id = $1 AND slug = $2 AND status = 'active'", [companyId, payload.targetAgentSlug]);
+  const target = agent.rows[0]; if (!target) throw new BadRequestError("subagent spec 대상 Agent를 찾을 수 없습니다.");
+  const version = await client.query<{ version: number }>("SELECT COALESCE(MAX(version), 0)::int + 1 AS version FROM agent_subagent_specs WHERE company_id = $1 AND agent_id = $2 AND slug = $3", [companyId, target.id, payload.slug]);
+  const next = version.rows[0]?.version; if (!next) throw new Error("subagent spec revision을 계산하지 못했습니다.");
+  const previous = await client.query<{ id: string }>("SELECT id FROM agent_subagent_specs WHERE company_id = $1 AND agent_id = $2 AND slug = $3 AND status = 'active' FOR UPDATE", [companyId, target.id, payload.slug]);
+  await client.query("UPDATE agent_subagent_specs SET status = 'retired', retired_at = now() WHERE company_id = $1 AND agent_id = $2 AND slug = $3 AND status = 'active'", [companyId, target.id, payload.slug]);
+  const digest = createHash("sha256").update(`${payload.slug}\n${payload.instructionsMarkdown}\n${payload.invocationWhen}`, "utf8").digest("hex");
+  const created = await client.query<{ id: string }>("INSERT INTO agent_subagent_specs (company_id, agent_id, slug, version, status, title, instructions_markdown, invocation_when, content_sha256, source_learning_proposal_id, activated_at) VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,now()) RETURNING id", [companyId, target.id, payload.slug, next, proposal.title, payload.instructionsMarkdown, payload.invocationWhen, digest, proposal.id]);
+  const row = created.rows[0]; if (!row) throw new Error("승인된 subagent spec revision을 만들지 못했습니다.");
+  return { targetId: row.id, revision: next, rollbackState: { previousActiveSpecId: previous.rows[0]?.id ?? null, agentId: target.id, slug: payload.slug } };
+}
+
+async function rollbackLearningProposal(client: DatabaseQueryable, proposal: LearningProposalRow, companyId: string): Promise<{ targetId: string; revision: number; rollbackState: Record<string, unknown> }> {
+  const state = z.record(z.string(), z.unknown()).parse(proposal.rollback_state ?? {});
+  if (proposal.target_kind === "prompt_profile") {
+    const previousId = z.string().uuid().parse(state.previousActiveProfileId); const agentId = z.string().uuid().parse(state.agentId);
+    await client.query("SET CONSTRAINTS agents_active_prompt_profile_fk DEFERRED");
+    await client.query("UPDATE agent_prompt_profiles SET status = 'retired' WHERE id = $1 AND company_id = $2 AND status = 'active'", [proposal.applied_target_id, companyId]);
+    const restored = await client.query<{ version: number }>("UPDATE agent_prompt_profiles SET status = 'active', activated_at = now() WHERE id = $1 AND company_id = $2 AND agent_id = $3 AND status = 'retired' RETURNING version", [previousId, companyId, agentId]);
+    const row = restored.rows[0]; if (!row) throw new BadRequestError("복원할 이전 prompt profile이 없습니다.");
+    await client.query("UPDATE agents SET active_prompt_profile_id = $1 WHERE id = $2 AND company_id = $3", [previousId, agentId, companyId]);
+    return { targetId: previousId, revision: row.version, rollbackState: {} };
+  }
+  if (proposal.target_kind === "skill") {
+    const id = z.string().uuid().parse(proposal.applied_target_id); await client.query("UPDATE skills SET status = 'rejected' WHERE id = $1 AND company_id = $2 AND status = 'approved'", [id, companyId]); await client.query("UPDATE agent_skill_assignments SET enabled = false WHERE skill_id = $1", [id]);
+    return { targetId: id, revision: z.number().int().parse(proposal.applied_revision), rollbackState: {} };
+  }
+  if (proposal.target_kind === "subagent_spec") {
+    const id = z.string().uuid().parse(proposal.applied_target_id); const previousId = state.previousActiveSpecId === null ? null : z.string().uuid().parse(state.previousActiveSpecId);
+    await client.query("UPDATE agent_subagent_specs SET status = 'retired', retired_at = now() WHERE id = $1 AND company_id = $2", [id, companyId]);
+    if (previousId) await client.query("UPDATE agent_subagent_specs SET status = 'active', activated_at = now() WHERE id = $1 AND company_id = $2", [previousId, companyId]);
+    return { targetId: previousId ?? id, revision: z.number().int().parse(proposal.applied_revision), rollbackState: {} };
+  }
+  const id = z.string().uuid().parse(proposal.applied_target_id); await client.query("UPDATE wiki_pages SET status = 'rejected' WHERE id = $1 AND company_id = $2", [id, companyId]);
+  return { targetId: id, revision: z.number().int().parse(proposal.applied_revision), rollbackState: {} };
 }
 
 function isPayloadTooLargeError(error: unknown): boolean {
