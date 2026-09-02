@@ -353,12 +353,13 @@ async function createStack(kind: CandidateKind): Promise<E2eStack> {
 }
 
 async function copyCandidateProject(destination: string, kind: CandidateKind): Promise<void> {
-  // candidate test corpus가 runtime fixture를 읽는 경우까지 실제 job에서 검증하려면
-  // source code뿐 아니라 versioned third-party snapshot도 같은 immutable 입력에 있어야 한다.
-  const entries = ["package.json", "package-lock.json", "tsconfig.json", "README.md", "db", "src", "test", "third_party", "web"];
+  // 이 E2E는 전체 제품 test corpus가 아니라 runner Engine wiring을 검증한다. 외부 DB와
+  // vendored fixture를 읽는 unit test까지 복제하면 CI host 상태가 sandbox baseline에 섞인다.
+  const entries = ["package.json", "package-lock.json", "tsconfig.json", "README.md", "src", "web"];
   for (const entry of entries) {
     await cp(join(projectRoot, entry), join(destination, entry), { recursive: true, force: false, errorOnExist: true });
   }
+  await mkdir(join(destination, "test"), { recursive: true, mode: 0o755 });
   if (kind === "positive") {
     // 실제 sandbox inspect를 관찰할 시간이 있어야 한다. 이 test는 candidate corpus가
     // 실제 job에서 실행된다는 positive evidence도 함께 만든다.
@@ -370,12 +371,21 @@ async function copyCandidateProject(destination: string, kind: CandidateKind): P
       "});",
       ""
     ].join("\n"), { encoding: "utf8", mode: 0o644 });
-    return;
+  } else {
+    await writeFile(join(destination, "src", "runner-compose-e2e-negative.ts"), [
+      "// fixed control profile baseline이 candidate source의 실제 TypeScript 오류를 거부하는 fixture다.",
+      "const mustBeString: string = 42;",
+      "void mustBeString;",
+      ""
+    ].join("\n"), { encoding: "utf8", mode: 0o644 });
   }
-  await writeFile(join(destination, "src", "runner-compose-e2e-negative.ts"), [
-    "// fixed control profile baseline이 candidate source의 실제 TypeScript 오류를 거부하는 fixture다.",
-    "const mustBeString: string = 42;",
-    "void mustBeString;",
+  await writeFile(join(destination, "test", "runner-compose-e2e-hold.test.ts"), [
+    "import assert from \"node:assert/strict\";",
+    "import test from \"node:test\";",
+    "",
+    "test(\"actual runner Compose E2E가 sandbox를 관찰할 시간을 제공한다\", async () => {",
+    kind === "positive" ? "  await new Promise<void>((resolveHold) => setTimeout(resolveHold, 4_000));" : "  assert.equal(1, 1);",
+    "});",
     ""
   ].join("\n"), { encoding: "utf8", mode: 0o644 });
 }
