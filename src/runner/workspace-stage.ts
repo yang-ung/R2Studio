@@ -198,6 +198,11 @@ async function sourceFingerprints(
     if (error instanceof Error && (error.message.includes("항목 수") || error.message.includes("바이트 수"))) {
       throw new RunnerWorkspaceStageError(error.message);
     }
+    // verifier fingerprint가 이미 정규화한 오류만 전달한다. CI stager 실패를 원인 없이
+    // 하나로 뭉개면 source 권한·형식·상한 문제를 구분해 복구할 수 없다.
+    if (error instanceof Error && error.message.startsWith("verifier workspace")) {
+      throw new RunnerWorkspaceStageError(`runner workspace source fingerprint 실패: ${error.message}`);
+    }
     throw new RunnerWorkspaceStageError("runner workspace source fingerprint를 계산할 수 없습니다.");
   }
 }

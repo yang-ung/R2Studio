@@ -340,7 +340,10 @@ async function createStack(kind: CandidateKind): Promise<E2eStack> {
       R2STUDIO_RUNNER_CANDIDATE_VOLUME_NAME: candidateVolumeName,
       R2STUDIO_RUNNER_SUPERVISOR_ID: supervisorId,
       R2STUDIO_PROJECT_WORKSPACE_HOST_PATH: candidateProject,
-      R2STUDIO_RUNNER_STAGE_AGENT_SOURCE_HOST_PATH: agentsRoot
+      R2STUDIO_RUNNER_STAGE_AGENT_SOURCE_HOST_PATH: agentsRoot,
+      // shared CI filesystem에서도 candidate snapshot의 deadline을 test harness가
+      // 임의로 좁히지 않는다. 제품 기본값보다 넉넉한 E2E-only 상한이다.
+      R2STUDIO_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS: "180000"
     }),
     artifactDirectory
   };

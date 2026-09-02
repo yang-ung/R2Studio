@@ -243,7 +243,7 @@ P0-4a/4b.0는 runner의 `/runner-candidates` named volume에 pinned stage genera
 npm run test:e2e:runner
 ```
 
-실패 diagnostics는 `.r2studio/runner-e2e/`에만 남으며 token이나 E2E env file은 기록하지 않는다. 이 검증은 Docker/Compose wiring regression을 자동화할 뿐, local same-repository control-plane build를 signed external provenance로 승격하지는 않는다.
+실패 diagnostics는 `.r2studio/runner-e2e/`에만 남으며 token이나 E2E env file은 기록하지 않는다. E2E fixture의 snapshot 제한 시간은 shared CI filesystem 변동을 흡수하도록 180초로 명시하지만 제품 Compose 기본값은 90초다. 이 검증은 Docker/Compose wiring regression을 자동화할 뿐, local same-repository control-plane build를 signed external provenance로 승격하지는 않는다.
 
 ### Compose API readiness E2E
 
