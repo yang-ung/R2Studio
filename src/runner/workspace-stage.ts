@@ -25,7 +25,10 @@ import {
   STAGE_PUBLISHING_DIRECTORY
 } from "./stage-generation.js";
 
-export const DEFAULT_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS = 30_000;
+// CI의 overlay filesystem에서도 source fingerprint·copy·재지문이 정상적으로 끝날 수
+// 있도록 제한을 둔다. 이 값은 무제한 대기를 허용하는 대신 snapshot 작업 전체를 90초로
+// fail-closed 한다.
+export const DEFAULT_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS = 90_000;
 
 export interface RunnerWorkspaceStageOptions {
   agentSource: string;

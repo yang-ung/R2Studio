@@ -152,6 +152,9 @@ async function runPositiveStack(): Promise<void> {
     await writeArtifact(stack, "positive-current-stage-sandbox-inspect.json", JSON.stringify(currentStageSandbox, null, 2));
 
     const response = await parseRunnerResponse(await currentStageRunningRequest.wait);
+    // assertion 이전에도 runner 응답을 남겨 CI에서 sandbox verifier의 실제 실패 원인을
+    // 재현 없이 판별할 수 있게 한다.
+    await writeArtifact(stack, "positive-current-stage-batch-response.json", JSON.stringify(response.body, null, 2));
     assert.equal(response.status, 200, "positive current-stage runner batch는 HTTP 200이어야 합니다.");
     const body = asRecord(response.body, "positive current-stage runner batch response body");
     const result = runnerVerificationBatchResultSchema.parse(body.result);
@@ -169,8 +172,6 @@ async function runPositiveStack(): Promise<void> {
     assert.equal(result.results[0]?.verifierKey, "npm.test.v1");
     assert.equal(result.results[0]?.outcome, "pass");
     assert.equal(result.results[0]?.exitCode, 0);
-    await writeArtifact(stack, "positive-current-stage-batch-response.json", JSON.stringify(response.body, null, 2));
-
     await waitForNoSandbox(stack);
 
     const stagePinRequest = verificationBatchRequest({
@@ -260,17 +261,31 @@ async function runNegativeStack(): Promise<void> {
     await startStack(stack);
     await waitForRunnerReady(stack);
 
-    // artifact-only request도 batch baseline을 우회하지 않는다는 실제 Engine regression이다.
-    const response = await invokeRunnerRequest(stack, verificationBatchRequest({
+    // file-only batch는 command profile을 실행하지 않는다. artifact evidence가 실제
+    // runner 경로에서 독립 실행됨을 먼저 확인한다.
+    const artifactResponse = await invokeRunnerRequest(stack, verificationBatchRequest({
       criterionId: "readme-artifact",
       verifierKey: "workspace.file.v1",
       artifactPath: "README.md"
     }), "negative artifact-only batch");
-    assert.equal(response.status, 422, "candidate TypeScript 오류가 있는 artifact-only batch는 baseline에서 HTTP 422여야 합니다.");
-    const body = asRecord(response.body, "negative runner batch response body");
-    assert.equal(body.error, "invalid_runner_job");
-    assert.equal("result" in body, false, "실패 batch가 PASS evidence를 반환하면 안 됩니다.");
-    await writeArtifact(stack, "negative-batch-response.json", JSON.stringify(response.body, null, 2));
+    await writeArtifact(stack, "negative-artifact-batch-response.json", JSON.stringify(artifactResponse.body, null, 2));
+    assert.equal(artifactResponse.status, 200, "artifact-only batch는 command baseline 없이 HTTP 200이어야 합니다.");
+    const artifactBody = asRecord(artifactResponse.body, "negative artifact-only runner batch response body");
+    const artifactResult = runnerVerificationBatchResultSchema.parse(artifactBody.result);
+    assert.equal(artifactResult.controlProfileReceipt, null);
+    assert.equal(artifactResult.results[0]?.outcome, "pass");
+
+    // command criterion은 같은 candidate의 TypeScript 결함을 fixed profile baseline에서
+    // 거부해야 한다. artifact-only fast path가 command gate까지 넓어지지 않는지 확인한다.
+    const commandResponse = await invokeRunnerRequest(stack, verificationBatchRequest({
+      criterionId: "negative-typecheck",
+      verifierKey: "npm.typecheck.v1"
+    }), "negative command baseline batch");
+    await writeArtifact(stack, "negative-command-batch-response.json", JSON.stringify(commandResponse.body, null, 2));
+    assert.equal(commandResponse.status, 422, "candidate TypeScript 오류가 있는 command batch는 baseline에서 HTTP 422여야 합니다.");
+    const commandBody = asRecord(commandResponse.body, "negative command runner batch response body");
+    assert.equal(commandBody.error, "invalid_runner_job");
+    assert.equal("result" in commandBody, false, "실패 command batch가 PASS evidence를 반환하면 안 됩니다.");
     await waitForNoSandbox(stack);
   } catch (error: unknown) {
     failed = true;
@@ -332,7 +347,9 @@ async function createStack(kind: CandidateKind): Promise<E2eStack> {
 }
 
 async function copyCandidateProject(destination: string, kind: CandidateKind): Promise<void> {
-  const entries = ["package.json", "package-lock.json", "tsconfig.json", "README.md", "src", "test", "web"];
+  // candidate test corpus가 runtime fixture를 읽는 경우까지 실제 job에서 검증하려면
+  // source code뿐 아니라 versioned third-party snapshot도 같은 immutable 입력에 있어야 한다.
+  const entries = ["package.json", "package-lock.json", "tsconfig.json", "README.md", "db", "src", "test", "third_party", "web"];
   for (const entry of entries) {
     await cp(join(projectRoot, entry), join(destination, entry), { recursive: true, force: false, errorOnExist: true });
   }
@@ -476,7 +493,7 @@ async function waitForRunnerReady(stack: E2eStack): Promise<void> {
 
 function verificationBatchRequest(input: {
   criterionId: string;
-  verifierKey: "npm.test.v1" | "workspace.file.v1";
+  verifierKey: "npm.test.v1" | "npm.typecheck.v1" | "workspace.file.v1";
   artifactPath?: string;
   verificationTarget?: RunnerVerificationBatchRequest["verificationTarget"];
 }): RunnerVerificationBatchRequest {
