@@ -261,7 +261,9 @@ export class FixedVerificationBatchExecutor implements VerificationBatchExecutor
       workspace: target.workspace
     }, { resolvedWorkspace: target.verifierWorkspace, verifierImageDigest });
     if (result.outcome !== "pass" || result.exitCode !== 0) {
-      throw new RunnerRequestError(422, "control-plane verifier profile baseline이 PASS가 아닙니다.");
+      // command executor가 이미 redaction·크기 상한을 적용한 excerpt만 내보낸다. baseline
+      // 실패가 HTTP 422로 축약되면 CI에서 source/permission/typecheck 원인을 복구할 수 없다.
+      throw new RunnerRequestError(422, `control-plane verifier profile baseline이 PASS가 아닙니다: ${result.outputExcerpt}`);
     }
     return result;
   }
