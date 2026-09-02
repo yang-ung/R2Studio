@@ -138,6 +138,7 @@ npm run test:integration
 | [데이터 모델](docs/DATA_MODEL.md) | 백엔드/운영자 | 테이블 관계, 불변조건, 마이그레이션 |
 | [운영 가이드](docs/OPERATIONS.md) | 운영자 | 기동, 런타임, 예산, 장애 대응, 백업 |
 | [개발 가이드](docs/DEVELOPMENT.md) | 기여자 | 변경 절차, 테스트, 문서 동기화 기준 |
+| [프로젝트 개발 현황](docs/PROJECT_STATUS.md) | 운영·개발 책임자 | 현재 구현 범위, 검증 기준선, blocker, 다음 행동 |
 | [루프 엔지니어링](docs/LOOP_ENGINEERING.md) | 에이전트/설계자 | 반복 실행 계약, 종료·정체·승인·평가 규칙 |
 | [구현 로드맵](docs/ROADMAP.md) | 제품/기술 책임자 | 구현 필요 항목, 우선순위, 완료 정의 |
 | [개선 실행 계획](docs/IMPROVEMENT_PLAN.md) | 개발·운영 책임자 | 확인된 약점, 단계별 수락 조건, verifier, rollback |

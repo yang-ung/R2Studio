@@ -5,8 +5,9 @@
 ### 처음 실행하는 운영자
 
 1. [프로젝트 README](../README.md)
-2. [운영 가이드](OPERATIONS.md)
-3. [보안 모델](SECURITY.md)
+2. [프로젝트 개발 현황](PROJECT_STATUS.md)
+3. [운영 가이드](OPERATIONS.md)
+4. [보안 모델](SECURITY.md)
 
 ### 기능을 구현하는 개발자
 
@@ -14,8 +15,9 @@
 2. [데이터 모델](DATA_MODEL.md)
 3. [API](API.md)
 4. [개발 가이드](DEVELOPMENT.md)
-5. [구현 로드맵](ROADMAP.md)
-6. [개선 실행 계획](IMPROVEMENT_PLAN.md)
+5. [프로젝트 개발 현황](PROJECT_STATUS.md)
+6. [구현 로드맵](ROADMAP.md)
+7. [개선 실행 계획](IMPROVEMENT_PLAN.md)
 
 ### Runtime 또는 자율 루프를 만드는 개발자
 
