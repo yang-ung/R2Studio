@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -301,9 +301,12 @@ async function createStack(kind: CandidateKind): Promise<E2eStack> {
   const candidateProject = join(candidateRoot, "project");
   const agentsRoot = join(candidateRoot, "agents");
   const emptyEnvFile = join(candidateRoot, "compose.env");
+  // GitHub-hosted Docker는 host UID를 그대로 쓰지 않을 수 있다. source를 read-only
+  // bind mount하는 trusted stager가 임시 root를 traverse할 수 있게 fixture만 0755로 둔다.
+  await chmod(candidateRoot, 0o755);
   await Promise.all([
-    mkdir(candidateProject, { recursive: true, mode: 0o700 }),
-    mkdir(agentsRoot, { recursive: true, mode: 0o700 }),
+    mkdir(candidateProject, { recursive: true, mode: 0o755 }),
+    mkdir(agentsRoot, { recursive: true, mode: 0o755 }),
     // --env-file를 명시해 사용자의 repository .env가 E2E service interpolation에 섞이지 않게 한다.
     writeFile(emptyEnvFile, "# intentionally empty; process environment is constructed by this E2E\n", { encoding: "utf8", mode: 0o600 })
   ]);
