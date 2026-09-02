@@ -494,7 +494,9 @@ async function waitForRunnerReady(stack: E2eStack): Promise<void> {
       const response = await invokeRunnerRequest(stack, undefined, "runner health probe", 15_000);
       if (response.status === 200) {
         const health = runnerHealthSchema.parse(response.body);
-        if (health.ready && health.capabilities.length === 1 && health.capabilities[0] === "verification_batch") return;
+        // candidate receipt consumer는 same sealed target boundary를 제공하며 runner
+        // readiness를 약화하지 않는다. E2E는 command batch가 제공되는지만 요구한다.
+        if (health.ready && health.capabilities.includes("verification_batch")) return;
         lastFailure = `runner health가 ready/capability 조건을 만족하지 않습니다: ${JSON.stringify(health)}`;
       } else {
         lastFailure = `runner health HTTP ${response.status}`;
