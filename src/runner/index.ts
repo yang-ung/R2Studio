@@ -6,6 +6,7 @@ import { FixedVerificationBatchExecutor } from "./verification-batch-executor.js
 import { FixedWorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
 import { assertStageFreshnessServerReady, requestStageRepublish, UnixSocketStageFreshnessValidator } from "./stage-freshness.js";
 import { CandidateWorkspaceManager } from "./candidate-workspace.js";
+import { FixedCandidateReceiptExecutor } from "./candidate-receipt.js";
 import { loadApprovedLiveWriterConfig } from "./live-writer-config.js";
 import { acquireRunnerSupervisorLease } from "./supervisor-lease.js";
 import { parseWorkspaceRoots } from "../worker/workspace-policy.js";
@@ -90,11 +91,17 @@ async function main(): Promise<void> {
       workspaceFileVerifierExecutor,
       stageFreshnessValidator
     });
+    const candidateReceiptExecutor = new FixedCandidateReceiptExecutor({
+      stageRoot,
+      candidateWorkspaceManager,
+      stageFreshnessValidator
+    });
     const app = createRunnerApp({
       token,
       executor,
       workspaceFileVerifierExecutor,
       verificationBatchExecutor,
+      candidateReceiptExecutor,
       enableLegacyVerifierOperations: false,
       readinessProbe: async () => {
         await assertStageFreshnessServerReady(stageFreshnessSocket);

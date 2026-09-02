@@ -2,11 +2,15 @@ import { readFileSync } from "node:fs";
 import { z } from "zod";
 import {
   parseRunnerCommandVerifierResult,
+  runnerCandidateReceiptSchema,
   parseRunnerVerificationBatchResult,
   parseRunnerWorkspaceFileVerifierResult,
   runnerHealthSchema,
   type IsolatedRunnerOperation,
   type RunnerCodexRequest,
+  type RunnerCandidateReceipt,
+  type RunnerCandidateReceiptRequest,
+  type RunnerCandidateWriterRequest,
   type RunnerCommandVerifierRequest,
   type RunnerCommandVerifierResult,
   type RunnerControlProfile,
@@ -25,6 +29,9 @@ export {
   parseRunnerWorkspaceFileVerifierResult,
   type IsolatedRunnerOperation,
   type RunnerCodexRequest,
+  type RunnerCandidateReceipt,
+  type RunnerCandidateReceiptRequest,
+  type RunnerCandidateWriterRequest,
   type RunnerCommandVerifierRequest,
   type RunnerCommandVerifierResult,
   type RunnerVerificationBatchRequest,
@@ -54,6 +61,8 @@ export interface RunnerClient {
   preflightReadiness(): Promise<void>;
   preflight(operation: IsolatedRunnerOperation): Promise<void>;
   runCodex(input: RunnerCodexRequest): Promise<unknown>;
+  createCandidate?(input: RunnerCandidateWriterRequest): Promise<RunnerCandidateReceipt>;
+  resolveCandidateReceipt?(input: RunnerCandidateReceiptRequest): Promise<RunnerCandidateReceipt>;
   runCommandVerifier(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult>;
   runWorkspaceFileVerifier(input: RunnerWorkspaceFileVerifierRequest): Promise<RunnerWorkspaceFileVerifierResult>;
   runVerificationBatch(input: RunnerVerificationBatchRequest): Promise<RunnerVerificationBatchResult>;
@@ -95,6 +104,14 @@ export class UnavailableRunnerClient implements RunnerClient {
 
   public async runCodex(_input: RunnerCodexRequest): Promise<unknown> {
     throw new RunnerUnavailableError("codex", this.reason);
+  }
+
+  public async createCandidate(_input: RunnerCandidateWriterRequest): Promise<RunnerCandidateReceipt> {
+    throw new RunnerUnavailableError("candidate_writer", this.reason);
+  }
+
+  public async resolveCandidateReceipt(_input: RunnerCandidateReceiptRequest): Promise<RunnerCandidateReceipt> {
+    throw new RunnerUnavailableError("candidate_receipt", this.reason);
   }
 
   public async runCommandVerifier(_input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult> {
@@ -156,6 +173,26 @@ export class HttpRunnerClient implements RunnerClient {
 
   public async runCodex(input: RunnerCodexRequest): Promise<unknown> {
     return this.post("codex", input, Math.max(input.agent.maxRuntimeSeconds * 1_000 + 10_000, 10_000));
+  }
+
+  public async createCandidate(input: RunnerCandidateWriterRequest): Promise<RunnerCandidateReceipt> {
+    await this.preflight("candidate_writer");
+    const result = await this.post("candidate_writer", input, 90_000);
+    try {
+      return runnerCandidateReceiptSchema.parse(result);
+    } catch (error: unknown) {
+      throw new RunnerUnavailableError("candidate_writer", redactText(`runner candidate writer 응답 계약 위반: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
+  public async resolveCandidateReceipt(input: RunnerCandidateReceiptRequest): Promise<RunnerCandidateReceipt> {
+    await this.preflight("candidate_receipt");
+    const result = await this.post("candidate_receipt", input, 15_000);
+    try {
+      return runnerCandidateReceiptSchema.parse(result);
+    } catch (error: unknown) {
+      throw new RunnerUnavailableError("candidate_receipt", redactText(`runner candidate receipt 응답 계약 위반: ${error instanceof Error ? error.message : String(error)}`));
+    }
   }
 
   public async runCommandVerifier(input: RunnerCommandVerifierRequest): Promise<RunnerCommandVerifierResult> {

@@ -49,6 +49,13 @@
 4. 격리된 non-production credential로 one Issue를 candidate-only로 실행하고, seal·verification·Reviewer evidence만 확인한다.
 5. 독립 Reviewer와 사람이 source apply 또는 production rollout을 별도로 승인한다.
 
-현재 단계에서는 1번 운영자 결정이 없으므로 2번의 live provider activation을 수행하지 않는다.
+현재 단계에서는 1번 운영자 결정이 없으므로 live provider activation을 수행하지 않는다.
+
+## 구현된 연결 경계
+
+- Runner는 strict `candidate_writer`와 `candidate_receipt` operation을 분리한다. writer 요청은 Issue/run/계약 binding, logical workspace, scope, 업무 지시문만 받고 raw path·command·environment·credential을 거부한다.
+- `FixedCandidateWriterExecutor`는 runner가 현재 trusted stage와 freshness를 다시 확인한 뒤 private publishing workspace를 만들고, runner 내부에서 주입한 provider에만 그 물리 경로를 전달한다. provider 실패, scope 위반, seal 실패에는 receipt가 없다.
+- 기본 Compose runner는 `candidate_receipt`만 제공하고 `candidate_writer`는 제공하지 않는다. approved manifest만 읽어서는 capability가 열리지 않는다. non-root image, provider-only egress, secret mount/rotation/revoke가 실제로 검증된 provider를 주입한 뒤에만 writer를 연결한다.
+- Worker 기본 조립은 `RunnerCandidateReceiptProvider`를 사용한다. `candidate_required` checkout은 writer capability를 live preflight하고, 부재면 Runtime·lease·비용 예약 전에 `candidate_writer_unavailable`으로 중단한다.
 
 `src/runner/live-writer-config.ts`는 `R2STUDIO_LIVE_WRITER_APPROVAL_MANIFEST_FILE`의 approved JSON manifest를 closed schema로 읽는다. 경로 미설정은 capability 비광고이며, 상대 경로·JSON 오류·draft 상태·비HTTPS origin·mutable image digest·자동 source apply 권한은 fail-closed다. 현재 executor가 없으므로 유효 manifest를 읽어도 runner는 writer/codex capability를 광고하지 않는다.

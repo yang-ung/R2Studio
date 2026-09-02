@@ -1,9 +1,9 @@
 import { z } from "zod";
 import { artifactManifestEntrySchema, relativeArtifactPathSchema } from "./verifier-artifact.js";
 import { runnerGenerationPinSchema, runnerGenerationSchema, runnerWorkspaceReferenceSchema, type RunnerWorkspaceReference } from "./runner-generation.js";
-import { candidateExecutionBindingSchema, candidateGenerationPinSchema } from "./candidate-generation.js";
+import { candidateExecutionBindingSchema, candidateGenerationPinSchema, candidateWorkspaceExecutionRequestSchema } from "./candidate-generation.js";
 
-export const isolatedRunnerOperations = ["codex", "command_verifier", "workspace_file_verifier", "verification_batch"] as const;
+export const isolatedRunnerOperations = ["codex", "command_verifier", "workspace_file_verifier", "verification_batch", "candidate_writer", "candidate_receipt"] as const;
 export type IsolatedRunnerOperation = (typeof isolatedRunnerOperations)[number];
 
 export type { RunnerWorkspaceReference } from "./runner-generation.js";
@@ -114,6 +114,20 @@ export const runnerCandidateReceiptSchema = z.object({
 });
 
 export type RunnerCandidateReceipt = z.infer<typeof runnerCandidateReceiptSchema>;
+
+/**
+ * Worker는 업무 텍스트와 sealed binding만 전달한다. 물리 경로, provider argv, secret은
+ * runner의 closed configuration 밖에서 받지 않아 candidate writer의 실행 표면이 늘어나지 않는다.
+ */
+export const runnerCandidateWriterRequestSchema = z.object({
+  executionId: candidateWorkspaceExecutionRequestSchema.shape.executionId,
+  binding: candidateExecutionBindingSchema,
+  workspace: runnerWorkspaceReferenceSchema,
+  scope: candidateWorkspaceExecutionRequestSchema.shape.scope,
+  instruction: z.string().trim().min(20).max(24_000)
+}).strict();
+
+export type RunnerCandidateWriterRequest = z.infer<typeof runnerCandidateWriterRequestSchema>;
 
 /** current pointer는 batch 시작 시 historical stage pin으로 해석해 response에 고정한다. */
 export const runnerResolvedVerificationTargetSchema = z.discriminatedUnion("kind", [
