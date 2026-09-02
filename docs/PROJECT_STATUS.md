@@ -43,6 +43,8 @@
 | `npm run build` | PASS | Vite production build 통과 |
 | `docker compose config --quiet` | PASS | Compose 계약 파싱 통과 |
 | `npm run test:integration` | PASS — 44 pass, skip 0 | 일회성 PostgreSQL 17 컨테이너에서 role bootstrap, fresh initialize, migration `001`~`043`, auth bootstrap, preprovisioned API를 기동해 검증했다. 기존 개발 Compose volume의 관리자 암호 불일치는 별도 환경 설정 문제로 남아 있다. |
+| `npm run test:e2e:runner` | PASS | 고유 Compose stack에서 stage/candidate exact mount, control-profile baseline, sandbox inspect, orphan scope와 cleanup을 검증했다. |
+| `npm run test:e2e:compose-ready` | PASS | 고유 Compose stack에서 API/Web/Worker readiness와 OCI revision 계약을 검증했다. |
 
 ## 현재 환경 관찰
 
@@ -52,11 +54,10 @@
 
 ## 미충족 조건과 다음 행동
 
-1. **HEAD 기반 Compose E2E**: `npm run test:e2e:runner`, `npm run test:e2e:compose-ready`를 현재 source 기준 격리 stack에서 통과시켜 Docker sandbox와 readiness 경로를 재확인한다.
-2. **개발 Compose 환경 정합성**: 기존 volume의 실제 관리자 DSN을 안전하게 설정하거나 새 개발 volume을 사용한다. 기존 스택 교체는 실행 중 데이터·서비스에 영향을 주므로 운영자 승인 후 수행한다.
-3. **UI 납품 gate 실증**: 1440px·768px·390px screenshot, overflow·keyboard focus·console evidence를 수집하고 구현자와 다른 reviewer가 web UI QA를 판정한다.
-4. **P0-4c 승인 전까지 live writer 금지**: provider, egress, secret reference, immutable non-root image, timeout/revoke/cleanup evidence가 승인·검증되기 전에는 candidate writer capability, provider credential, source apply를 열지 않는다. 상세는 [P0-4c 승인 게이트](P0_4C_APPROVAL_GATE.md)를 따른다.
+1. **개발 Compose 환경 정합성**: 기존 volume의 실제 관리자 DSN을 안전하게 설정하거나 새 개발 volume을 사용한다. 기존 스택 교체는 실행 중 데이터·서비스에 영향을 주므로 운영자 승인 후 수행한다.
+2. **UI 납품 gate 실증**: 1440px·768px·390px screenshot, overflow·keyboard focus·console evidence를 수집하고 구현자와 다른 reviewer가 web UI QA를 판정한다.
+3. **P0-4c 승인 전까지 live writer 금지**: provider, egress, secret reference, immutable non-root image, timeout/revoke/cleanup evidence가 승인·검증되기 전에는 candidate writer capability, provider credential, source apply를 열지 않는다. 상세는 [P0-4c 승인 게이트](P0_4C_APPROVAL_GATE.md)를 따른다.
 
 ## 배포 판단
 
-현재 상태는 내부 개발·검증 계속 단계다. 정적/단위와 최신 소스의 PostgreSQL/API 통합 품질 gate는 통과했으나, 실제 Compose E2E 증거와 P0-4c live writer·프로덕션 격리/증거 보존 경계는 완성되지 않았다. 따라서 `in_review`이며 배포·live provider activation·source apply는 `needs_approval`로 유지한다.
+현재 상태는 내부 개발·검증 계속 단계다. 정적/단위, 최신 소스의 PostgreSQL/API 통합, 실제 Compose E2E 품질 gate는 통과했다. 다만 P0-4c live writer·프로덕션 격리/증거 보존 경계는 완성되지 않았다. 따라서 `in_review`이며 배포·live provider activation·source apply는 `needs_approval`로 유지한다.
