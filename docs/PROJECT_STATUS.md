@@ -55,7 +55,7 @@
 ## 미충족 조건과 다음 행동
 
 1. **개발 Compose 환경 정합성**: 기존 volume의 실제 관리자 DSN을 안전하게 설정하거나 새 개발 volume을 사용한다. 기존 스택 교체는 실행 중 데이터·서비스에 영향을 주므로 운영자 승인 후 수행한다.
-2. **UI 납품 gate 실증**: 1440px·768px·390px screenshot, overflow·keyboard focus·console evidence를 수집하고 구현자와 다른 reviewer가 web UI QA를 판정한다.
+2. **UI 납품 gate 실증 — blocked**: 2026-09-02 브라우저 관찰에서 기본 Web은 `/login`으로 이동했고 비밀번호 입력을 요구했다. 1440px·768px·390px screenshot, overflow·keyboard focus·console evidence를 수집하려면 비밀을 저장하지 않는 authenticated local session 또는 별도 격리 QA stack이 필요하다.
 3. **P0-4c 승인 전까지 live writer 금지**: provider, egress, secret reference, immutable non-root image, timeout/revoke/cleanup evidence가 승인·검증되기 전에는 candidate writer capability, provider credential, source apply를 열지 않는다. 상세는 [P0-4c 승인 게이트](P0_4C_APPROVAL_GATE.md)를 따른다.
 
 ## 배포 판단
