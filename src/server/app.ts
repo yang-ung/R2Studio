@@ -9,7 +9,7 @@ import { executionContractForResponse, executionContractInputSchema, insertIssue
 import { clearIssueReviewSource, hasCurrentPinnedReviewerVerificationBatch, insertIssueCriteria } from "./issue-verification.js";
 import { IssueTransitionError, transitionIssue } from "./issue-state.js";
 import { criteriaFromInput, issueAcceptanceCriteriaInputSchema, listVerifierCatalog } from "../worker/verifiers.js";
-import { WorkspacePolicyError, ensureWorkspaceReference, loadWorkspaceRoots, validateWorkspaceReference, type WorkspaceReference } from "../worker/workspace-policy.js";
+import { DEFAULT_WORKSPACE_ROOT_KEY, WorkspacePolicyError, ensureWorkspaceReference, loadWorkspaceRoots, validateWorkspaceReference, type WorkspaceReference } from "../worker/workspace-policy.js";
 import { redactText, redactValue } from "../shared/redaction.js";
 import { inspectApiReadiness, type ApiReadinessConfig } from "./readiness.js";
 import { createBoundedRateLimitMiddleware, createCorsAllowlistMiddleware, loadApiEdgeSecurityConfig, type ApiEdgeSecurityConfig } from "./edge-security.js";
@@ -452,9 +452,11 @@ export function createApp(poolInput: DatabasePool, options: CreateAppOptions = {
     const input = projectInput.parse(request.body);
     if (input.goalId) await assertGoal(pool, input.goalId);
     // Project는 Issue 실행·Wiki·산출물이 공유하는 repository 단위이므로, 별도 경로를
-    // 지정하지 않은 경우에도 slug 기반 프로젝트 workspace를 반드시 부여한다.
+    // 지정하지 않은 경우에도 현재 runtime이 기본으로 허용하는 root 아래에 workspace를
+    // 부여한다. 존재하지 않는 별도 `projects` root를 암묵적으로 가정하면 API 배포가
+    // 기본 policy와 불일치해 Project 생성 자체가 실패한다.
     const workspace = input.workspace === null
-      ? { rootKey: "projects", relativePath: input.slug }
+      ? { rootKey: DEFAULT_WORKSPACE_ROOT_KEY, relativePath: input.slug }
       : configuredWorkspaceReference(input.workspace);
     // 첫 업무가 존재하지 않는 workspace에서 막히지 않도록, 검증된 허용 root 안에서만 project directory를 준비한다.
     await ensureWorkspaceReference(workspace);
