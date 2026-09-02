@@ -210,6 +210,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 - [ ] command criterion이면 Builder current generation이 포함된 sanitized tree와 일치하고, 재publish 필요 여부를 확인했다.
 - [ ] host Codex bridge 또는 local OAuth가 verifier artifact를 만들었다면 verifier batch 전에 trusted runner stage가 새 raw workspace generation을 재발행했다.
 - [ ] 코드 변경 Issue라면 `candidate_required`를 선택했고, trusted provider가 현재 계약 binding의 sealed receipt를 낼 수 있는지 확인했다. 조사·분석 업무만 `evidence_only`를 선택했다.
+- [ ] `candidate_required`라면 runner health의 `candidate_writer` capability를 확인했다. `candidate_receipt`만 있는 기본 runner는 candidate를 생성하지 않으므로 checkout이 `candidate_writer_unavailable`으로 차단되는 것이 정상이다.
 - [ ] `in_review` 검토라면 Builder run의 exact target·local verifier image ID·original logical workspace·generation·workspace fingerprint pin이 있고, Reviewer 설정 변경이 이를 대체하지 않음을 확인했다.
 - [ ] 반복·시간·비용 상한과 이관 담당자가 있다.
 - [ ] 위험 action과 승인 지점이 표시되어 있다.

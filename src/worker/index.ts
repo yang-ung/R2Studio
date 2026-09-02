@@ -1,13 +1,15 @@
 import { assertRuntimeDatabaseRole, createPool } from "../server/db.js";
 import { redactValue } from "../shared/redaction.js";
-import { RUNNER_STARTUP_WAIT_MS_ENV, waitForConfiguredRunnerReady } from "./runner-client.js";
+import { RUNNER_STARTUP_WAIT_MS_ENV, createRunnerClientFromEnvironment, waitForConfiguredRunnerReady } from "./runner-client.js";
+import { RunnerCandidateReceiptProvider } from "./candidate-receipt-provider.js";
 import { startWorkerHealthServer, WorkerRuntimeHealth, workerHealthPortFromEnvironment } from "./health-server.js";
 import { WorkerScheduler, workerDurationFromEnvironment } from "./scheduler.js";
 import { CompanyWorker } from "./worker.js";
 
 const pool = createPool();
 await assertRuntimeDatabaseRole(pool, "r2studio_worker");
-const worker = new CompanyWorker(pool);
+const runnerClient = createRunnerClientFromEnvironment();
+const worker = new CompanyWorker(pool, undefined, runnerClient, new RunnerCandidateReceiptProvider(runnerClient));
 const intervalMs = workerDurationFromEnvironment(process.env.WORKER_TICK_MS, 30_000, "WORKER_TICK_MS");
 const shutdownTimeoutMs = workerDurationFromEnvironment(process.env.WORKER_SHUTDOWN_TIMEOUT_MS, 90_000, "WORKER_SHUTDOWN_TIMEOUT_MS");
 // stage snapshot의 30초 upper bound와 runner 기동 시간을 포함해야 profile 동시 기동이

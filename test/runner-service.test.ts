@@ -11,6 +11,8 @@ import { FixedCommandVerifierExecutor, type CommandVerifierExecutionOptions, typ
 import { FixedVerificationBatchExecutor } from "../src/runner/verification-batch-executor.js";
 import { FixedWorkspaceFileVerifierExecutor } from "../src/runner/workspace-file-executor.js";
 import { CandidateWorkspaceManager } from "../src/runner/candidate-workspace.js";
+import type { CandidateReceiptExecutor } from "../src/runner/candidate-receipt.js";
+import type { CandidateWriterExecutor } from "../src/runner/candidate-writer-executor.js";
 import { CONTROL_PLANE_VERIFIER_PROFILE_EVIDENCE } from "../src/runner/control-plane-verifier-profile.js";
 import { RunnerRequestError } from "../src/runner/contracts.js";
 import { stageRunnerWorkspaces } from "../src/runner/workspace-stage.js";
@@ -19,6 +21,7 @@ import { fingerprintVerifierWorkspace } from "../src/shared/verifier-workspace.j
 import { VERIFIER_REGISTRY_DIGEST, verifierDefinitionDigest } from "../src/shared/verifier-registry.js";
 import { candidateGenerationPinFromManifest } from "../src/shared/candidate-generation.js";
 import type { RunnerCommandVerifierRequest, RunnerCommandVerifierResult, RunnerVerificationBatchRequest, RunnerVerificationBatchResult, RunnerWorkspaceFileVerifierRequest, RunnerWorkspaceFileVerifierResult } from "../src/shared/runner-contract.js";
+import type { RunnerCandidateReceipt, RunnerCandidateReceiptRequest, RunnerCandidateWriterRequest } from "../src/shared/runner-contract.js";
 
 const token = "0123456789abcdef0123456789abcdef";
 const emptyHash = createHash("sha256").update("").digest("hex");
@@ -70,6 +73,71 @@ class RecordingStageFreshnessValidator implements StageFreshnessValidator {
     }
   }
 }
+
+test("candidate writer와 receipt는 closed request만 받고 writer executor가 있을 때만 capability를 광고한다", async () => {
+  const commandExecutor = new RecordingExecutor();
+  const receipt = candidateReceiptFixture();
+  const writerRequests: RunnerCandidateWriterRequest[] = [];
+  const candidateWriterExecutor: CandidateWriterExecutor = {
+    async assertAvailable() {},
+    async create(input) {
+      writerRequests.push(input);
+      return receipt;
+    }
+  };
+  const candidateReceiptExecutor: CandidateReceiptExecutor = {
+    async resolve(input: RunnerCandidateReceiptRequest) {
+      assert.equal(input.executionId, receipt.pin.executionId);
+      return receipt;
+    }
+  };
+  const runner = await startRunner(createRunnerApp({ token, executor: commandExecutor, candidateWriterExecutor, candidateReceiptExecutor, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }));
+  try {
+    const health = await fetch(`${runner.baseUrl}/v1/health`, { headers: authorizationHeaders() });
+    const healthBody = await health.json() as { capabilities: string[] };
+    assert.deepEqual(healthBody.capabilities, ["command_verifier", "candidate_receipt", "candidate_writer"]);
+
+    const candidateRequest = candidateWriterRequest();
+    const created = await fetch(`${runner.baseUrl}/v1/jobs`, { method: "POST", headers: authorizationHeaders(), body: JSON.stringify(candidateRequest) });
+    assert.equal(created.status, 200);
+    assert.deepEqual((await created.json() as { result: RunnerCandidateReceipt }).result, receipt);
+    assert.deepEqual(writerRequests, [candidateRequest.payload]);
+
+    const malformed = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify({ ...candidateRequest, payload: { ...candidateRequest.payload, rawPath: "/host/source", command: ["sh"] } })
+    });
+    assert.equal(malformed.status, 400);
+    assert.equal(writerRequests.length, 1);
+
+    const resolved = await fetch(`${runner.baseUrl}/v1/jobs`, {
+      method: "POST",
+      headers: authorizationHeaders(),
+      body: JSON.stringify({ version: 1, operation: "candidate_receipt", payload: { executionId: receipt.pin.executionId, binding: receipt.pin.binding, requireCurrentParent: true } })
+    });
+    assert.equal(resolved.status, 200);
+    assert.deepEqual((await resolved.json() as { result: RunnerCandidateReceipt }).result, receipt);
+  } finally {
+    await runner.close();
+  }
+});
+
+test("candidate writer provider 준비 확인이 실패하면 health가 writer capability를 광고하지 않는다", async () => {
+  const executor = new RecordingExecutor();
+  const candidateWriterExecutor: CandidateWriterExecutor = {
+    async assertAvailable() { throw new Error("provider credential mount unavailable"); },
+    async create() { throw new Error("unreachable"); }
+  };
+  const runner = await startRunner(createRunnerApp({ token, executor, candidateWriterExecutor, maxConcurrentJobs: 1, maxTimeoutMs: 120_000 }));
+  try {
+    const response = await fetch(`${runner.baseUrl}/v1/health`, { headers: authorizationHeaders() });
+    const body = await response.json() as { capabilities: string[] };
+    assert.deepEqual(body.capabilities, ["command_verifier"]);
+  } finally {
+    await runner.close();
+  }
+});
 
 test("runner는 bearer 인증과 strict request 계약을 child 실행 전에 강제한다", async () => {
   const executor = new RecordingExecutor();
@@ -851,6 +919,51 @@ function verificationBatchRequest(overrides: Partial<RunnerVerificationBatchRequ
         { criterionId: "report", verifierKey: "workspace.file.v1", verifierDefinitionDigest: verifierDefinitionDigest("workspace.file.v1")!, artifactPath: "report.md" }
       ],
       ...overrides
+    }
+  };
+}
+
+function candidateWriterRequest(): { version: 1; operation: "candidate_writer"; payload: RunnerCandidateWriterRequest } {
+  const receipt = candidateReceiptFixture();
+  return {
+    version: 1,
+    operation: "candidate_writer",
+    payload: {
+      executionId: receipt.pin.executionId,
+      binding: receipt.pin.binding,
+      workspace: receipt.pin.workspace,
+      scope: { includePaths: ["src"], excludePaths: [] },
+      instruction: "src 범위 안에서 수락 조건을 만족하는 최소 변경을 만들고 검증 가능한 후보를 남깁니다."
+    }
+  };
+}
+
+function candidateReceiptFixture(): RunnerCandidateReceipt {
+  const executionId = "00000000-0000-4000-8000-000000000721";
+  const binding = {
+    issueId: "00000000-0000-4000-8000-000000000722",
+    heartbeatRunId: "00000000-0000-4000-8000-000000000723",
+    executionContractRevision: 1,
+    executionContractDigest: "a".repeat(64)
+  };
+  const workspace = { rootKey: "projects", relativePath: "default" };
+  return {
+    pin: {
+      executionId,
+      binding,
+      inputGeneration: {
+        generationId: "00000000-0000-4000-8000-000000000724",
+        contentSha256: "b".repeat(64),
+        stageFormatVersion: 1,
+        workspace,
+        workspaceFingerprint: "c".repeat(64)
+      },
+      workspace,
+      scopeSha256: "d".repeat(64),
+      generation: { generationId: executionId, contentSha256: "e".repeat(64), stageFormatVersion: 1 },
+      workspaceFingerprint: "f".repeat(64),
+      changeManifestSha256: "1".repeat(64),
+      manifestSha256: "2".repeat(64)
     }
   };
 }

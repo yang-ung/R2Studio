@@ -1,18 +1,22 @@
 import { timingSafeEqual } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
-import { runnerHealthSchema, type IsolatedRunnerOperation, type RunnerCommandVerifierRequest, type RunnerVerificationBatchRequest, type RunnerWorkspaceFileVerifierRequest } from "../shared/runner-contract.js";
+import { runnerHealthSchema, type IsolatedRunnerOperation, type RunnerCandidateReceiptRequest, type RunnerCandidateWriterRequest, type RunnerCommandVerifierRequest, type RunnerVerificationBatchRequest, type RunnerWorkspaceFileVerifierRequest } from "../shared/runner-contract.js";
 import { VERIFIER_REGISTRY_DIGEST } from "../shared/verifier-registry.js";
 import { CONTROL_PLANE_VERIFIER_PROFILE_EVIDENCE } from "./control-plane-verifier-profile.js";
 import { RunnerRequestError, runnerJobRequestSchema } from "./contracts.js";
 import type { CommandVerifierExecutor } from "./verifier-executor.js";
 import type { VerificationBatchExecutor } from "./verification-batch-executor.js";
 import type { WorkspaceFileVerifierExecutor } from "./workspace-file-executor.js";
+import type { CandidateReceiptExecutor } from "./candidate-receipt.js";
+import type { CandidateWriterExecutor } from "./candidate-writer-executor.js";
 
 export interface RunnerAppOptions {
   token: string;
   executor: CommandVerifierExecutor;
   workspaceFileVerifierExecutor?: WorkspaceFileVerifierExecutor;
   verificationBatchExecutor?: VerificationBatchExecutor;
+  candidateReceiptExecutor?: CandidateReceiptExecutor;
+  candidateWriterExecutor?: CandidateWriterExecutor;
   enableLegacyVerifierOperations?: boolean;
   readinessProbe?: () => Promise<boolean>;
   stagePublisher?: () => Promise<unknown>;
@@ -49,6 +53,8 @@ export function createRunnerApp(options: RunnerAppOptions): express.Express {
       if (options.workspaceFileVerifierExecutor) capabilities.push("workspace_file_verifier");
     }
     if (ready && options.verificationBatchExecutor) capabilities.push("verification_batch");
+    if (ready && options.candidateReceiptExecutor) capabilities.push("candidate_receipt");
+    if (ready && options.candidateWriterExecutor && await probeCandidateWriter(options.candidateWriterExecutor)) capabilities.push("candidate_writer");
     response.json(runnerHealthSchema.parse({
       version: 1,
       ready,
@@ -89,6 +95,14 @@ export function createRunnerApp(options: RunnerAppOptions): express.Express {
           if (!options.verificationBatchExecutor) throw new RunnerRequestError(409, "runner가 verification batch capability를 제공하지 않습니다.");
           return options.verificationBatchExecutor.execute(parsed.data.payload as RunnerVerificationBatchRequest);
         }
+        if (parsed.data.operation === "candidate_receipt") {
+          if (!options.candidateReceiptExecutor) throw new RunnerRequestError(409, "runner가 candidate receipt capability를 제공하지 않습니다.");
+          return options.candidateReceiptExecutor.resolve(parsed.data.payload as RunnerCandidateReceiptRequest);
+        }
+        if (parsed.data.operation === "candidate_writer") {
+          if (!options.candidateWriterExecutor) throw new RunnerRequestError(409, "runner가 candidate writer capability를 제공하지 않습니다.");
+          return options.candidateWriterExecutor.create(parsed.data.payload as RunnerCandidateWriterRequest);
+        }
         throw new RunnerRequestError(409, "runner가 codex capability를 제공하지 않습니다.");
       });
       response.status(200).json({ result });
@@ -109,6 +123,15 @@ export function createRunnerApp(options: RunnerAppOptions): express.Express {
     response.status(status).json({ error: status === 413 ? "payload_too_large" : "invalid_request" });
   });
   return app;
+}
+
+async function probeCandidateWriter(executor: CandidateWriterExecutor): Promise<boolean> {
+  try {
+    await executor.assertAvailable();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function probeReadiness(readinessProbe: RunnerAppOptions["readinessProbe"]): Promise<boolean> {

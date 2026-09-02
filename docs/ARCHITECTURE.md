@@ -190,6 +190,7 @@ command와 workspace file verifier는 같은 client의 단일 `verification_batc
 - Issue Builder Runtime의 `allowedTools`는 계약 값으로 축소되고 timeout도 계약 상한으로 축소된다. 그러나 `allowedTools`는 외부 행동 adapter·OS 권한 allowlist 전체를 대체하지 않는다.
 - 실행 계약의 scope include/exclude는 prompt와 checkpoint 정책이다. P0-4a/4b.0 candidate primitive는 sealed output의 **변경 경로**를 후검사하고 producer metadata를 content digest에 묶으며, P0-4b.1은 그 full sealed pin을 exact read-only verifier target으로 사용한다. P0-4b.2는 receipt binding과 DB evidence equality를 만들지만 Runtime filesystem syscall·읽기 범위·DNS/network egress를 OS 수준에서 containment하지 않으며 live writer/provider 권한도 만들지 않는다.
 - Builder의 고위험 계약과 외부 action 예산은 자동 실행하지 않고 checkout 전에 막는다. 승인 record·action accounting·idempotency가 생기기 전에는 이를 해제할 수 없다.
+- `candidate_required`는 Worker의 `RunnerCandidateReceiptProvider`가 checkout 전에 runner `candidate_writer` capability를 확인한다. Runner는 strict request에서 binding·logical workspace·scope·업무 지시문만 받고, 실제 provider에는 runner가 만든 private candidate publishing workspace만 전달한다. 기본 Compose runner는 sealed manifest read-only receipt만 제공하며 writer provider·credential·egress는 P0-4c 승인 전까지 연결하지 않는다.
 
 프로덕션 요구사항은 [보안 모델](SECURITY.md)을 따른다.
 
