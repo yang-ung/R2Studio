@@ -1,7 +1,9 @@
 # 프로젝트 개발 현황
 
-기준일: 2026-09-02  
-소스 기준: `a1db778` (`feat: unify dashboard with shadcn UI`)  
+기준일: 2026-09-02
+
+소스 기준: `39bd6c0` (`feat: add Prime continuity capabilities (#1)`)
+
 제품 단계: `0.1.0` 내부 운영 프로토타입 — 프로덕션 승격 불가
 
 이 문서는 현재 checkout의 코드·migration·자동 검증 결과를 운영 판단용으로 요약한다. 구현 완료와 현재 환경에서 재검증 완료는 구분한다. 세부 계약은 [아키텍처](ARCHITECTURE.md), [운영 가이드](OPERATIONS.md), [보안 모델](SECURITY.md), 후속 범위는 [로드맵](ROADMAP.md)을 따른다.
@@ -15,6 +17,7 @@
 | 후보 변경 경계 | 부분 구현 | candidate workspace seal, strict receipt, writer/receipt operation과 승인 manifest parser가 있다. 기본 Worker에는 live provider credential·writer executor를 연결하지 않으며 `candidate_required`는 fail-closed한다. |
 | 데이터·권한 | 부분 구현 | API/Worker/migrator/bootstrap DB role 분리, tenant RLS, tenant reference 무결성, ACL/default-ACL/SECURITY DEFINER/migration checksum drift fail-closed, bootstrap binding lifecycle을 구현했다. |
 | 직원 운영 | 구현 | prompt profile revision, project-scoped Wiki, 역할별 Skill, heartbeat 정책, 협업 handoff와 대표 회의/분해 흐름을 제공한다. |
+| Prime continuity | 부분 구현 | verifier PASS 근거에 결속한 learning proposal, Issue 기반 inbox receipt, Goal/run 읽기 모델을 제공한다. proposal의 활성화·rollback은 owner 승인만 가능하며, 메시지는 실행 권한·계약·완료 근거를 바꾸지 못한다. |
 | 프로젝트 납품 | 부분 구현 | 대표가 검증된 Issue를 집계해 Project/Goal을 완료 처리한다. `web_game`은 gameplay QA, `web_app`과 `web_game`은 독립 web UI QA gate를 추가로 요구한다. |
 | 운영 UI | 구현 | Issue 중심 보드·상세 탭·활동·댓글·Wiki·Skill·프로젝트 gate를 React 대시보드에서 제공한다. 2026-09-02에 shadcn 스타일의 공통 UI로 통합했다. |
 
@@ -27,6 +30,7 @@
 - 게임 개발과 웹 UI 품질을 위한 provenance 포함 Skill 카탈로그와 역할별 기본 배정을 추가했다.
 - candidate writer 요청과 receipt 요청을 분리하고 sealed workspace에서만 receipt를 만들도록 경계를 강화했다. 이 경계는 실제 provider 실행 권한이 아니다.
 - 대시보드의 Issue 상세·활동·보드 화면을 정리하고 최근 UI 스타일을 통합했다.
+- Prime continual harness와 A2A의 안전한 일부를 추가했다. 학습 제안은 PASS evidence와 owner 승인에 결속하고, inbox receipt와 Goal timeline은 상태 전이 권한과 분리한다. persistent REPL·자율 source apply는 범위 밖이다.
 
 ## 검증 기준선
 
@@ -35,7 +39,7 @@
 | 명령 | 결과 | 해석 |
 |---|---|---|
 | `npm run typecheck` | PASS | server와 web TypeScript 정적 검증 통과 |
-| `npm test` | PASS — 194 pass, 40 skipped | 단위·정적 회귀는 통과했다. skip 40건은 PostgreSQL/API 의존 통합 테스트이므로 통합 통과 근거가 아니다. |
+| `npm test` | PASS — 200 pass, 44 skipped | 단위·정적 회귀는 통과했다. skip 44건은 PostgreSQL/API 의존 통합 테스트이므로 통합 통과 근거가 아니다. |
 | `npm run build` | PASS | Vite production build 통과 |
 | `docker compose config --quiet` | PASS | Compose 계약 파싱 통과 |
 | `npm run test:integration` | BLOCKED — 0/40 pass | localhost PostgreSQL의 관리자 인증이 테스트 기본 DSN과 달라 모든 테스트가 시작 단계에서 `password authentication failed for user \"postgres\"`로 실패했다. 기능 실패로 판정하지 않았으며, 통합 검증 미완료 상태다. |
