@@ -54,6 +54,8 @@ Company
 | `project_delivery_gates` | 제품 유형별 최종 납품 게이트 | `(project_id, kind)` 복합 키. `web_game`의 `gameplay_qa`는 사용자 플레이 수용을, `web_game`·`web_app`의 `web_ui_qa`는 독립 browser evidence를 결속 |
 | `wiki_pages` | 장기 지식 | 자율 지식은 Project/repository에 결속된 `project` scope, 중요 지식만 승인 후 저장 |
 | `memory_proposals` | 중요 지식 승인 후보 | confidence 0–1, Project가 없거나 외부·권한·보안 관련 후보만 pending |
+| `learning_proposals` | verifier PASS에 결속된 continual-harness 개선 후보 | `memory | prompt_profile | skill | subagent_spec`; human 결정 전에는 Runtime에 적용되지 않음 |
+| `agent_inbox_receipts` | 협업 handoff의 전달·수신 receipt | `queued → delivered → acknowledged → acted` CAS 상태; 메시지는 완료 근거가 아님 |
 | `skills` | 버전형 실행 지침 | 회사·slug·version 고유, 승인 후 배정 가능. 외부 큐레이션 Skill은 출처·URL·commit SHA·라이선스·선정 이유·목표·JSON 수락 기준·검증 계획·추천 역할을 함께 고정한다. `041`은 웹 디자인 시스템·시각 구성·접근성·독립 Finish Gate Skill을 추가한다. |
 | `approvals` | 고위험/완료/예산/Skill 승인 | pending/approved/rejected. Project/Goal의 저위험 내부 완료 집계에는 Approval을 만들지 않는다. |
 | `activity_events` | Issue 중심 활동 기록 | agent actor 또는 human `actor_principal_id`, 상태 version, review decision·checkout blocker payload를 append-oriented로 저장; DB 수준 불변성은 아직 강제하지 않음 |
@@ -103,7 +105,7 @@ Worker는 Runtime을 호출하기 전에 현재 계약의 SHA-256을 재계산�
 
 `issues.acceptance_criteria`는 기존 API를 위한 설명 문자열 snapshot이다. 실행 gate의 권위 값은 `issue_acceptance_criteria`의 현재 `criteria_revision` row다. 구조화 criterion은 `criterion_id`, 설명, source-controlled `verifier_key`, JSON config를 가진다. 현재 key는 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`이다. command verifier는 Worker에서 cwd를 열어 실행하지 않고 Project 또는 담당 Agent의 logical workspace reference, UUID request ID, criterion contract digest와 key/digest를 authenticated runner의 단일 batch에 보낸다. `workspace.file.v1`도 Worker가 artifact metadata·realpath·manifest SHA-256·source fingerprint를 만들지 않고 strict key/digest·artifact path·logical workspace만 보낸다. runner가 sanitized stage fingerprint를 계산하고 artifact manifest를 만든다. bundled runner는 registry에서 고정 `npm.*` timeout을 선택해 임시 snapshot에서 실행하고 file artifact는 read-only stage에서 직접 캡처한다. legacy raw `workspace_path`만 남은 Runtime은 실행하지 않는다.
 
-모든 batch는 `npm.typecheck.v1` control-plane baseline을 먼저 실행한다. `environment_fingerprint` JSON에는 기존 runner 값과 함께 `controlProfile` 및 `controlProfileReceipt`를 저장한다. receipt는 실제 baseline의 definition digest, generation/workspace fingerprint, pass/exit code, duration, stdout/stderr hash를 보존한다. 새 DB column이나 migration은 없으며, Builder/Reviewer load query와 application gate가 해당 JSON을 strict schema로 다시 검증한다.
+command criterion이 있는 batch는 `npm.typecheck.v1` control-plane baseline을 먼저 실행한다. `workspace.file.v1`만 있는 batch는 profile receipt 없이 artifact evidence만 저장한다. command batch의 `environment_fingerprint` JSON에는 기존 runner 값과 함께 `controlProfile` 및 `controlProfileReceipt`를 저장한다. receipt는 실제 baseline의 definition digest, generation/workspace fingerprint, pass/exit code, duration, stdout/stderr hash를 보존한다. 새 DB column이나 migration은 없으며, Builder/Reviewer load query와 application gate가 해당 JSON을 strict schema로 다시 검증한다.
 
 문자열 배열로 생성한 기존 Issue는 migration `009_issue_verifier_registry.sql`이 `ac-001` 형식 legacy row로 backfill한다. 원문은 보존하지만 `verifier_key = NULL`이므로 Worker와 Reviewer 모두 fail-closed 한다. 운영자는 `PUT /api/issues/:id/acceptance-criteria`로 `todo | blocked | failed` Issue에 새 revision을 추가한다. 과거 revision과 verifier 결과는 audit을 위해 남는다.
 

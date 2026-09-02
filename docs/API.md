@@ -188,7 +188,7 @@ Project 생성 본문은 raw host path 대신 선택적인 logical workspace를 
 }
 ```
 
-`workspace`는 `null`일 수 있다. 설정하면 `rootKey`와 `relativePath`만 포함해야 하며, `relativePath`의 절대 경로, `..`, 역슬래시, 빈/`.` segment는 거부된다. `rootKey`는 API process의 `R2STUDIO_WORKSPACE_ROOTS_JSON`에 있어야 한다. 생성 API는 검증된 허용 root 안에서 project directory를 함께 준비한다. 실제 directory·`realpath` containment·symlink escape 검사는 Worker가 아닌 trusted runner stage에서 수행된다. `deliveryProfile`은 `standard`(기본) 또는 `web_game`이다. `engineProfile`은 `auto | vanilla_canvas | phaser_2d | godot_2d | unity_3d`이며 기본값은 `auto`다. 이 값은 프로젝트의 기술 전제로 Worker prompt에 들어가며 실행 권한을 바꾸지 않는다. `web_game` 생성은 영속 `gameplay_qa` 납품 게이트를 같이 만들며, 응답과 `GET /projects`는 `workspaceRootKey`, `workspaceRelativePath`, `deliveryProfile`, `engineProfile`을 반환한다. 이전 `workspacePath` 입력은 더 이상 허용하지 않는다.
+`workspace`는 `null`일 수 있다. 설정하면 `rootKey`와 `relativePath`만 포함해야 하며, `relativePath`의 절대 경로, `..`, 역슬래시, 빈/`.` segment는 거부된다. `rootKey`는 API process의 `R2STUDIO_WORKSPACE_ROOTS_JSON`에 있어야 한다. `null`이면 기본 허용 root(`agents`) 아래 `<project-slug>` logical workspace를 생성한다. 생성 API는 검증된 허용 root 안에서 project directory를 함께 준비한다. 실제 directory·`realpath` containment·symlink escape 검사는 Worker가 아닌 trusted runner stage에서 수행된다. `deliveryProfile`은 `standard`(기본) 또는 `web_game`이다. `engineProfile`은 `auto | vanilla_canvas | phaser_2d | godot_2d | unity_3d`이며 기본값은 `auto`다. 이 값은 프로젝트의 기술 전제로 Worker prompt에 들어가며 실행 권한을 바꾸지 않는다. `web_game` 생성은 영속 `gameplay_qa` 납품 게이트를 같이 만들며, 응답과 `GET /projects`는 `workspaceRootKey`, `workspaceRelativePath`, `deliveryProfile`, `engineProfile`을 반환한다. 이전 `workspacePath` 입력은 더 이상 허용하지 않는다.
 
 `GET /projects/:id/pipeline`은 Issue 제목·역할·부모 관계와 실제 DB evidence를 사용해 `기획`, `구현`, `독립 검증`, `릴리스 점검`, `후속 업무`를 분류한다. 각 단계는 Issue별 담당자·상태와 heartbeat run, verifier run/PASS, work product, meeting, handoff 수를 반환한다. 이는 계획 문장이 아니라 이미 저장된 실행 이력의 읽기 모델이다. `web_game` Project의 `gameplayQa`는 `project_delivery_gates`에서 읽는다. 대표는 `pending → running`으로 QA Issue를 자동 배정하고, 그 Issue가 독립 verifier를 통과해 `done`이면 `needs_approval`로 전이한다. 실제 재미·조작감 수용은 자동화하지 않으며, owner/approver가 `POST /projects/:id/gameplay-qa/approve`에 10자 이상 `decisionNote`를 남길 때만 `passed`가 된다. Project 완료 집계는 이 gate가 `passed`가 아니면 거부된다.
 
@@ -250,7 +250,7 @@ Issue 생성 본문:
 
 `acceptanceCriteria`와 `executionContract`는 모두 필수다. `acceptanceCriteria`는 하나 이상이어야 하며, 빈 배열·객체/문자열 혼합·중복 criterion ID·미등록 `verifierKey`는 `400`으로 거부된다. 구조화 criterion은 `id`, `description`, `verifierKey`, `verifierConfig`를 가진다. 허용 key는 `GET /api/verifiers`가 반환하며 현재 `workspace.file.v1`, `npm.typecheck.v1`, `npm.test.v1`, `npm.build.v1`이다. criterion 입력은 명령·인자·환경을 정할 수 없다. 모든 등록 verifier는 Builder의 Project 또는 Issue 담당 Agent logical workspace reference와 criterion ID/key/definition digest를 trusted runner의 단일 `verification_batch`에 전달하며 Worker 안에서 실행하지 않는다. `workspace.file.v1`만 안전한 `artifactPath`를 추가한다. source fingerprint·artifact metadata·realpath·manifest SHA-256·generation provenance는 runner만 수행한다. runner endpoint/token/`verification_batch` capability 부재는 checkout에서 fail-closed하며, bundled runner는 persistent stager control probe가 실패해도 health `ready=false`와 빈 capability를 반환한다. Builder가 logical workspace를 current generation에서 해석하지 못하거나 raw source/current pointer freshness가 맞지 않으면 verifier batch가 fail-closed해 `in_review` 승격을 막는다.
 
-모든 batch는 criterion 목록과 무관하게 `npm.typecheck.v1` control-plane baseline을 먼저 실행한다. 이 baseline은 candidate `tsconfig` 없이 image-owned compiler config와 baked reference suite를 사용한다. `npm.build.v1`은 fixed Vite config와 `web/src/main.tsx` entry를 사용하고, `npm.test.v1`은 같은 suite 뒤 candidate test corpus를 실행한다. response에는 profile `{ id, digest, suiteDigest, trustLevel }`와 실제 baseline PASS receipt가 포함되며 candidate test assertion의 강도는 profile의 독립 증거가 아니다.
+command criterion을 포함한 batch는 `npm.typecheck.v1` control-plane baseline을 먼저 실행한다. `workspace.file.v1`만 가진 batch는 baseline 없이 artifact manifest만 반환한다. baseline은 candidate `tsconfig` 없이 image-owned compiler config와 baked reference suite를 사용한다. `npm.build.v1`은 fixed Vite config와 `web/src/main.tsx` entry를 사용하고, `npm.test.v1`은 같은 suite 뒤 candidate test corpus를 실행한다. command batch response에는 profile `{ id, digest, suiteDigest, trustLevel }`와 실제 baseline PASS receipt가 포함되며 candidate test assertion의 강도는 profile의 독립 증거가 아니다.
 
 `executionContract`는 다음을 모두 가져야 한다.
 
@@ -466,3 +466,8 @@ Wiki의 `scope`는 `company | department | agent | project`, `authority`는 `pol
 ## 호환성과 변경 정책
 
 현재 API는 version prefix가 없는 `v0`이다. 호환성을 깨는 변경 전에는 `/api/v1` 도입, OpenAPI 생성, 오류 코드 표준화가 선행되어야 한다. DB column이나 내부 enum을 API 계약으로 암묵적으로 노출하지 않는다.
+# Prime continuity API
+
+- `GET /api/goals/:id/timeline`: Goal의 Issue, 최신 checkpoint, run, 현재 계약 예산 사용량을 읽기 전용으로 반환한다.
+- `GET|POST /api/learning-proposals`, `POST /api/learning-proposals/:id/:decision`: PASS verifier와 execution-contract revision/digest에 결속된 학습 후보를 조회·제안·approve/reject/rollback한다. approve는 target별 Wiki/prompt profile/Skill/subagent spec revision을 적용하며, Runtime은 이 endpoint를 호출할 수 없다.
+- `PATCH /api/agent-inbox/:handoffId`: `queued → delivered → acknowledged → acted`의 순방향 CAS 상태만 바꾼다. 다른 회사의 receipt는 404이며 collaboration handoff나 Issue 상태를 직접 바꾸지 않는다.

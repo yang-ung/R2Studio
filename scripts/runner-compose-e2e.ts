@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -152,6 +152,9 @@ async function runPositiveStack(): Promise<void> {
     await writeArtifact(stack, "positive-current-stage-sandbox-inspect.json", JSON.stringify(currentStageSandbox, null, 2));
 
     const response = await parseRunnerResponse(await currentStageRunningRequest.wait);
+    // assertion 이전에도 runner 응답을 남겨 CI에서 sandbox verifier의 실제 실패 원인을
+    // 재현 없이 판별할 수 있게 한다.
+    await writeArtifact(stack, "positive-current-stage-batch-response.json", JSON.stringify(response.body, null, 2));
     assert.equal(response.status, 200, "positive current-stage runner batch는 HTTP 200이어야 합니다.");
     const body = asRecord(response.body, "positive current-stage runner batch response body");
     const result = runnerVerificationBatchResultSchema.parse(body.result);
@@ -169,8 +172,6 @@ async function runPositiveStack(): Promise<void> {
     assert.equal(result.results[0]?.verifierKey, "npm.test.v1");
     assert.equal(result.results[0]?.outcome, "pass");
     assert.equal(result.results[0]?.exitCode, 0);
-    await writeArtifact(stack, "positive-current-stage-batch-response.json", JSON.stringify(response.body, null, 2));
-
     await waitForNoSandbox(stack);
 
     const stagePinRequest = verificationBatchRequest({
@@ -260,17 +261,31 @@ async function runNegativeStack(): Promise<void> {
     await startStack(stack);
     await waitForRunnerReady(stack);
 
-    // artifact-only request도 batch baseline을 우회하지 않는다는 실제 Engine regression이다.
-    const response = await invokeRunnerRequest(stack, verificationBatchRequest({
+    // file-only batch는 command profile을 실행하지 않는다. artifact evidence가 실제
+    // runner 경로에서 독립 실행됨을 먼저 확인한다.
+    const artifactResponse = await invokeRunnerRequest(stack, verificationBatchRequest({
       criterionId: "readme-artifact",
       verifierKey: "workspace.file.v1",
       artifactPath: "README.md"
     }), "negative artifact-only batch");
-    assert.equal(response.status, 422, "candidate TypeScript 오류가 있는 artifact-only batch는 baseline에서 HTTP 422여야 합니다.");
-    const body = asRecord(response.body, "negative runner batch response body");
-    assert.equal(body.error, "invalid_runner_job");
-    assert.equal("result" in body, false, "실패 batch가 PASS evidence를 반환하면 안 됩니다.");
-    await writeArtifact(stack, "negative-batch-response.json", JSON.stringify(response.body, null, 2));
+    await writeArtifact(stack, "negative-artifact-batch-response.json", JSON.stringify(artifactResponse.body, null, 2));
+    assert.equal(artifactResponse.status, 200, "artifact-only batch는 command baseline 없이 HTTP 200이어야 합니다.");
+    const artifactBody = asRecord(artifactResponse.body, "negative artifact-only runner batch response body");
+    const artifactResult = runnerVerificationBatchResultSchema.parse(artifactBody.result);
+    assert.equal(artifactResult.controlProfileReceipt, null);
+    assert.equal(artifactResult.results[0]?.outcome, "pass");
+
+    // command criterion은 같은 candidate의 TypeScript 결함을 fixed profile baseline에서
+    // 거부해야 한다. artifact-only fast path가 command gate까지 넓어지지 않는지 확인한다.
+    const commandResponse = await invokeRunnerRequest(stack, verificationBatchRequest({
+      criterionId: "negative-typecheck",
+      verifierKey: "npm.typecheck.v1"
+    }), "negative command baseline batch");
+    await writeArtifact(stack, "negative-command-batch-response.json", JSON.stringify(commandResponse.body, null, 2));
+    assert.equal(commandResponse.status, 422, "candidate TypeScript 오류가 있는 command batch는 baseline에서 HTTP 422여야 합니다.");
+    const commandBody = asRecord(commandResponse.body, "negative command runner batch response body");
+    assert.equal(commandBody.error, "invalid_runner_job");
+    assert.equal("result" in commandBody, false, "실패 command batch가 PASS evidence를 반환하면 안 됩니다.");
     await waitForNoSandbox(stack);
   } catch (error: unknown) {
     failed = true;
@@ -286,9 +301,12 @@ async function createStack(kind: CandidateKind): Promise<E2eStack> {
   const candidateProject = join(candidateRoot, "project");
   const agentsRoot = join(candidateRoot, "agents");
   const emptyEnvFile = join(candidateRoot, "compose.env");
+  // GitHub-hosted Docker는 host UID를 그대로 쓰지 않을 수 있다. source를 read-only
+  // bind mount하는 trusted stager가 임시 root를 traverse할 수 있게 fixture만 0755로 둔다.
+  await chmod(candidateRoot, 0o755);
   await Promise.all([
-    mkdir(candidateProject, { recursive: true, mode: 0o700 }),
-    mkdir(agentsRoot, { recursive: true, mode: 0o700 }),
+    mkdir(candidateProject, { recursive: true, mode: 0o755 }),
+    mkdir(agentsRoot, { recursive: true, mode: 0o755 }),
     // --env-file를 명시해 사용자의 repository .env가 E2E service interpolation에 섞이지 않게 한다.
     writeFile(emptyEnvFile, "# intentionally empty; process environment is constructed by this E2E\n", { encoding: "utf8", mode: 0o600 })
   ]);
@@ -325,17 +343,23 @@ async function createStack(kind: CandidateKind): Promise<E2eStack> {
       R2STUDIO_RUNNER_CANDIDATE_VOLUME_NAME: candidateVolumeName,
       R2STUDIO_RUNNER_SUPERVISOR_ID: supervisorId,
       R2STUDIO_PROJECT_WORKSPACE_HOST_PATH: candidateProject,
-      R2STUDIO_RUNNER_STAGE_AGENT_SOURCE_HOST_PATH: agentsRoot
+      R2STUDIO_RUNNER_STAGE_AGENT_SOURCE_HOST_PATH: agentsRoot,
+      // shared CI filesystem에서도 candidate snapshot의 deadline을 test harness가
+      // 임의로 좁히지 않는다. 제품 기본값보다 넉넉한 E2E-only 상한이다.
+      R2STUDIO_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS: "180000"
     }),
     artifactDirectory
   };
 }
 
 async function copyCandidateProject(destination: string, kind: CandidateKind): Promise<void> {
-  const entries = ["package.json", "package-lock.json", "tsconfig.json", "README.md", "src", "test", "web"];
+  // 이 E2E는 전체 제품 test corpus가 아니라 runner Engine wiring을 검증한다. 외부 DB와
+  // vendored fixture를 읽는 unit test까지 복제하면 CI host 상태가 sandbox baseline에 섞인다.
+  const entries = ["package.json", "package-lock.json", "tsconfig.json", "README.md", "src", "web"];
   for (const entry of entries) {
     await cp(join(projectRoot, entry), join(destination, entry), { recursive: true, force: false, errorOnExist: true });
   }
+  await mkdir(join(destination, "test"), { recursive: true, mode: 0o755 });
   if (kind === "positive") {
     // 실제 sandbox inspect를 관찰할 시간이 있어야 한다. 이 test는 candidate corpus가
     // 실제 job에서 실행된다는 positive evidence도 함께 만든다.
@@ -346,15 +370,24 @@ async function copyCandidateProject(destination: string, kind: CandidateKind): P
       "  await new Promise<void>((resolveHold) => setTimeout(resolveHold, 4_000));",
       "});",
       ""
-    ].join("\n"), { encoding: "utf8", mode: 0o600 });
-    return;
+    ].join("\n"), { encoding: "utf8", mode: 0o644 });
+  } else {
+    await writeFile(join(destination, "src", "runner-compose-e2e-negative.ts"), [
+      "// fixed control profile baseline이 candidate source의 실제 TypeScript 오류를 거부하는 fixture다.",
+      "const mustBeString: string = 42;",
+      "void mustBeString;",
+      ""
+    ].join("\n"), { encoding: "utf8", mode: 0o644 });
   }
-  await writeFile(join(destination, "src", "runner-compose-e2e-negative.ts"), [
-    "// fixed control profile baseline이 candidate source의 실제 TypeScript 오류를 거부하는 fixture다.",
-    "const mustBeString: string = 42;",
-    "void mustBeString;",
+  await writeFile(join(destination, "test", "runner-compose-e2e-hold.test.ts"), [
+    "import assert from \"node:assert/strict\";",
+    "import test from \"node:test\";",
+    "",
+    "test(\"actual runner Compose E2E가 sandbox를 관찰할 시간을 제공한다\", async () => {",
+    kind === "positive" ? "  await new Promise<void>((resolveHold) => setTimeout(resolveHold, 4_000));" : "  assert.equal(1, 1);",
+    "});",
     ""
-  ].join("\n"), { encoding: "utf8", mode: 0o600 });
+  ].join("\n"), { encoding: "utf8", mode: 0o644 });
 }
 
 async function startStack(stack: E2eStack): Promise<void> {
@@ -461,7 +494,9 @@ async function waitForRunnerReady(stack: E2eStack): Promise<void> {
       const response = await invokeRunnerRequest(stack, undefined, "runner health probe", 15_000);
       if (response.status === 200) {
         const health = runnerHealthSchema.parse(response.body);
-        if (health.ready && health.capabilities.length === 1 && health.capabilities[0] === "verification_batch") return;
+        // candidate receipt consumer는 same sealed target boundary를 제공하며 runner
+        // readiness를 약화하지 않는다. E2E는 command batch가 제공되는지만 요구한다.
+        if (health.ready && health.capabilities.includes("verification_batch")) return;
         lastFailure = `runner health가 ready/capability 조건을 만족하지 않습니다: ${JSON.stringify(health)}`;
       } else {
         lastFailure = `runner health HTTP ${response.status}`;
@@ -476,7 +511,7 @@ async function waitForRunnerReady(stack: E2eStack): Promise<void> {
 
 function verificationBatchRequest(input: {
   criterionId: string;
-  verifierKey: "npm.test.v1" | "workspace.file.v1";
+  verifierKey: "npm.test.v1" | "npm.typecheck.v1" | "workspace.file.v1";
   artifactPath?: string;
   verificationTarget?: RunnerVerificationBatchRequest["verificationTarget"];
 }): RunnerVerificationBatchRequest {

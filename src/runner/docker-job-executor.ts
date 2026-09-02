@@ -735,7 +735,7 @@ function imageOwnedDockerVerifierCommand(
 }
 
 function dockerErrorResult(error: unknown, startedAt: number): RunnerCommandVerifierResult {
-  const message = "Docker verifier supervisor가 job을 안전하게 완료하지 못했습니다.";
+  const message = `Docker verifier supervisor가 job을 안전하게 완료하지 못했습니다. (${safeDockerFailureCategory(error)})`;
   const stderr = Buffer.from(message, "utf8");
   return parseRunnerCommandVerifierResult({
     outcome: "error",
@@ -747,6 +747,25 @@ function dockerErrorResult(error: unknown, startedAt: number): RunnerCommandVeri
     // 세부 원인을 싣지 않는다. 운영자는 supervisor 로그/daemon 로그로 별도 조사한다.
     outputExcerpt: redactText(message).slice(0, OUTPUT_EXCERPT_BYTES)
   });
+}
+
+/**
+ * Docker daemon의 원문 오류에는 host socket·경로·runtime 설정이 섞일 수 있다. 반면
+ * inspect 계약 위반처럼 product가 안전하게 분류할 수 있는 오류만 Worker evidence에 남긴다.
+ */
+function safeDockerFailureCategory(error: unknown): string {
+  if (error instanceof DockerEngineHttpError) return `Docker Engine API HTTP ${error.statusCode}`;
+  const message = error instanceof Error ? error.message : "";
+  const safePrefixes = [
+    "Docker verifier inspect가 ",
+    "Docker verifier log ",
+    "Docker verifier job cleanup을 ",
+    "Docker verifier job 실행과 cleanup이 모두 실패했습니다.",
+    "Docker verifier job 결과를 만들지 못했습니다.",
+    "Docker Engine API 응답이 허용 크기를 초과했습니다."
+  ];
+  const matched = safePrefixes.find((prefix) => message.startsWith(prefix));
+  return matched ? message : "Docker Engine supervisor internal error";
 }
 
 function isDockerNotFoundError(error: unknown): boolean {
@@ -858,7 +877,9 @@ export function assertDockerSandboxInspect(value: unknown, spec: DockerJobSpec):
   if (
     hostConfig.NetworkMode !== "none"
     || hostConfig.PublishAllPorts !== false
-    || !isEmptyRecord(hostConfig.PortBindings)
+    // Docker Engine은 port를 전혀 선언하지 않은 create payload를 inspect할 때 `{}` 또는
+    // `null`로 직렬화한다. 둘 다 publish 경로가 없다는 같은 안전 상태다.
+    || !isAbsentOrEmptyRecord(hostConfig.PortBindings)
     || hostConfig.ReadonlyRootfs !== true
     || hostConfig.Privileged !== false
     || hostConfig.Init !== true

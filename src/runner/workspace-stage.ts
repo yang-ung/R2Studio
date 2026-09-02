@@ -25,7 +25,10 @@ import {
   STAGE_PUBLISHING_DIRECTORY
 } from "./stage-generation.js";
 
-export const DEFAULT_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS = 30_000;
+// CI의 overlay filesystem에서도 source fingerprint·copy·재지문이 정상적으로 끝날 수
+// 있도록 제한을 둔다. 이 값은 무제한 대기를 허용하는 대신 snapshot 작업 전체를 90초로
+// fail-closed 한다.
+export const DEFAULT_RUNNER_STAGE_SNAPSHOT_DEADLINE_MS = 90_000;
 
 export interface RunnerWorkspaceStageOptions {
   agentSource: string;
@@ -194,6 +197,11 @@ async function sourceFingerprints(
     }
     if (error instanceof Error && (error.message.includes("항목 수") || error.message.includes("바이트 수"))) {
       throw new RunnerWorkspaceStageError(error.message);
+    }
+    // verifier fingerprint가 이미 정규화한 오류만 전달한다. CI stager 실패를 원인 없이
+    // 하나로 뭉개면 source 권한·형식·상한 문제를 구분해 복구할 수 없다.
+    if (error instanceof Error && error.message.startsWith("verifier workspace")) {
+      throw new RunnerWorkspaceStageError(`runner workspace source fingerprint 실패: ${error.message}`);
     }
     throw new RunnerWorkspaceStageError("runner workspace source fingerprint를 계산할 수 없습니다.");
   }

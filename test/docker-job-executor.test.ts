@@ -183,6 +183,8 @@ test("Docker supervisor failure는 PASS로 승격되지 않고 invalid generatio
     });
     assert.equal(failure.outcome, "error");
     assert.equal(failure.exitCode, null);
+    assert.match(failure.outputExcerpt, /Docker Engine supervisor internal error/u);
+    assert.doesNotMatch(failure.outputExcerpt, /daemon unavailable/u);
     assert.equal(sandbox.jobs.length, 1);
 
     await assert.rejects(
@@ -292,6 +294,9 @@ test("Docker create payload와 inspect verifier는 network, privilege, mount dri
 
   const inspect = safeInspect(spec, imageId);
   assert.doesNotThrow(() => assertDockerSandboxInspect(inspect, spec));
+  const nullPortBindings = structuredClone(inspect) as Record<string, unknown>;
+  (nullPortBindings.HostConfig as Record<string, unknown>).PortBindings = null;
+  assert.doesNotThrow(() => assertDockerSandboxInspect(nullPortBindings, spec));
   const networkDrift = structuredClone(inspect) as Record<string, unknown>;
   (networkDrift.HostConfig as Record<string, unknown>).NetworkMode = "bridge";
   assert.throws(() => assertDockerSandboxInspect(networkDrift, spec));
