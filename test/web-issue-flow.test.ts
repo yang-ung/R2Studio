@@ -32,6 +32,22 @@ test("운영 화면은 업무 맥락을 탭으로 분리하고 기본 화면을 
   assert.match(app, /activeView === "operations"/);
 });
 
+test("지식 탭은 근거 신뢰도와 재사용 조건을 판별하는 Wiki 탐색기를 제공한다", async () => {
+  const app = await readFile(appPath, "utf8");
+
+  assert.match(app, /function KnowledgeWorkspace/);
+  assert.match(app, /프로젝트 Wiki/);
+  assert.match(app, /지식 베이스/);
+  assert.match(app, /어떤 사실을 다시 찾고 있나요/);
+  assert.match(app, /Wiki 범위 필터/);
+  assert.match(app, /knowledgeScopeLabel/);
+  assert.match(app, /knowledgeSourceLabel/);
+  assert.match(app, /재사용 기준/);
+  assert.match(app, /knowledge-mobile-document/);
+  assert.match(app, /읽는 Wiki 문서/);
+  assert.match(app, /출처:/);
+});
+
 test("프로젝트 화면은 실제 Issue 실행 근거와 게임 플레이 QA 게이트를 분리해 표시한다", async () => {
   const app = await readFile(appPath, "utf8");
   const server = await readFile(new URL("../src/server/app.ts", import.meta.url), "utf8");
