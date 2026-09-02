@@ -42,22 +42,21 @@
 | `npm test` | PASS — 200 pass, 44 skipped | 단위·정적 회귀는 통과했다. skip 44건은 PostgreSQL/API 의존 통합 테스트이므로 통합 통과 근거가 아니다. |
 | `npm run build` | PASS | Vite production build 통과 |
 | `docker compose config --quiet` | PASS | Compose 계약 파싱 통과 |
-| `npm run test:integration` | BLOCKED — 0/40 pass | localhost PostgreSQL의 관리자 인증이 테스트 기본 DSN과 달라 모든 테스트가 시작 단계에서 `password authentication failed for user \"postgres\"`로 실패했다. 기능 실패로 판정하지 않았으며, 통합 검증 미완료 상태다. |
+| `npm run test:integration` | PASS — 44 pass, skip 0 | 일회성 PostgreSQL 17 컨테이너에서 role bootstrap, fresh initialize, migration `001`~`043`, auth bootstrap, preprovisioned API를 기동해 검증했다. 기존 개발 Compose volume의 관리자 암호 불일치는 별도 환경 설정 문제로 남아 있다. |
 
 ## 현재 환경 관찰
 
-실행 중인 기본 Compose 스택은 healthy 상태의 PostgreSQL/API/Worker와 runner 서비스를 보이지만, 이미지 revision이 `4af9d65` 또는 `f9d91d5`로 현재 HEAD `a1db778`과 일치하지 않는다. 따라서 이 스택의 health는 최신 checkout의 release-ready 근거가 아니다.
+실행 중인 기본 Compose 스택은 healthy 상태의 PostgreSQL/API/Worker와 runner 서비스를 보이지만, 이미지 revision이 `4af9d65` 또는 `f9d91d5`로 현재 소스 기준 `39bd6c0`과 일치하지 않는다. 따라서 이 스택의 health는 최신 checkout의 release-ready 근거가 아니다.
 
 작업 트리에는 `output/`, `runtime/projects/dicefolk-roguelite/`, `runtime/projects/neon-tetris-roguelite/`의 untracked 산출물이 있다. 이 현황 정리는 해당 산출물을 변경하거나 검증 대상으로 포함하지 않는다.
 
 ## 미충족 조건과 다음 행동
 
-1. **재현 가능한 통합 기준선 복구**: 테스트 전용 PostgreSQL 관리자 DSN을 안전하게 제공하거나, 테스트용 Compose stack을 새로 기동한다. 이어서 `npm run test:integration`이 skip 없이 통과해야 한다.
-2. **HEAD 기반 컨테이너 검증**: 현재 checkout revision으로 API/Worker/Web/runner image를 build·기동하고 `/api/ready`와 Worker readiness를 확인한다. 기존 스택 교체는 실행 중 데이터·서비스에 영향을 주므로 운영자 승인 후 수행한다.
-3. **실제 runner E2E**: `npm run test:e2e:runner`, `npm run test:e2e:compose-ready`를 HEAD 기반 격리 stack에서 통과시켜 Docker sandbox와 readiness 경로를 재확인한다.
-4. **UI 납품 gate 실증**: 1440px·768px·390px screenshot, overflow·keyboard focus·console evidence를 수집하고 구현자와 다른 reviewer가 web UI QA를 판정한다.
-5. **P0-4c 승인 전까지 live writer 금지**: provider, egress, secret reference, immutable non-root image, timeout/revoke/cleanup evidence가 승인·검증되기 전에는 candidate writer capability, provider credential, source apply를 열지 않는다. 상세는 [P0-4c 승인 게이트](P0_4C_APPROVAL_GATE.md)를 따른다.
+1. **HEAD 기반 Compose E2E**: `npm run test:e2e:runner`, `npm run test:e2e:compose-ready`를 현재 source 기준 격리 stack에서 통과시켜 Docker sandbox와 readiness 경로를 재확인한다.
+2. **개발 Compose 환경 정합성**: 기존 volume의 실제 관리자 DSN을 안전하게 설정하거나 새 개발 volume을 사용한다. 기존 스택 교체는 실행 중 데이터·서비스에 영향을 주므로 운영자 승인 후 수행한다.
+3. **UI 납품 gate 실증**: 1440px·768px·390px screenshot, overflow·keyboard focus·console evidence를 수집하고 구현자와 다른 reviewer가 web UI QA를 판정한다.
+4. **P0-4c 승인 전까지 live writer 금지**: provider, egress, secret reference, immutable non-root image, timeout/revoke/cleanup evidence가 승인·검증되기 전에는 candidate writer capability, provider credential, source apply를 열지 않는다. 상세는 [P0-4c 승인 게이트](P0_4C_APPROVAL_GATE.md)를 따른다.
 
 ## 배포 판단
 
-현재 상태는 내부 개발·검증 계속 단계다. 정적/단위 품질 gate는 통과했으나, 최신 HEAD의 PostgreSQL/API 통합 및 실제 Compose E2E 증거가 없고 P0-4c live writer와 프로덕션 격리/증거 보존 경계도 완성되지 않았다. 따라서 `in_review`이며 배포·live provider activation·source apply는 `needs_approval`로 유지한다.
+현재 상태는 내부 개발·검증 계속 단계다. 정적/단위와 최신 소스의 PostgreSQL/API 통합 품질 gate는 통과했으나, 실제 Compose E2E 증거와 P0-4c live writer·프로덕션 격리/증거 보존 경계는 완성되지 않았다. 따라서 `in_review`이며 배포·live provider activation·source apply는 `needs_approval`로 유지한다.
