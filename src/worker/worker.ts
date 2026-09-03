@@ -823,6 +823,17 @@ export class CompanyWorker {
     return `${prompt}\n\n# 전용 host QA 실행 규칙\n이 업무의 실제 브라우저·로컬 서버·console·DOM·screenshot 수집은 Worker가 완료 후보 뒤 전용 host QA bridge로 수행한다. 당신은 filesystem 범위에서 scenario JSON과 QA report만 작성하고, bridge가 생성할 evidence JSON/PNG가 아직 없다는 이유로 blocked 또는 협업 요청을 만들지 않는다. scenario와 report를 작성한 뒤 blocker 없는 checkpoint 및 done 요청을 반환한다. Worker가 host evidence와 등록 verifier를 연결해 최종 판정한다.`;
   }
 
+  private withCurrentIssueRevisionInstruction(prompt: string, revision: number): string {
+    return `${prompt}\n\n# 현재 실행 계약 우선 규칙\n현재 Issue는 실행 계약 revision ${revision}으로 checkout되었습니다. prompt 안의 과거 checkpoint·이전 실패·이전 반복 예산 기록은 관찰 이력일 뿐 현재 계약을 제한하지 않습니다. 현재 계약의 scope와 allowed tools가 허용하면 workspace를 직접 관찰하고 수락 조건의 artifact를 작성·보완·검증해야 합니다. 새 계약 revision이 존재하는데도 과거 iteration_budget_exhausted만 반복해 blocked 또는 완료 후보를 반환하지 마십시오. 현재 workspace 상태를 확인한 뒤 현재 verifier가 요구하는 최소 산출물을 만들고, 실제 blocker가 남을 때만 checkpoint에 기록하십시오.`;
+  }
+
+  private withArtifactOnlyCompletionInstruction(prompt: string, criteria: readonly IssueCriterionContract[]): string {
+    if (!criteria.length || criteria.some((criterion) => criterion.verifierKey !== "workspace.file.v1")) return prompt;
+    const artifactPaths = [...new Set(criteria.map((criterion) => criterion.verifierConfig?.artifactPath).filter((path): path is string => typeof path === "string"))];
+    if (!artifactPaths.length) return prompt;
+    return `${prompt}\n\n# artifact 전용 완료 규칙\n현재 등록 기준은 workspace.file.v1 artifact 검사뿐입니다: ${artifactPaths.join(", ")}. 현재 workspace 안에서 이 파일만 읽고 작성·보완하십시오. 상위 경로 탐색(\`..\`)이나 다른 workspace의 선행 산출물을 찾지 마십시오. 미래 릴리스, 별도 브라우저 QA, 다른 Issue의 미완료 상태는 이 artifact 기준의 blocker가 아닙니다. 현재 파일이 기준을 충족하면 blocker 없는 checkpoint와 done 요청을 반환하고, Worker가 등록 verifier를 실행하게 하십시오.`;
+  }
+
   private async executeTask(agent: AgentRow, task: TaskRow): Promise<void> {
     const localOauthPolicyError = this.localCodexOauthPolicyError(agent, agent.allowedTools);
     if (localOauthPolicyError) {
@@ -882,7 +893,13 @@ export class CompanyWorker {
     try {
       const work = this.issueWork(issue, criteria, contract.contract);
       const context = await this.loadRuntimeContext(agent, executionAgent, work, "issue", issue.id);
-      const executionPrompt = this.withHostQaBridgeInstruction(context.prompt, issue.title);
+      const executionPrompt = this.withArtifactOnlyCompletionInstruction(
+        this.withCurrentIssueRevisionInstruction(
+          this.withHostQaBridgeInstruction(context.prompt, issue.title),
+          contract.revision
+        ),
+        criteria
+      );
       await this.pool.query("UPDATE heartbeat_runs SET effective_prompt_sha256 = $1 WHERE id = $2 AND status = 'started'", [effectivePromptSha256(executionPrompt), runId]);
       // 직원 정책보다 Issue 계약의 실행 시간이 짧으면 계약을 우선해 무한 대기를 막는다.
       const boundedExecutionAgent = { ...executionAgent, maxRuntimeSeconds: Math.min(executionAgent.maxRuntimeSeconds, contract.contract.budget.maxRuntimeSeconds) };

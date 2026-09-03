@@ -46,11 +46,24 @@ const gameplayEvidenceSchema = z.object({
   consoleErrors: z.array(z.unknown()),
   screenshot: z.object({ path: z.literal("gameplay-qa-screenshot.png"), sha256: z.string().regex(/^[a-f0-9]{64}$/), bytes: z.number().int().positive() }).strict()
 }).strict();
-const webUiScenarioSchema = z.object({
-  version: z.literal("web-ui-qa-scenario.v1"),
-  entrypoint: z.string().min(1).max(240).refine(isSafeRelativePath, "entrypoint는 안전한 workspace 상대 경로여야 합니다."),
-  waitMs: z.number().int().min(0).max(5_000).default(500)
-}).passthrough();
+const webUiEntrypointSchema = z.string().min(1).max(240).refine(isSafeRelativePath, "entrypoint는 안전한 workspace 상대 경로여야 합니다.");
+const webUiScenarioSchema = z.union([
+  z.object({
+    version: z.literal("web-ui-qa-scenario.v1"),
+    entrypoint: webUiEntrypointSchema,
+    waitMs: z.number().int().min(0).max(5_000).default(500)
+  }).passthrough().transform((scenario) => ({ entrypoint: scenario.entrypoint, waitMs: scenario.waitMs })),
+  // 이전 대표 생산 루프가 만든 v1.0 시나리오는 runs 배열에 대기 시간을 보관했다.
+  // entrypoint와 최대 대기 시간만 bridge의 실제 관찰 입력으로 승격해 기존 QA를 재실행 가능하게 한다.
+  z.object({
+    schemaVersion: z.literal("1.0"),
+    entrypoint: z.object({ kind: z.literal("workspace-file"), path: webUiEntrypointSchema }).strict(),
+    runs: z.array(z.object({ waitMs: z.number().int().min(0).max(5_000) }).passthrough()).min(1).max(12)
+  }).passthrough().transform((scenario) => ({
+    entrypoint: scenario.entrypoint.path,
+    waitMs: Math.max(...scenario.runs.map((run) => run.waitMs))
+  }))
+]);
 const webUiEvidenceInputSchema = z.object({
   workspace: z.object({ rootKey: z.string().min(1).max(120), relativePath: z.string().min(1).max(500) }).strict()
 }).strict();

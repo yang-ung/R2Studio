@@ -116,6 +116,32 @@ test("지식 탭은 근거 신뢰도와 재사용 조건을 판별하는 Wiki �
   assert.match(entry, /knowledge-mobile-stack-20260903/);
 });
 
+test("웹 UI QA bridge는 이전 생산 루프 시나리오도 안전한 entrypoint와 대기 시간으로 정규화한다", async () => {
+  const bridge = await readFile(new URL("../src/planner-bridge.ts", import.meta.url), "utf8");
+
+  assert.match(bridge, /schemaVersion: z\.literal\("1\.0"\)/);
+  assert.match(bridge, /entrypoint: scenario\.entrypoint\.path/);
+  assert.match(bridge, /Math\.max\(\.\.\.scenario\.runs\.map\(\(run\) => run\.waitMs\)\)/);
+  assert.match(bridge, /webUiEntrypointSchema/);
+});
+
+test("새 실행 계약 revision은 과거 반복 예산 checkpoint보다 우선한다", async () => {
+  const worker = await readFile(new URL("../src/worker/worker.ts", import.meta.url), "utf8");
+
+  assert.match(worker, /withCurrentIssueRevisionInstruction/);
+  assert.match(worker, /현재 Issue는 실행 계약 revision \$\{revision\}으로 checkout되었습니다/);
+  assert.match(worker, /과거 iteration_budget_exhausted만 반복해 blocked 또는 완료 후보를 반환하지 마십시오/);
+});
+
+test("artifact 전용 Issue는 현재 workspace verifier 범위 밖 blocker를 만들지 않는다", async () => {
+  const worker = await readFile(new URL("../src/worker/worker.ts", import.meta.url), "utf8");
+
+  assert.match(worker, /withArtifactOnlyCompletionInstruction/);
+  assert.match(worker, /criterion\.verifierKey !== "workspace\.file\.v1"/);
+  assert.match(worker, /상위 경로 탐색\(\\`\.\.\\`\)이나 다른 workspace의 선행 산출물을 찾지 마십시오/);
+  assert.match(worker, /미래 릴리스, 별도 브라우저 QA, 다른 Issue의 미완료 상태는 이 artifact 기준의 blocker가 아닙니다/);
+});
+
 test("프로젝트 화면은 실제 Issue 실행 근거와 게임 플레이 QA 게이트를 분리해 표시한다", async () => {
   const app = await readFile(appPath, "utf8");
   const server = await readFile(new URL("../src/server/app.ts", import.meta.url), "utf8");

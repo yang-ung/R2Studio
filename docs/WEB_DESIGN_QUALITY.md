@@ -45,7 +45,7 @@ W3C의 whitespace 지침처럼 여백은 section을 분리해 읽기와 탐색�
 
 UI Finish Gate는 다음 산출물이 모두 있을 때만 PASS를 검토한다.
 
-1. `web-ui-qa-scenario.json`: 확인할 entrypoint와 대기 시간
+1. `web-ui-qa-scenario.json`: 확인할 entrypoint와 대기 시간. 현재 형식은 `{ "version": "web-ui-qa-scenario.v1", "entrypoint": "index.html", "waitMs": 500 }`이며, 기존 생산 루프의 `schemaVersion: "1.0"`·`entrypoint.path`·`runs[].waitMs` 형식도 bridge가 같은 안전한 entrypoint와 최대 대기 시간으로 정규화해 재실행한다.
 2. `ui-qa-desktop.png` (1440px), `ui-qa-tablet.png` (768px), `ui-qa-mobile.png` (390px)
 3. `web-ui-qa-evidence.json`: viewport별 console 오류, document overflow, focusable control 수
 4. `web-ui-qa-report.md`: 아래 고정 형식
