@@ -83,6 +83,8 @@ command criterion이 하나라도 있는 `verification_batch`만 `r2studio.proje
 
 `web_game` 플레이 QA는 `gameplay-qa-scenario.json`에 고정된 입력을 host browser에서 실제 재생하고 `gameplay-qa-evidence.json`·`gameplay-qa-screenshot.png`를 남긴다. 보고서만 있거나 browser console 오류가 있으면 수락 조건을 통과하지 못한다.
 
+`[게임 플레이 QA]`와 `[웹 UI 디자인 QA]`의 실제 browser·local server·console·DOM·screenshot 관찰은 Worker의 전용 host QA bridge가 수행한다. 담당 직원은 filesystem 계약 안에서 scenario와 report만 만든 뒤 완료 후보를 제출한다. 대표 회의는 browser evidence 재수집·독립 검토 요청을 일반 `filesystem` Issue로 분해하지 않고 해당 handoff를 취소해, browser 권한 부재를 같은 형태의 후속 Issue로 증식시키지 않는다.
+
 웹 UI 변경은 UI Designer의 계약과 UI Finish-Gate Reviewer의 독립 검토를 분리한다. `web_app`·`web_game` Project는 일반 구현 Issue가 끝난 뒤 대표가 `web_ui_qa` gate Issue를 자동 배정한다. 1440px·768px·390px screenshot, viewport별 overflow·console·focus 관찰, `Before → After → Why` 형식의 `web-ui-qa-report.md`가 없는 UI 완료 주장은 PASS가 아니다. 수평 overflow, console 오류, 색상만으로 전달된 상태, 구현자의 자기 통과, 3점 미만의 품질 항목은 HOLD다.
 
 외부 Skill은 실행 권한이 아니라 검증 가능한 작업 절차다. Worker는 직원에게 명시적으로 배정되고 승인된 Skill만 prompt에 넣으며, 큐레이션 Skill은 원 저장소·commit SHA·라이선스·목표·수락 기준·검증 계획을 함께 고정한다. Skill이 요구하는 도구는 Agent 정책과 Issue 계약의 허용 도구 교집합 밖에서 실행할 수 없다. 게임 Project는 `game_engine_profile`을 기술 전제로 전달한다. `auto`인 경우 첫 기획·기술 결정 Issue는 `docs/game-technical-plan.md`에 엔진 선택·대안·QA·rollback 조건을 남겨야 하며, 이 문서가 없는 구현 확장은 기술 결정을 추정하지 않는다.

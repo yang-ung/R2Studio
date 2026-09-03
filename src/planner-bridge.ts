@@ -50,7 +50,7 @@ const webUiScenarioSchema = z.object({
   version: z.literal("web-ui-qa-scenario.v1"),
   entrypoint: z.string().min(1).max(240).refine(isSafeRelativePath, "entrypoint는 안전한 workspace 상대 경로여야 합니다."),
   waitMs: z.number().int().min(0).max(5_000).default(500)
-}).strict();
+}).passthrough();
 const webUiEvidenceInputSchema = z.object({
   workspace: z.object({ rootKey: z.string().min(1).max(120), relativePath: z.string().min(1).max(500) }).strict()
 }).strict();

@@ -717,6 +717,25 @@ export class CompanyWorker {
       );
       const handoff = pending.rows[0];
       if (handoff) {
+        // 브라우저 증거는 Worker의 전용 host QA bridge가 수집한다. 이를 일반 회의 Issue로
+        // 재분해하면 filesystem 계약에 같은 브라우저 요구를 되돌려 무한 fan-out을 만든다.
+        if (this.requiresHostQaBridge(handoff.issueTitle, handoff.message)) {
+          await client.query(
+            "UPDATE agent_collaboration_handoffs SET status = 'cancelled', completed_at = NULL WHERE id = $1 AND status = 'pending'",
+            [handoff.handoffId]
+          );
+          await client.query(
+            "INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'executive.meeting.host_qa_routed', $4)",
+            [COMPANY_ID, handoff.issueId, agent.id, JSON.stringify({ handoffId: handoff.handoffId, route: "host_qa_bridge", reason: "browser_evidence_must_not_create_filesystem_follow_up" })]
+          );
+          await client.query(
+            "INSERT INTO issue_comments (issue_id, actor_type, actor_id, body_markdown) VALUES ($1, 'agent', $2, $3)",
+            [handoff.issueId, agent.id, "## 대표 라우팅 결정\n\n브라우저·로컬 서버 증거 요청은 일반 협업 Issue로 재등록하지 않습니다. 전용 host QA bridge가 해당 evidence를 수집하는 경로로 유지해 filesystem 전용 검토 업무의 재귀 생성을 막았습니다."]
+          );
+          await client.query("UPDATE agents SET last_heartbeat_at = now(), status = 'active' WHERE id = $1", [agent.id]);
+          await client.query("INSERT INTO audit_events (company_id, actor_type, actor_id, event_type, payload) VALUES ($1, 'agent', $2, 'executive.meeting.completed', $3)", [COMPANY_ID, agent.id, JSON.stringify({ outcome: "host_qa_handoff_routed", handoffId: handoff.handoffId })]);
+          return;
+        }
         const isCritique = handoff.message.startsWith("[MEETING_CRITIQUE]");
         const meeting = handoff.meetingId ? undefined : await client.query<{ id: string }>(
           `INSERT INTO agent_meetings (company_id, issue_id, executive_agent_id, agenda)
@@ -794,6 +813,16 @@ export class CompanyWorker {
     });
   }
 
+  private requiresHostQaBridge(issueTitle: string, message: string): boolean {
+    if (issueTitle.startsWith("[게임 플레이 QA]") || issueTitle.startsWith("[웹 UI 디자인 QA]")) return true;
+    return /(host\s*browser|browser|브라우저|local[ -]?server|로컬\s*서버|viewport|viewports|console|horizontal\s*overflow|png\s*(?:캡처|capture)|qa\s*evidence)/iu.test(message);
+  }
+
+  private withHostQaBridgeInstruction(prompt: string, issueTitle: string): string {
+    if (!issueTitle.startsWith("[게임 플레이 QA]") && !issueTitle.startsWith("[웹 UI 디자인 QA]")) return prompt;
+    return `${prompt}\n\n# 전용 host QA 실행 규칙\n이 업무의 실제 브라우저·로컬 서버·console·DOM·screenshot 수집은 Worker가 완료 후보 뒤 전용 host QA bridge로 수행한다. 당신은 filesystem 범위에서 scenario JSON과 QA report만 작성하고, bridge가 생성할 evidence JSON/PNG가 아직 없다는 이유로 blocked 또는 협업 요청을 만들지 않는다. scenario와 report를 작성한 뒤 blocker 없는 checkpoint 및 done 요청을 반환한다. Worker가 host evidence와 등록 verifier를 연결해 최종 판정한다.`;
+  }
+
   private async executeTask(agent: AgentRow, task: TaskRow): Promise<void> {
     const localOauthPolicyError = this.localCodexOauthPolicyError(agent, agent.allowedTools);
     if (localOauthPolicyError) {
@@ -853,10 +882,11 @@ export class CompanyWorker {
     try {
       const work = this.issueWork(issue, criteria, contract.contract);
       const context = await this.loadRuntimeContext(agent, executionAgent, work, "issue", issue.id);
-      await this.pool.query("UPDATE heartbeat_runs SET effective_prompt_sha256 = $1 WHERE id = $2 AND status = 'started'", [effectivePromptSha256(context.prompt), runId]);
+      const executionPrompt = this.withHostQaBridgeInstruction(context.prompt, issue.title);
+      await this.pool.query("UPDATE heartbeat_runs SET effective_prompt_sha256 = $1 WHERE id = $2 AND status = 'started'", [effectivePromptSha256(executionPrompt), runId]);
       // 직원 정책보다 Issue 계약의 실행 시간이 짧으면 계약을 우선해 무한 대기를 막는다.
       const boundedExecutionAgent = { ...executionAgent, maxRuntimeSeconds: Math.min(executionAgent.maxRuntimeSeconds, contract.contract.budget.maxRuntimeSeconds) };
-      let result = redactRuntimeResult(await this.runIssueRuntimeWithCancellationWatch(agent.id, claim, context.runtime, { prompt: context.prompt, agent: boundedExecutionAgent, task: work, wiki: context.wiki, skills: context.skills }));
+      let result = redactRuntimeResult(await this.runIssueRuntimeWithCancellationWatch(agent.id, claim, context.runtime, { prompt: executionPrompt, agent: boundedExecutionAgent, task: work, wiki: context.wiki, skills: context.skills }));
       const requestedStatus = result.taskPatch?.status;
       const completionRequested = requestedStatus === "done" || requestedStatus === "in_review";
       // legacy criterion은 독립 verifier가 아닌 사람 검토 문장이다. 읽기 전용 조사 결과까지

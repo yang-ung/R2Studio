@@ -96,6 +96,8 @@ test("Goal timeline은 lease·다음 wake·review evidence·run 분류를 읽기
 
 test("지식 탭은 근거 신뢰도와 재사용 조건을 판별하는 Wiki 탐색기를 제공한다", async () => {
   const app = await readFile(appPath, "utf8");
+  const styles = await readFile(new URL("../web/src/styles.css", import.meta.url), "utf8");
+  const entry = await readFile(new URL("../web/src/main.tsx", import.meta.url), "utf8");
 
   assert.match(app, /function KnowledgeWorkspace/);
   assert.match(app, /프로젝트 Wiki/);
@@ -108,6 +110,10 @@ test("지식 탭은 근거 신뢰도와 재사용 조건을 판별하는 Wiki �
   assert.match(app, /knowledge-mobile-document/);
   assert.match(app, /읽는 Wiki 문서/);
   assert.match(app, /출처:/);
+  assert.match(styles, /\(hover: none\) and \(pointer: coarse\)/);
+  assert.match(styles, /\.knowledge-reader \{ display: grid; grid-template-columns: minmax\(0, 1fr\); min-height: 0; overflow: visible; \}/);
+  assert.match(styles, /\.knowledge-notes \{ display: block; grid-column: 1; width: 100%;/);
+  assert.match(entry, /knowledge-mobile-stack-20260903/);
 });
 
 test("프로젝트 화면은 실제 Issue 실행 근거와 게임 플레이 QA 게이트를 분리해 표시한다", async () => {
