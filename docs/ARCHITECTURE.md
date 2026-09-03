@@ -1,5 +1,9 @@
 # R2Studio 아키텍처
 
+## 실패 자동 재시도
+
+Worker는 실패를 checkpoint와 audit/activity에 기록한 후 `blocked`로 전환한다. 마지막 checkpoint에서 15초가 지난 뒤, 의존성이 충족되고 현재 execution contract revision의 failed heartbeat 수가 `maxFailures`보다 적은 Issue는 같은 scheduler tick에서 `todo`로 복귀한다. 다음 heartbeat가 이를 다시 claim하므로 bridge·runner 같은 일시 환경 복구는 사용자 개입 없이 재시도된다. 승인·외부 action·high-risk 정책 차단과 계약 실패 예산 소진은 자동 복귀하지 않는다.
+
 ## 목표와 설계 원칙
 
 R2Studio는 여러 LLM 직원을 지속적으로 실행하면서도 업무 상태와 지식을 검토 가능하게 유지한다.
@@ -190,7 +194,7 @@ command와 workspace file verifier는 같은 client의 단일 `verification_batc
 - Issue Builder Runtime의 `allowedTools`는 계약 값으로 축소되고 timeout도 계약 상한으로 축소된다. 그러나 `allowedTools`는 외부 행동 adapter·OS 권한 allowlist 전체를 대체하지 않는다.
 - 실행 계약의 scope include/exclude는 prompt와 checkpoint 정책이다. P0-4a/4b.0 candidate primitive는 sealed output의 **변경 경로**를 후검사하고 producer metadata를 content digest에 묶으며, P0-4b.1은 그 full sealed pin을 exact read-only verifier target으로 사용한다. P0-4b.2는 receipt binding과 DB evidence equality를 만들지만 Runtime filesystem syscall·읽기 범위·DNS/network egress를 OS 수준에서 containment하지 않으며 live writer/provider 권한도 만들지 않는다.
 - Builder의 고위험 계약과 외부 action 예산은 자동 실행하지 않고 checkout 전에 막는다. 승인 record·action accounting·idempotency가 생기기 전에는 이를 해제할 수 없다.
-- `candidate_required`는 Worker의 `RunnerCandidateReceiptProvider`가 checkout 전에 runner `candidate_writer` capability를 확인한다. Runner는 strict request에서 binding·logical workspace·scope·업무 지시문만 받고, 실제 provider에는 runner가 만든 private candidate publishing workspace만 전달한다. 기본 Compose runner는 sealed manifest read-only receipt만 제공하며 writer provider·credential·egress는 P0-4c 승인 전까지 연결하지 않는다.
+- `candidate_required`는 Worker의 `RunnerCandidateReceiptProvider`가 checkout 전에 runner `candidate_writer` capability를 확인한다. Runner는 strict request에서 binding·logical workspace·scope·업무 지시문만 받고, 실제 provider에는 runner가 만든 private candidate publishing workspace만 전달한다. P0-4c는 승인 manifest와 read-only credential file이 모두 있는 경우 `openai_responses` writer를 활성화한다. 모델은 제한된 read/list/write/delete 함수로 candidate workspace만 다루며 write/delete는 계약 scope 안에서만 허용된다. manifest·credential·provider health 중 하나라도 없으면 capability를 광고하지 않는다. source apply와 `codex_cli` writer는 별도 승인 경계로 남는다.
 
 프로덕션 요구사항은 [보안 모델](SECURITY.md)을 따른다.
 
@@ -202,7 +206,7 @@ command와 workspace file verifier는 같은 client의 단일 `verification_batc
 - 실제 비용 정산, token telemetry, error fingerprint·stagnation 판정, retry backoff 부재
 - OpenAPI, pagination, API versioning 부재
 - 자동 backup, retention, distributed tracing 부재
-- command verifier Docker job은 image-owned harness와 per-criterion network-none/read-only input 경계를 제공하지만, `workspace.file.v1`과 Codex/일반 Runtime은 아직 trusted supervisor 밖으로 격리되지 않는다. P0-4b.2 candidate evidence gate와 `candidate_required` completion gate는 internal receipt consumer·exact target/image equality·no-fallback 차단만 제공한다. future non-root execution job, live provider/writer, candidate diff/review bundle, credential/egress boundary, Codex capability는 P0-4c `needs_approval`로 남아 있고 source apply는 구현되지 않았다.
+- command verifier Docker job은 image-owned harness와 per-criterion network-none/read-only input 경계를 제공하지만, `workspace.file.v1`과 Codex/일반 Runtime은 아직 trusted supervisor 밖으로 격리되지 않는다. P0-4c OpenAI writer는 runner process의 secret file과 exact HTTPS provider origin을 사용하고 candidate tree의 제한된 함수 도구만 제공한다. 이는 VM 격리·독립 credential broker·실제 비용 계수·candidate diff/review bundle·Codex capability를 대체하지 않으며 source apply는 구현되지 않았다.
 - generation directory와 Builder→Reviewer pin은 같은 staged contents를 재현하고 stage snapshot의 entry·byte·deadline은 제한하지만, host tamper-proof/WORM evidence, automatic GC·retention·quota, descriptor-based source traversal은 부재다.
 - raw source의 concurrent symlink/path replacement TOCTOU, VM backend, per-agent volume, credential/egress broker, Docker-socket supervisor와 control-plane build context의 TCB 위험, DNS rebinding 방어 부재
 - 실행 계약 scope의 OS 수준 집행, 외부 action accounting·승인 resume, durable in-flight crash recovery 부재

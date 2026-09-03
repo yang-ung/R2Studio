@@ -19,6 +19,15 @@ export const runtimeResultSchema = z.object({
     kind: z.enum(["review", "reuse", "consultation"]),
     message: z.string().min(3).max(2_000)
   })).max(3).optional(),
+  issueProposals: z.array(z.object({
+    localId: z.string().regex(/^T[0-9]{2}$/),
+    title: z.string().min(3).max(180),
+    description: z.string().min(20).max(5_000),
+    assigneeSlug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/),
+    priority: z.number().int().min(1).max(5),
+    acceptanceCriteria: z.array(z.string().min(10).max(1_000)).min(1).max(5),
+    dependsOn: z.array(z.string().regex(/^T[0-9]{2}$/)).max(40)
+  }).strict()).max(40).optional(),
   learningCandidates: z.array(z.discriminatedUnion("targetKind", [
     z.object({ targetKind: z.literal("memory"), scope: z.enum(["issue", "project", "company"]), title: z.string().min(3).max(180), rationale: z.string().min(10).max(5_000), expectedOutcome: z.string().min(10).max(2_000), payload: z.object({ claim: z.string().min(10).max(5_000), evidence: z.string().min(5).max(5_000), reuseWhen: z.string().min(5).max(2_000), confidence: z.number().min(0).max(1), visibility: z.enum(["personal", "shared"]).default("shared") }).strict() }),
     z.object({ targetKind: z.literal("prompt_profile"), scope: z.enum(["project", "company"]), title: z.string().min(3).max(180), rationale: z.string().min(10).max(5_000), expectedOutcome: z.string().min(10).max(2_000), payload: z.object({ targetAgentSlug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/), roleTemplateName: z.string().min(2).max(120), roleTemplateMarkdown: z.string().min(10).max(50_000), agentOverlayMarkdown: z.string().max(50_000).default("") }).strict() }),
@@ -546,20 +555,23 @@ export function runtimeResultJsonSchema(): object {
   const text = { type: "string" };
   const textList = { type: "array", items: text };
   return {
-    type: "object", additionalProperties: false, required: ["summary", "taskPatch", "checkpoint", "memoryCandidates", "collaborationRequests", "learningCandidates"], properties: {
+    type: "object", additionalProperties: false, required: ["summary", "taskPatch", "checkpoint", "memoryCandidates", "collaborationRequests", "issueProposals", "learningCandidates"], properties: {
       summary: text,
       taskPatch: { type: "object", additionalProperties: false, required: ["status", "nextAction"], properties: { status: { type: "string", enum: ["todo", "in_progress", "blocked", "in_review", "done", "needs_approval", "failed"] }, nextAction: text } },
       checkpoint: { type: "object", additionalProperties: false, required: ["artifacts", "verification", "blockers", "nextAction"], properties: { artifacts: textList, verification: textList, blockers: textList, nextAction: text } },
       memoryCandidates: { type: "array", items: { type: "object", additionalProperties: false, required: ["title", "claim", "evidence", "reuseWhen", "confidence", "visibility"], properties: { title: text, claim: text, evidence: text, reuseWhen: text, confidence: { type: "number" }, visibility: { type: "string", enum: ["personal", "shared"] } } } },
       collaborationRequests: { type: "array", items: { type: "object", additionalProperties: false, required: ["toAgentSlug", "kind", "message"], properties: { toAgentSlug: text, kind: { type: "string", enum: ["review", "reuse", "consultation"] }, message: text } } },
+      issueProposals: { type: "array", items: { type: "object", additionalProperties: false, required: ["localId", "title", "description", "assigneeSlug", "priority", "acceptanceCriteria", "dependsOn"], properties: { localId: text, title: text, description: text, assigneeSlug: text, priority: { type: "integer", minimum: 1, maximum: 5 }, acceptanceCriteria: textList, dependsOn: textList } } },
       learningCandidates: {
         type: "array",
         items: {
-          oneOf: [
-            { type: "object", additionalProperties: false, required: ["targetKind", "scope", "title", "rationale", "expectedOutcome", "payload"], properties: { targetKind: { const: "memory" }, scope: { type: "string", enum: ["issue", "project", "company"] }, title: text, rationale: text, expectedOutcome: text, payload: { type: "object", additionalProperties: false, required: ["claim", "evidence", "reuseWhen", "confidence", "visibility"], properties: { claim: text, evidence: text, reuseWhen: text, confidence: { type: "number" }, visibility: { type: "string", enum: ["personal", "shared"] } } } } },
-            { type: "object", additionalProperties: false, required: ["targetKind", "scope", "title", "rationale", "expectedOutcome", "payload"], properties: { targetKind: { const: "prompt_profile" }, scope: { type: "string", enum: ["project", "company"] }, title: text, rationale: text, expectedOutcome: text, payload: { type: "object", additionalProperties: false, required: ["targetAgentSlug", "roleTemplateName", "roleTemplateMarkdown", "agentOverlayMarkdown"], properties: { targetAgentSlug: text, roleTemplateName: text, roleTemplateMarkdown: text, agentOverlayMarkdown: text } } } },
-            { type: "object", additionalProperties: false, required: ["targetKind", "scope", "title", "rationale", "expectedOutcome", "payload"], properties: { targetKind: { const: "skill" }, scope: { type: "string", enum: ["project", "company"] }, title: text, rationale: text, expectedOutcome: text, payload: { type: "object", additionalProperties: false, required: ["slug", "description", "contentMarkdown", "scopeRef", "targetAgentSlugs"], properties: { slug: text, description: text, contentMarkdown: text, scopeRef: { type: ["string", "null"] }, targetAgentSlugs: textList } } } },
-            { type: "object", additionalProperties: false, required: ["targetKind", "scope", "title", "rationale", "expectedOutcome", "payload"], properties: { targetKind: { const: "subagent_spec" }, scope: { type: "string", enum: ["project", "company"] }, title: text, rationale: text, expectedOutcome: text, payload: { type: "object", additionalProperties: false, required: ["targetAgentSlug", "slug", "instructionsMarkdown", "invocationWhen"], properties: { targetAgentSlug: text, slug: text, instructionsMarkdown: text, invocationWhen: text } } } }
+          // Codex Structured Outputs는 oneOf를 수용하지 않는다. targetKind가 서로 배타적인
+          // 후보를 anyOf로 표현하고, 실행 뒤 Zod strict union으로 다시 검증한다.
+          anyOf: [
+            { type: "object", additionalProperties: false, required: ["targetKind", "scope", "title", "rationale", "expectedOutcome", "payload"], properties: { targetKind: { type: "string", const: "memory" }, scope: { type: "string", enum: ["issue", "project", "company"] }, title: text, rationale: text, expectedOutcome: text, payload: { type: "object", additionalProperties: false, required: ["claim", "evidence", "reuseWhen", "confidence", "visibility"], properties: { claim: text, evidence: text, reuseWhen: text, confidence: { type: "number" }, visibility: { type: "string", enum: ["personal", "shared"] } } } } },
+            { type: "object", additionalProperties: false, required: ["targetKind", "scope", "title", "rationale", "expectedOutcome", "payload"], properties: { targetKind: { type: "string", const: "prompt_profile" }, scope: { type: "string", enum: ["project", "company"] }, title: text, rationale: text, expectedOutcome: text, payload: { type: "object", additionalProperties: false, required: ["targetAgentSlug", "roleTemplateName", "roleTemplateMarkdown", "agentOverlayMarkdown"], properties: { targetAgentSlug: text, roleTemplateName: text, roleTemplateMarkdown: text, agentOverlayMarkdown: text } } } },
+            { type: "object", additionalProperties: false, required: ["targetKind", "scope", "title", "rationale", "expectedOutcome", "payload"], properties: { targetKind: { type: "string", const: "skill" }, scope: { type: "string", enum: ["project", "company"] }, title: text, rationale: text, expectedOutcome: text, payload: { type: "object", additionalProperties: false, required: ["slug", "description", "contentMarkdown", "scopeRef", "targetAgentSlugs"], properties: { slug: text, description: text, contentMarkdown: text, scopeRef: { type: ["string", "null"] }, targetAgentSlugs: textList } } } },
+            { type: "object", additionalProperties: false, required: ["targetKind", "scope", "title", "rationale", "expectedOutcome", "payload"], properties: { targetKind: { type: "string", const: "subagent_spec" }, scope: { type: "string", enum: ["project", "company"] }, title: text, rationale: text, expectedOutcome: text, payload: { type: "object", additionalProperties: false, required: ["targetAgentSlug", "slug", "instructionsMarkdown", "invocationWhen"], properties: { targetAgentSlug: text, slug: text, instructionsMarkdown: text, invocationWhen: text } } } }
           ]
         }
       }

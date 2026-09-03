@@ -18,6 +18,11 @@ const runtimeInputSchema = z.object({
   }).strict(),
   task: z.unknown(), wiki: z.array(z.unknown()).max(300), skills: z.array(z.unknown()).max(300)
 }).strict();
+const candidateWriterInputSchema = z.object({
+  workspaceSubpath: z.string().regex(/^\.publishing\/[0-9a-f-]{36}\/workspace$/u),
+  instruction: z.string().trim().min(20).max(24_000),
+  maxRuntimeSeconds: z.number().int().min(1).max(7_200)
+}).strict();
 const gameplayScenarioStepSchema = z.object({
   buttons: z.array(z.enum(["left_mouse_button", "right_mouse_button", "up", "down", "left", "right", "enter", "space", "a", "b"])).min(1).max(4),
   frames: z.number().int().min(1).max(360).default(1),
@@ -57,12 +62,16 @@ const webUiEvidenceSchema = z.object({
 }).strict();
 const token = process.env.R2STUDIO_PLANNER_BRIDGE_TOKEN?.trim();
 const port = Number.parseInt(process.env.R2STUDIO_PLANNER_BRIDGE_PORT ?? "3004", 10);
+// Docker Desktop의 host.docker.internal은 host loopback에 도달하지 못하므로, bridge token을
+// 검증하는 단일 service는 host gateway에서도 수신해야 한다.
+const bindHost = process.env.R2STUDIO_PLANNER_BRIDGE_BIND_HOST?.trim() || "0.0.0.0";
 const model = process.env.R2STUDIO_PLANNER_CODEX_MODEL?.trim() || "gpt-5.3-codex-spark";
 const codexBinary = process.env.R2STUDIO_CODEX_BIN?.trim() || "codex";
 const runtimeSandbox = resolveRuntimeSandbox();
 
 if (!token || token.length < 32) throw new Error("R2STUDIO_PLANNER_BRIDGE_TOKEN은 32자 이상이어야 합니다.");
 if (!Number.isSafeInteger(port) || port < 1024 || port > 65_535) throw new Error("R2STUDIO_PLANNER_BRIDGE_PORT가 올바르지 않습니다.");
+if (bindHost !== "0.0.0.0" && bindHost !== "127.0.0.1") throw new Error("R2STUDIO_PLANNER_BRIDGE_BIND_HOST는 0.0.0.0 또는 127.0.0.1이어야 합니다.");
 
 const app = express();
 app.use(express.json({ limit: "512kb" }));
@@ -92,6 +101,18 @@ app.post("/v1/runtime", async (request, response) => {
     response.status(502).json({ error: "Codex 실행 bridge가 업무를 수행하지 못했습니다." });
   }
 });
+app.post("/v1/candidate-writer", async (request, response) => {
+  if (!authorized(request)) return response.status(401).json({ error: "인증되지 않은 Codex candidate writer 요청입니다." });
+  const parsed = candidateWriterInputSchema.safeParse(request.body);
+  if (!parsed.success) return response.status(400).json({ error: "Codex candidate writer 입력 형식이 올바르지 않습니다." });
+  try {
+    await runCodexCandidateWriter(parsed.data);
+    response.json({ ok: true });
+  } catch (error: unknown) {
+    console.error(error instanceof Error ? error.message : "Codex candidate writer 실패");
+    response.status(502).json({ error: "Codex candidate writer가 후보 변경을 만들지 못했습니다." });
+  }
+});
 app.post("/v1/gameplay-evidence", async (request, response) => {
   if (!authorized(request)) return response.status(401).json({ error: "인증되지 않은 게임 QA bridge 요청입니다." });
   const parsed = gameplayEvidenceInputSchema.safeParse(request.body);
@@ -114,7 +135,7 @@ app.post("/v1/web-ui-evidence", async (request, response) => {
     response.status(502).json({ error: "웹 UI QA bridge가 실제 브라우저 evidence를 만들지 못했습니다." });
   }
 });
-app.listen(port, "127.0.0.1", () => console.log(`R2Studio Codex bridge listening on 127.0.0.1:${port}`));
+app.listen(port, bindHost, () => console.log(`R2Studio Codex bridge listening on ${bindHost}:${port}`));
 
 async function runCodexPlanner(input: z.output<typeof inputSchema>): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "r2studio-planner-"));
@@ -160,6 +181,42 @@ async function runCodexRuntime(input: z.output<typeof runtimeInputSchema>): Prom
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+}
+
+/** candidate volume은 host path로 노출하지 않고, 고정 Docker helper가 exact publishing subpath만 왕복 복사한다. */
+async function runCodexCandidateWriter(input: z.output<typeof candidateWriterInputSchema>): Promise<void> {
+  const volume = process.env.R2STUDIO_CODEX_CANDIDATE_VOLUME_NAME?.trim() || "r2studio_runner_candidate_workspace";
+  const image = process.env.R2STUDIO_CODEX_CANDIDATE_TRANSFER_IMAGE?.trim() || "r2studio-runner-job:latest";
+  const modelForWriter = process.env.R2STUDIO_CODEX_CANDIDATE_WRITER_MODEL?.trim() || model;
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/u.test(volume)) throw new Error("R2STUDIO_CODEX_CANDIDATE_VOLUME_NAME 형식이 올바르지 않습니다.");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/@:-]*$/u.test(image)) throw new Error("R2STUDIO_CODEX_CANDIDATE_TRANSFER_IMAGE 형식이 올바르지 않습니다.");
+  const directory = await mkdtemp(join(tmpdir(), "r2studio-candidate-oauth-"));
+  try {
+    await transferCandidateWorkspace("copy_from_volume", volume, image, input.workspaceSubpath, directory, input.maxRuntimeSeconds);
+    const workspace = join(directory, "workspace");
+    const outputPath = join(directory, "result.txt");
+    const prompt = [
+      "당신은 R2Studio의 격리 candidate workspace 구현자다.",
+      "현재 workspace 안에서만 최소 변경을 수행하라. Git push, 배포, 외부 발송, credential 접근은 금지한다.",
+      input.instruction
+    ].join("\n\n");
+    await runCodex(["exec", "--ephemeral", "--ignore-user-config", "--cd", workspace, "--sandbox", "workspace-write", "--skip-git-repo-check", "--model", modelForWriter, "--output-last-message", outputPath, prompt], input.maxRuntimeSeconds);
+    await transferCandidateWorkspace("copy_to_volume", volume, image, input.workspaceSubpath, directory, input.maxRuntimeSeconds);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+async function transferCandidateWorkspace(direction: "copy_from_volume" | "copy_to_volume", volume: string, image: string, subpath: string, directory: string, maxRuntimeSeconds: number): Promise<void> {
+  const script = direction === "copy_from_volume"
+    ? "mkdir -p /transfer && cp -a \"/candidate/$1\" /transfer/workspace"
+    : "rm -rf \"/candidate/$1\" && mkdir -p \"/candidate/$1\" && cp -a /transfer/workspace/. \"/candidate/$1\"";
+  await runProcess("docker", [
+    "run", "--rm", "--user", "0:0", "--network", "none",
+    "--mount", `type=volume,src=${volume},dst=/candidate`,
+    "--mount", `type=bind,src=${directory},dst=/transfer`,
+    image, "sh", "-ceu", script, "transfer", subpath
+  ], directory, codexEnvironment(), Math.min((maxRuntimeSeconds + 10) * 1_000, 7_210_000));
 }
 
 /** 게임별 scenario를 고정해 실제 입력·렌더·상태 변화를 QA 근거로 남긴다. */

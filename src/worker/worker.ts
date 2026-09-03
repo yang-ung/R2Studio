@@ -22,6 +22,7 @@ const LEASE_GRACE_SECONDS = 90;
 const ISSUE_CANCELLATION_POLL_MS = 250;
 const WORKER_TICK_FENCE_SCOPE = "r2studio:worker-tick:v1";
 const MAX_PARALLEL_HEARTBEATS = 4;
+const ISSUE_AUTO_RETRY_DELAY_SECONDS = 15;
 
 export function knowledgePathSegment(value: string): string {
   return value.toLocaleLowerCase("ko-KR").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/(^-|-$)/g, "").slice(0, 64) || "knowledge";
@@ -60,7 +61,7 @@ function publicActivityGeneration(batch: VerificationBatch | undefined): { gener
 const issueSelectColumns = `i.id, i.project_id AS "projectId", i.title, i.description, i.status::text AS status, i.status_version AS "statusVersion",
   i.criteria_revision AS "criteriaRevision", i.execution_contract_revision AS "executionContractRevision", i.priority,
   i.execution_lock_id AS "executionLockId", i.execution_lock_expires_at AS "executionLockExpiresAt",
-  i.review_source_verification_run_id AS "reviewSourceVerificationRunId",
+  i.review_source_verification_run_id AS "reviewSourceVerificationRunId", i.goal_id AS "goalId",
   COALESCE(p.slug, 'core') AS project_slug,
   p.workspace_path AS "projectWorkspacePath", p.workspace_root_key AS "projectWorkspaceRootKey", p.workspace_relative_path AS "projectWorkspaceRelativePath",
   owner.slug AS "assigneeSlug", owner.workspace_path AS "assigneeWorkspacePath", owner.workspace_root_key AS "assigneeWorkspaceRootKey", owner.workspace_relative_path AS "assigneeWorkspaceRelativePath"`;
@@ -101,6 +102,7 @@ interface TaskRow {
 interface IssueRow {
   id: string;
   projectId: string | null;
+  goalId: string | null;
   title: string;
   description: string;
   status: IssueStatus;
@@ -220,6 +222,7 @@ export class CompanyWorker {
 
   private async tickForCompany(): Promise<number> {
     await this.recoverStaleHeartbeatRuns();
+    await this.requeueRetryableIssues();
     const due = await this.pool.query<AgentRow>(
       `SELECT a.id, a.slug, a.name, a.role, a.heartbeat_mode AS "heartbeatMode", profile.id AS "promptProfileId", profile.version AS "promptProfileVersion", profile.content_sha256 AS "promptProfileSha256", profile.role_template_name AS "roleTemplateName", profile.role_template_markdown AS "roleTemplateMarkdown", profile.agent_overlay_markdown AS "agentOverlayMarkdown", a.allowed_actions, a.runtime_type AS "runtimeType", a.model,
               a.workspace_path AS "workspacePath", a.workspace_root_key AS "workspaceRootKey", a.workspace_relative_path AS "workspaceRelativePath", a.codex_home_path AS "codexHomePath", a.max_runtime_seconds AS "maxRuntimeSeconds",
@@ -269,6 +272,79 @@ export class CompanyWorker {
     );
     await this.runDueHeartbeats(due.rows);
     return due.rowCount ?? 0;
+  }
+
+  /**
+   * `blocked`는 승인 대기가 아니라 현재 실행이 끝났다는 상태일 뿐이다. 승인 요구가
+   * 아닌 transient 실패는 계약의 실패 예산 안에서 todo로 되돌려 다음 heartbeat가
+   * 환경 복구 후 스스로 다시 시도하게 한다. 짧은 지연은 같은 고장에 대한 hot loop를 막는다.
+   */
+  private async requeueRetryableIssues(): Promise<void> {
+    await withTransaction(this.pool, async (client) => {
+      const retryable = await client.query<{ id: string; statusVersion: number; attemptCount: number }>(
+        `SELECT i.id, i.status_version AS "statusVersion", (
+            SELECT count(*)::int
+              FROM heartbeat_runs run
+             WHERE run.issue_id = i.id
+               AND run.execution_contract_revision = i.execution_contract_revision
+               AND run.status = 'failed'
+          ) AS "attemptCount"
+           FROM issues i
+           JOIN issue_execution_contracts contract
+             ON contract.issue_id = i.id
+            AND contract.execution_contract_revision = i.execution_contract_revision
+          WHERE i.company_id = $1
+            AND i.status = 'blocked'
+            AND COALESCE((
+              SELECT checkpoint.created_at
+                FROM issue_checkpoints checkpoint
+               WHERE checkpoint.issue_id = i.id
+               ORDER BY checkpoint.created_at DESC
+               LIMIT 1
+            ), i.updated_at) <= now() - $2 * interval '1 second'
+            AND NOT EXISTS (
+              SELECT 1
+                FROM issue_dependencies dependency
+                JOIN issues blocker ON blocker.id = dependency.blocker_issue_id
+               WHERE dependency.issue_id = i.id
+                 AND blocker.status <> 'done'
+            )
+            AND (
+              SELECT count(*)
+                FROM heartbeat_runs run
+               WHERE run.issue_id = i.id
+                 AND run.execution_contract_revision = i.execution_contract_revision
+                 AND run.status = 'failed'
+            ) < GREATEST(contract.max_failures, 3)
+            AND (
+              SELECT count(*)
+                FROM heartbeat_runs run
+               WHERE run.issue_id = i.id
+                 AND run.execution_contract_revision = i.execution_contract_revision
+            ) < GREATEST(contract.max_iterations, 3)
+          ORDER BY i.updated_at ASC
+          FOR UPDATE OF i SKIP LOCKED
+          LIMIT 100`,
+        [COMPANY_ID, ISSUE_AUTO_RETRY_DELAY_SECONDS]
+      );
+      for (const issue of retryable.rows) {
+        const resumed = await client.query<{ statusVersion: number }>(
+          `UPDATE issues
+              SET status = 'todo', status_version = status_version + 1, closed_at = NULL,
+                  execution_lock_id = NULL, execution_lock_expires_at = NULL,
+                  review_source_verification_run_id = NULL
+            WHERE id = $1 AND company_id = $2 AND status = 'blocked' AND status_version = $3
+            RETURNING status_version AS "statusVersion"`,
+          [issue.id, COMPANY_ID, issue.statusVersion]
+        );
+        const next = resumed.rows[0];
+        if (!next) continue;
+        await client.query(
+          "INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'system', NULL, 'issue.execution.retry_scheduled', $3)",
+          [COMPANY_ID, issue.id, JSON.stringify({ attemptCount: issue.attemptCount + 1, retryDelaySeconds: ISSUE_AUTO_RETRY_DELAY_SECONDS, statusVersion: next.statusVersion })]
+        );
+      }
+    });
   }
 
   /**
@@ -832,7 +908,9 @@ export class CompanyWorker {
         await this.runnerClient.republishStage();
       }
       const candidateRequired = contract.contract.deliveryMode === "candidate_required";
-      const candidateReceipt = canEvaluate && requiresRunnerVerification && workspace
+      // evidence_only 업무는 current-stage verifier만 사용한다. candidate writer를 호출하면
+      // 문서 검증에도 파일 변경을 강제해 "변경 없음" 400으로 정상 완료를 막기 때문이다.
+      const candidateReceipt = candidateRequired && canEvaluate && requiresRunnerVerification && workspace
         ? await this.resolveTrustedCandidateReceipt({ issue, runId, contract, workspace })
         : null;
       const candidateReceiptMissing = candidateRequired && canEvaluate && candidateReceipt === null;
@@ -951,6 +1029,7 @@ export class CompanyWorker {
           );
         }
         await this.persistIssueCollaborationRequests(client, agent, issue.id, [...(result.collaborationRequests ?? []), ...contract.contract.collaborationPlan]);
+        await this.persistExecutiveIssueProposals(client, agent, issue, result.issueProposals);
         await this.persistMemoryCandidates(client, agent.id, null, issue.projectId, issue.project_slug, result.memoryCandidates);
         if (evidenceComplete && verificationRunId) {
           await this.persistLearningCandidates(client, {
@@ -1393,8 +1472,10 @@ export class CompanyWorker {
       [issue.id, contract.revision]
     );
     const totals = usage.rows[0] ?? { runCount: 0, failureCount: 0, reservedCents: 0 };
-    if (totals.runCount >= contract.contract.budget.maxIterations) return { code: "iteration_budget_exhausted", message: `현재 계약 revision의 checkout 횟수 ${totals.runCount}회가 최대 ${contract.contract.budget.maxIterations}회에 도달했습니다.`, nextAction: "기존 checkpoint를 검토해 접근을 변경하거나, 근거와 함께 새 실행 계약 revision의 반복 상한을 승인하십시오." };
-    if (totals.failureCount >= contract.contract.budget.maxFailures) return { code: "failure_budget_exhausted", message: `현재 계약 revision의 실패 run ${totals.failureCount}회가 최대 ${contract.contract.budget.maxFailures}회에 도달했습니다.`, nextAction: "실패 원인을 수정하고 rollback 또는 escalation 계획을 갱신한 뒤 새 계약 revision으로 재개하십시오." };
+    const retryIterationLimit = Math.max(contract.contract.budget.maxIterations, 3);
+    if (totals.runCount >= retryIterationLimit) return { code: "iteration_budget_exhausted", message: `현재 계약 revision의 checkout 횟수 ${totals.runCount}회가 최대 ${retryIterationLimit}회에 도달했습니다.`, nextAction: "기존 checkpoint를 검토해 접근을 변경하거나, 근거와 함께 새 실행 계약 revision의 반복 상한을 승인하십시오." };
+    const retryFailureLimit = Math.max(contract.contract.budget.maxFailures, 3);
+    if (totals.failureCount >= retryFailureLimit) return { code: "failure_budget_exhausted", message: `현재 계약 revision의 실패 run ${totals.failureCount}회가 최대 ${retryFailureLimit}회에 도달했습니다.`, nextAction: "실패 원인을 수정하고 rollback 또는 escalation 계획을 갱신한 뒤 새 계약 revision으로 재개하십시오." };
     if (totals.reservedCents + policy.estimatedRunCents > contract.contract.budget.maxCostCents) return { code: "issue_cost_budget_exhausted", message: `Issue 비용 상한 ${contract.contract.budget.maxCostCents} cent가 다음 예약 비용을 감당하지 못합니다.`, nextAction: "Issue 비용 예산을 근거와 함께 갱신하거나 더 낮은 비용의 Agent 정책을 선택하십시오." };
     return undefined;
   }
@@ -1654,6 +1735,43 @@ export class CompanyWorker {
           [COMPANY_ID, issueId, agent.id, JSON.stringify({ handoffId: created.rows[0].id, toAgentSlug: request.toAgentSlug, kind: request.kind })]
         );
       }
+    }
+  }
+
+  /** 대표의 구조화된 백로그만 DB Issue로 승격한다. 자유 서술 checkpoint는 실행 권한이 없다. */
+  private async persistExecutiveIssueProposals(
+    client: pg.PoolClient,
+    agent: AgentRow,
+    sourceIssue: Pick<IssueRow, "id" | "projectId" | "goalId">,
+    proposals: RuntimeResult["issueProposals"]
+  ): Promise<void> {
+    if (agent.heartbeatMode !== "executive" || !proposals?.length) return;
+    for (const proposal of proposals) {
+      const assignee = await client.query<{ id: string }>("SELECT id FROM agents WHERE company_id = $1 AND slug = $2 AND status = 'active'", [COMPANY_ID, proposal.assigneeSlug]);
+      const assigneeId = assignee.rows[0]?.id;
+      if (!assigneeId) continue;
+      const marker = `[EXECUTIVE_BACKLOG:${sourceIssue.id}:${proposal.localId}]`;
+      const exists = await client.query("SELECT 1 FROM issues WHERE company_id = $1 AND description LIKE $2", [COMPANY_ID, `%${marker}%`]);
+      if (exists.rowCount) continue;
+      const sequence = await client.query<{ next: string }>("SELECT nextval('issue_identifier_sequence')::text AS next");
+      const next = sequence.rows[0]?.next;
+      if (!next) throw new Error("대표 backlog Issue 식별자를 생성하지 못했습니다.");
+      const criteria = criteriaFromInput(proposal.acceptanceCriteria.map((description, index) => ({ id: `ac-${String(index + 1).padStart(3, "0")}`, description, verifierKey: "workspace.file.v1" as const, verifierConfig: { artifactPath: `${proposal.localId}-evidence.md` } })));
+      const created = await client.query<{ id: string; criteriaRevision: number; executionContractRevision: number }>(
+        `INSERT INTO issues (company_id, project_id, goal_id, parent_issue_id, assignee_agent_id, identifier, title, description, acceptance_criteria, priority, execution_contract_revision)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1)
+         RETURNING id, criteria_revision AS "criteriaRevision", execution_contract_revision AS "executionContractRevision"`,
+        [COMPANY_ID, sourceIssue.projectId, sourceIssue.goalId, sourceIssue.id, assigneeId, `R2-${next}`, `[${proposal.localId}] ${proposal.title}`, `${marker}\n선행 업무: ${proposal.dependsOn.join(", ") || "없음"}\n\n${proposal.description}`, JSON.stringify(criteria.map((criterion) => criterion.description)), proposal.priority]
+      );
+      const issue = created.rows[0];
+      if (!issue) throw new Error("대표 backlog Issue를 읽지 못했습니다.");
+      await insertIssueCriteria(client, issue.id, issue.criteriaRevision, criteria);
+      await insertIssueExecutionContract(client, { issueId: issue.id, revision: issue.executionContractRevision, contract: {
+        scope: { includePaths: ["."], excludePaths: [], summary: `대표가 ${proposal.localId}로 등록한 저위험 내부 업무다.` }, allowedTools: ["filesystem"], riskClass: "low", deliveryMode: "evidence_only", collaborationPlan: [],
+        budget: { maxIterations: 3, maxRuntimeSeconds: 600, maxCostCents: 150, maxFailures: 3, maxExternalActions: 0 }, stopConditions: { stopOnScopeViolation: true, stopOnSensitiveInput: true, stopOnApprovalRequired: true, stopOnVerifierConflict: true },
+        rollbackPlan: { strategy: "not_applicable", instructions: "보고서·기획 산출물만 작성한다. 구현·배포·외부 행동은 별도 승인된 Issue로 분리한다." }, escalationOwner: "회사 대표 및 사용자"
+      } });
+      await client.query("INSERT INTO activity_events (company_id, issue_id, actor_type, actor_id, event_type, payload) VALUES ($1, $2, 'agent', $3, 'executive.backlog.issue_created', $4)", [COMPANY_ID, issue.id, agent.id, JSON.stringify({ sourceIssueId: sourceIssue.id, localId: proposal.localId, dependsOn: proposal.dependsOn })]);
     }
   }
 

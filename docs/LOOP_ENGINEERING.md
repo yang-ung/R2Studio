@@ -54,13 +54,13 @@ Issue는 실행 전에 다음 정보를 가져야 한다.
 
 계약 변경은 실행 중이 아닌 `todo`·`blocked`·`failed` Issue에서 `status_version` CAS를 통과할 때만 새 revision으로 만든다. 기존 snapshot은 덮어쓰지 않는다. scope 경로는 workspace 기준 안전한 상대 경로로 입력 검증하지만, 현재 include/exclude는 prompt와 checkpoint에 전달하는 정책일 뿐 filesystem 또는 네트워크의 OS 수준 경계가 아니다.
 
-기존 PostgreSQL volume의 role/reference 전환은 자율 remediation loop가 아니다. `db:bootstrap-roles`, `016_runtime_roles_rls.sql`~`020_migration_checksum_manifest.sql`, `021_bootstrap_access_binding.sql`, API·Worker·bootstrap startup assertion은 불명 membership/direct ACL/default ACL, allowlist 밖 public `SECURITY DEFINER`, cross-tenant reference, artifact checksum과 bootstrap binding 부재를 fail-closed로 중단한다. `021`은 bootstrap LOGIN이 singleton과 정확히 같은 tenant·identity·role·label에만 token을 만들도록 제한하며, binding 변경·replacement-first token rotate/긴급 revoke와 one-shot LOGIN 폐기는 superuser maintenance action이다. disable은 usable token handoff와 종료 session을 확인하고 `NOLOGIN`으로 전환하며 enable은 새 password가 있어야 한다. existing custom tenant binding은 추정하지 않는다. live writer는 별도 P0-4c 운영 승인이 없으면 `needs_approval` 또는 `blocked`로 이관한다.
+기존 PostgreSQL volume의 role/reference 전환은 자율 remediation loop가 아니다. `db:bootstrap-roles`, `016_runtime_roles_rls.sql`~`020_migration_checksum_manifest.sql`, `021_bootstrap_access_binding.sql`, API·Worker·bootstrap startup assertion은 불명 membership/direct ACL/default ACL, allowlist 밖 public `SECURITY DEFINER`, cross-tenant reference, artifact checksum과 bootstrap binding 부재를 fail-closed로 중단한다. `021`은 bootstrap LOGIN이 singleton과 정확히 같은 tenant·identity·role·label에만 token을 만들도록 제한하며, binding 변경·replacement-first token rotate/긴급 revoke와 one-shot LOGIN 폐기는 superuser maintenance action이다. disable은 usable token handoff와 종료 session을 확인하고 `NOLOGIN`으로 전환하며 enable은 새 password가 있어야 한다. existing custom tenant binding은 추정하지 않는다. P0-4c OpenAI writer는 승인 manifest와 read-only credential file이 있고 Runner health가 `candidate_writer`를 광고할 때만 candidate_required를 실행하며, 둘 중 하나가 없으면 기존처럼 `blocked`로 이관한다.
 
 Builder checkout은 Runtime 전에 계약 누락·무결성 실패, `candidate_required` 계약의 trusted candidate receipt provider 부재, Agent 허용 도구와의 불일치, 고위험 등급, `web` 도구와 0 외부 action 예산의 조합, `maxExternalActions > 0`, 현재 계약 revision의 반복·실패·예약 비용 상한, Agent 월 예산, Codex 또는 등록 verifier가 필요할 때 runner URL/token과 인증된 health의 `ready`/`codex`·`verification_batch` capability를 검사한다. provider 부재는 `candidate_receipt_provider_unavailable`으로 Runtime·heartbeat run·비용 예약 없이 `blocked` checkpoint/activity를 남긴다. 고위험·web·외부 action 계약은 Reviewer verifier도 시작하지 않는다. 실제 승인 record와 외부 action accounting이 없으므로 그러한 계약은 자동 실행할 수 없다.
 
 command criterion은 sanitized runner generation 또는 P0-4b.1 full sealed candidate target에서만 실행할 수 있다. `verificationTarget`은 current stage, stage pin, candidate full pin의 strict union이며 current stage만 batch 전후 raw source/current pointer freshness를 확인한다. candidate는 sealed manifest/binding/parent/scope/change/fingerprint를 재검사해 `candidates/<executionId>/workspace` 하나만 `/input:ro`로 mount하며 stage target으로 fallback하거나 두 volume을 함께 mount하지 않는다. Docker job은 `network=none`, read-only root filesystem, capability 없음, private tmpfs와 resource limit을 가지고 inspect invariant가 맞을 때만 시작한다. runner는 batch 시작에 mutable job image tag를 local image ID 하나로 고정해 baseline과 모든 command criterion에 사용한다. startup orphan recovery는 stage volume·candidate volume·stable deployment supervisor ID에서 파생한 v3 scope가 같은 job만 회수하며 v2 또는 scope-version 없는 legacy container는 자동 회수하지 않는다. Worker의 Builder loop는 생성자에 직접 주입된 trusted receipt provider가 full receipt를 준 경우에만 candidate evidence를 소비한다. Runtime/checkpoint/일반 API는 candidate pin을 줄 수 없고 Worker는 Issue·heartbeat·계약·workspace·normalized scope binding을 다시 확인한다. Reviewer는 Builder가 pin한 exact stage/candidate target과 local image ID만 재현한다. 안전한 재publish 절차는 [운영 가이드](OPERATIONS.md#command-verifier-runner)를 따른다.
 
-P0-4a/4b.0 candidate primitive는 이 snapshot 흐름과 분리된 준비 단계다. 입력 generation을 새 candidate volume으로 복사해 hash·diff manifest와 Issue·heartbeat·실행 계약 digest binding을 `candidate.v2.json`으로 seal하고, exact pin은 manifest SHA-256까지 대조한다. P0-4b.1 candidate-only verifier는 runner 내부의 strict read-only target 해석을 제공한다. P0-4b.2는 trusted internal receipt consumer와 DB evidence binding만 제공한다. `candidate_required`는 full receipt를 current Builder claim과 재검증한 경우에만 target kind·candidate full pin·local verifier image ID를 Builder/Reviewer evidence에 저장하고, provider 부재는 checkout에서 `candidate_receipt_provider_unavailable`, completion receipt 부재는 `candidate_receipt_missing`으로 fail-closed한다. 이 두 경로는 stage fallback을 허용하지 않는다. `evidence_only`와 v1 legacy snapshot만 receipt가 없을 때 current-stage 검증을 계속한다. foreign replay·tamper·partial provenance·target/image mismatch·timeout은 fail-closed한다. candidate의 변경 경로 후검사는 Runtime의 read/write syscall·network를 격리하지 않으며, live candidate writer/provider, candidate diff/review bundle, source apply, Codex credential·egress는 P0-4c 승인 전까지 없다. v1 candidate는 재해석하지 않는다.
+P0-4a/4b.0 candidate primitive는 이 snapshot 흐름과 분리된 준비 단계다. 입력 generation을 새 candidate volume으로 복사해 hash·diff manifest와 Issue·heartbeat·실행 계약 digest binding을 `candidate.v2.json`으로 seal하고, exact pin은 manifest SHA-256까지 대조한다. P0-4b.1 candidate-only verifier는 runner 내부의 strict read-only target 해석을 제공한다. P0-4b.2는 trusted internal receipt consumer와 DB evidence binding만 제공한다. P0-4c OpenAI writer는 승인 manifest와 read-only credential file이 있을 때 candidate tree의 bounded read/list/write/delete 함수로 변경을 만들고, manager의 seal 전 diff 검사와 같은 receipt/evidence binding을 그대로 사용한다. `candidate_required`는 full receipt를 current Builder claim과 재검증한 경우에만 target kind·candidate full pin·local verifier image ID를 Builder/Reviewer evidence에 저장하고, provider 부재는 checkout에서 `candidate_receipt_provider_unavailable`, completion receipt 부재는 `candidate_receipt_missing`으로 fail-closed한다. 이 두 경로는 stage fallback을 허용하지 않는다. `evidence_only`와 v1 legacy snapshot만 receipt가 없을 때 current-stage 검증을 계속한다. foreign replay·tamper·partial provenance·target/image mismatch·timeout은 fail-closed한다. candidate의 변경 경로 후검사는 Runtime의 read/write syscall·network를 완전 격리하지 않으며, candidate diff/review bundle, source apply, Codex credential broker·egress proxy는 아직 없다. v1 candidate는 재해석하지 않는다.
 
 command criterion이 하나라도 있는 `verification_batch`만 `r2studio.project.v1`의 `npm.typecheck.v1` baseline을 먼저 실행한다. typecheck는 candidate `tsconfig` 없이 생성 compiler config와 baked suite를, build는 candidate Vite config 없이 고정 entry와 suite를 사용한다. `workspace.file.v1`만 가진 artifact-only batch는 실행 가능한 R2Studio source tree를 전제하지 않으므로 control profile을 발급하지 않고, sealed generation의 canonical regular file·SHA-256·manifest만 근거로 사용한다. command batch의 Builder와 Reviewer는 profile 네 필드, exact target, local verifier image ID가 같고 각 receipt가 자기 generation/workspace fingerprint에 결속될 때만 gate를 통과한다. `low` + `evidence_only` 업무는 Reviewer PASS가 곧 자동 `done`이며 해당 협업 handoff도 완료한다. 그 밖의 위험도·delivery mode·외부 action·승인 요청은 사용자 결정 없이 완료하지 않는다. local Compose build의 trust level과 image ID는 `self_hosted_untrusted`이며 signed external evaluator가 아니다.
 
@@ -122,7 +122,7 @@ summary에는 추측과 완료 주장을 섞지 않는다. checkpoint artifact�
 | `evidence_only` 조사 결과가 legacy 사람 검토 기준만 충족 | `blocked` | 오류가 아닌 `human_review_required` 검토 대기다. checkpoint를 사람이 검토하거나 등록 verifier를 가진 새 criteria revision으로 보강한다. |
 | Builder checkout의 고위험·`web` 계약 또는 `maxExternalActions > 0` | `blocked` | Issue Approval·action accounting 구현 전에는 자동 실행하지 않음 |
 | `candidate_required`인데 provider가 없거나 completion receipt가 없음 | `blocked` | 각각 `candidate_receipt_provider_unavailable` 또는 `candidate_receipt_missing`을 기록하고 stage fallback 없이 provider/receipt를 복구 |
-| Runtime·Reviewer 오류, legacy/partial review-source, candidate binding/target/image mismatch | Issue는 `blocked` | 원인과 rollback/escalation을 기록한 뒤 운영자가 `todo`로 재개; 자동 backoff는 P1 |
+| Runtime·Reviewer 오류, transient runner/bridge 오류, legacy/partial review-source, candidate binding/target/image mismatch | Issue는 잠시 `blocked` | Worker가 15초 backoff 뒤 계약의 `maxFailures` 범위에서 자동으로 `todo`로 되돌려 재시도한다. |
 | 반복 불가능한 계약/데이터/환경 오류 | `failed` | 오류 분류와 재현 절차 기록 |
 | Reviewer batch PASS 뒤 인증된 `owner` 또는 `reviewer`가 모든 근거를 수락 | `done` | Goal 집계 및 지식 후보 검토 |
 
@@ -150,7 +150,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 - 전체 deadline, 변경 파일 수, diff 크기
 - execution contract scope 밖 변경의 실제 filesystem 검출 및 차단
 - 외부 action의 실제 계수·승인·idempotency
-- transient 오류의 backoff, jitter, dead-letter, 자동 재개
+- jitter, dead-letter, 동일 fingerprint 기반 전략 변경
 
 권장 초기값은 작은 코드 Issue 기준 최대 8회 반복, 연속 실패 3회, 동일 오류 2회, 총 60분이다. 이는 기본값이지 보편적 정답이 아니다. 업무 크기와 verifier 비용에 따라 사람이 승인해 조정한다.
 
@@ -158,18 +158,18 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 
 ## 7. 실패 분류와 재시도
 
-현재 Issue Worker는 Runtime 또는 Reviewer 오류를 자동 재시도하지 않고 `blocked`로 기록한다. 아래 분류와 재시도 방식은 P1 구현 목표이며, 현 구현의 동작으로 간주하지 않는다.
+Issue Worker는 실패 직후 원인·error fingerprint를 checkpoint/activity에 남기고 `blocked`로 전환한다. 이후 15초 backoff가 지나면, 의존성이 충족되고 같은 execution contract revision의 failed heartbeat 수와 전체 실행 횟수가 각각 자동 재시도 하한 3회와 계약 상한 중 큰 값보다 작은 Issue만 `todo`로 자동 복귀한다. 다음 scheduler tick은 이를 다시 claim한다. 외부 action/승인 필요, high-risk 정책 차단과 이 실패 예산 소진은 자동 재개 대상이 아니다.
 
 | 분류 | 예 | 처리 |
 |---|---|---|
-| transient | timeout, 429, 일시 DB 연결 실패 | 지수 backoff와 jitter, 제한된 재시도 |
+| transient | timeout, 429, 일시 DB 연결 실패 | 15초 backoff 후 계약 `maxFailures`까지 자동 재시도 |
 | deterministic | type error, schema 불일치 | 원인 수정 전 동일 행동 재시도 금지 |
-| environment | binary/credential/service 부재 | `blocked`, 필요한 운영자 행동 기록 |
+| environment | binary/credential/service 부재 | 15초 backoff로 자동 복구를 확인하고, 계약 실패 예산 소진 시 `blocked` 유지 |
 | policy | 권한 밖 경로, 승인 없는 외부 action | 즉시 중단 및 감사 기록 |
 | quality | 테스트는 통과하나 수락 조건 미충족 | Reviewer feedback으로 다음 최소 수정 |
 | stagnation | 동일 patch/error 반복, 점수 불변 | 접근 변경 1회 후 사람 이관 |
 
-재시도는 횟수만 늘리는 행위가 아니다. 직전 실패에서 입력, 도구, 전략 중 무엇을 바꾸는지 `nextAction`에 명시해야 한다.
+재시도는 횟수만 늘리는 행위가 아니다. Worker가 복구한 환경을 다시 관찰하고, 직전 오류 지문과 새 결과를 checkpoint에 남긴다. 동일 지문 기반 전략 변경·jitter·dead-letter는 후속 구현 대상이다.
 
 ## 8. 컨텍스트와 기억
 
