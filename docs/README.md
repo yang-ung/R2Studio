@@ -5,9 +5,12 @@
 ### 처음 실행하는 운영자
 
 1. [프로젝트 README](../README.md)
-2. [프로젝트 개발 현황](PROJECT_STATUS.md)
-3. [운영 가이드](OPERATIONS.md)
-4. [보안 모델](SECURITY.md)
+2. [프로젝트 종합 점검 보고서](PROJECT_AUDIT_2026-09-03.md)
+3. [에이전트 협업 운영화 계획](AGENT_COLLABORATION_OPERATING_PLAN.md)
+4. [에이전트 협업 구현 플레이북](AGENT_COLLABORATION_IMPLEMENTATION_PLAYBOOK.md)
+5. [프로젝트 개발 현황](PROJECT_STATUS.md)
+6. [운영 가이드](OPERATIONS.md)
+7. [보안 모델](SECURITY.md)
 
 ### 기능을 구현하는 개발자
 
@@ -18,6 +21,8 @@
 5. [프로젝트 개발 현황](PROJECT_STATUS.md)
 6. [구현 로드맵](ROADMAP.md)
 7. [개선 실행 계획](IMPROVEMENT_PLAN.md)
+8. [에이전트 협업 운영화 계획](AGENT_COLLABORATION_OPERATING_PLAN.md)
+9. [에이전트 협업 구현 플레이북](AGENT_COLLABORATION_IMPLEMENTATION_PLAYBOOK.md)
 
 ### Runtime 또는 자율 루프를 만드는 개발자
 
