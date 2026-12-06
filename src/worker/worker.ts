@@ -315,7 +315,7 @@ export class CompanyWorker {
                WHERE run.issue_id = i.id
                  AND run.execution_contract_revision = i.execution_contract_revision
                  AND run.status = 'failed'
-            ) < GREATEST(contract.max_failures, 3)
+            ) < contract.max_failures
             AND (
               SELECT count(*)
                 FROM heartbeat_runs run
@@ -1521,7 +1521,7 @@ export class CompanyWorker {
     const totals = usage.rows[0] ?? { runCount: 0, failureCount: 0, reservedCents: 0 };
     const retryIterationLimit = Math.max(contract.contract.budget.maxIterations, 3);
     if (totals.runCount >= retryIterationLimit) return { code: "iteration_budget_exhausted", message: `현재 계약 revision의 checkout 횟수 ${totals.runCount}회가 최대 ${retryIterationLimit}회에 도달했습니다.`, nextAction: "기존 checkpoint를 검토해 접근을 변경하거나, 근거와 함께 새 실행 계약 revision의 반복 상한을 승인하십시오." };
-    const retryFailureLimit = Math.max(contract.contract.budget.maxFailures, 3);
+    const retryFailureLimit = contract.contract.budget.maxFailures;
     if (totals.failureCount >= retryFailureLimit) return { code: "failure_budget_exhausted", message: `현재 계약 revision의 실패 run ${totals.failureCount}회가 최대 ${retryFailureLimit}회에 도달했습니다.`, nextAction: "실패 원인을 수정하고 rollback 또는 escalation 계획을 갱신한 뒤 새 계약 revision으로 재개하십시오." };
     if (totals.reservedCents + policy.estimatedRunCents > contract.contract.budget.maxCostCents) return { code: "issue_cost_budget_exhausted", message: `Issue 비용 상한 ${contract.contract.budget.maxCostCents} cent가 다음 예약 비용을 감당하지 못합니다.`, nextAction: "Issue 비용 예산을 근거와 함께 갱신하거나 더 낮은 비용의 Agent 정책을 선택하십시오." };
     return undefined;
