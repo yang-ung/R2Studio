@@ -160,7 +160,7 @@ Builder와 Reviewer는 후보 Issue를 `FOR UPDATE SKIP LOCKED`로 고른 뒤 Ag
 
 ## 7. 실패 분류와 재시도
 
-Issue Worker는 실패 직후 원인·error fingerprint를 checkpoint/activity에 남기고 `blocked`로 전환한다. 이후 15초 backoff가 지나면, 의존성이 충족되고 같은 execution contract revision의 failed heartbeat 수와 전체 실행 횟수가 각각 자동 재시도 하한 3회와 계약 상한 중 큰 값보다 작은 Issue만 `todo`로 자동 복귀한다. 다음 scheduler tick은 이를 다시 claim한다. 외부 action/승인 필요, high-risk 정책 차단과 이 실패 예산 소진은 자동 재개 대상이 아니다.
+Issue Worker는 실패 직후 원인·error fingerprint를 checkpoint/activity에 남기고 `blocked`로 전환한다. 이후 15초 backoff가 지나면, 의존성이 충족되고 같은 execution contract revision의 failed heartbeat 수가 계약의 `maxFailures`보다 작고 전체 실행 횟수가 `max(maxIterations, 3)`보다 작은 Issue만 `todo`로 자동 복귀한다. 수동 재개도 checkout에서 현재 revision의 실패 상한을 검사하며, 실패 예산에는 최소 3회 보정을 적용하지 않는다. 다음 scheduler tick은 이를 다시 claim한다. 외부 action/승인 필요, high-risk 정책 차단과 이 실패 예산 소진은 자동 재개 대상이 아니다.
 
 | 분류 | 예 | 처리 |
 |---|---|---|

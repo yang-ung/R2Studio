@@ -3013,6 +3013,50 @@ test("Worker와 Reviewer는 registry batch를 독립 실행하고 PASS가 있어
   }
 });
 
+test("Worker 자동 재시도는 현재 계약의 실패 상한까지만 실행한다", { skip: integrationSkip }, async () => {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const issueIds: string[] = [];
+  const priorAgents = await snapshotAgents(pool);
+  try {
+    await pool.query("UPDATE agents SET status = 'paused' WHERE company_id = $1", [COMPANY_ID]);
+    await activateAgentForWorker(pool, builderAgentId, ["filesystem"]);
+    for (const maxFailures of [1, 2, 4]) {
+      const contract = executionContract({ allowedTools: ["filesystem"], budget: { maxIterations: 8, maxRuntimeSeconds: 30, maxCostCents: 10_000, maxFailures, maxExternalActions: 0 } });
+      const issue = await request<{ id: string }>("/api/issues", "POST", { projectId: null, goalId: null, parentIssueId: null, assigneeAgentId: builderAgentId, title: `실패 예산 ${maxFailures}회`, description: "실패 예산 안에서만 자동 재시도를 허용한다.", acceptanceCriteria: [workspaceCriterion("missing", "missing.md")], executionContract: contract, priority: 1 });
+      issueIds.push(issue.id);
+      let calls = 0;
+      const worker = workerWithTestRunner(pool, {
+        async run() {
+          calls += 1;
+          throw new Error("synthetic runtime failure");
+        }
+      });
+      for (let attempt = 1; attempt <= maxFailures; attempt += 1) {
+        await pool.query("UPDATE agents SET last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
+        assert.equal(await worker.tick(), 1);
+        assert.equal(calls, attempt);
+        const state = await pool.query<{ status: string }>("SELECT status::text AS status FROM issues WHERE id = $1", [issue.id]);
+        assert.equal(state.rows[0]?.status, "blocked");
+        await pool.query("UPDATE issue_checkpoints SET created_at = now() - interval '16 seconds' WHERE issue_id = $1", [issue.id]);
+      }
+      await pool.query("UPDATE agents SET last_heartbeat_at = NULL WHERE id = $1", [builderAgentId]);
+      assert.equal(await worker.tick(), 0, `maxFailures=${maxFailures} must not auto-requeue`);
+      assert.equal(calls, maxFailures);
+      const runs = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM heartbeat_runs WHERE issue_id = $1 AND status = 'failed'", [issue.id]);
+      const retries = await pool.query<{ count: number }>("SELECT count(*)::int AS count FROM activity_events WHERE issue_id = $1 AND event_type = 'issue.execution.retry_scheduled'", [issue.id]);
+      assert.equal(runs.rows[0]?.count, maxFailures);
+      assert.equal(retries.rows[0]?.count, maxFailures - 1);
+    }
+  } finally {
+    if (issueIds.length) {
+      await pool.query("DELETE FROM heartbeat_runs WHERE issue_id = ANY($1::uuid[])", [issueIds]);
+      await pool.query("DELETE FROM issues WHERE id = ANY($1::uuid[])", [issueIds]);
+    }
+    await restoreAgents(pool, priorAgents);
+    await pool.end();
+  }
+});
+
 test("Continual Harness는 PASS evidence 후보만 승인 적용하고 rollback한다", { skip: integrationSkip }, async () => {
   const pool = new pg.Pool({ connectionString: databaseUrl });
   const workspaceRoot = join(process.cwd(), "runtime", "agents");
