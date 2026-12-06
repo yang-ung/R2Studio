@@ -1,34 +1,34 @@
 # R2Studio
 
-R2Studio gives operators a way to see what an AI worker was asked to change, which version it checked, and who approved the result.
+R2Studio connects AI work assignments to execution contracts, verification evidence and human review.
 
-![Terminal recording of a packing-list issue moving from todo to blocked when the candidate writer is unavailable](docs/media/issue-checkout.gif)
+![Live R2Studio dashboard: an operator adds a comment and pauses a fictional carton-label issue](docs/media/dashboard-demo.gif)
+
+*Local dashboard capture, 17 seconds: open a fictional issue, add an operator note, pause it, and reopen its saved history. Providers off; no agents executing.*
 
 **Stack** · TypeScript · React 19 and Vite · Express 5 · PostgreSQL 17 · Docker Compose
 
 ## What it does
 
-An operator creates an issue with an assignee, acceptance criteria and an execution contract. A background worker checks whether it can start. The Korean-language dashboard exposes the resulting checkpoints, work products and review history. One issue can therefore explain both a delivered change and a decision to stop before execution.
+Operators assign issues with acceptance criteria and execution contracts. The scheduler checks whether work may start, and the Korean-language dashboard shows work status, reports and review history.
 
 ## Why I built it
 
-A ticket can describe the desired result, and an agent can report that it finished. A reviewer still needs to know which files were checked. If the workspace has changed since the builder ran, a passing check today may say little about the earlier result. R2Studio keeps the builder’s verification target with the issue so a reviewer can check that same version.
-
-The related Agent Group showcase illustrates an earlier question in the workflow — how to define a team, its capabilities and its staffing policy. R2Studio picks up at the individual issue, where a specific change needs evidence and a review decision. [Agent Group’s public source snapshot](https://github.com/yang-ung/agent-group-showcase)
+A ticket and an agent's completion claim alone do not identify the version that a reviewer verified. R2Studio keeps the verification target tied to the issue. The related [Agent Group showcase](https://github.com/yang-ung/agent-group-showcase) illustrates team definition, capabilities and staffing policy; R2Studio focuses on the evidence for individual issue execution and review.
 
 ## Key features
 
-- **Versioned contracts.** Each issue records its file scope, tools, delivery mode, limits, rollback instructions and escalation owner. Revisions carry a digest that can be checked during review.
-- **Checkout decisions.** The worker checks dependencies, agent policy and runner availability. A failed preflight can leave a blocker and a next action before it reserves a run.
-- **Two delivery modes.** An evidence-only issue can use a staged workspace. A change marked `candidate_required` needs a sealed candidate receipt tied to the issue, run and contract.
-- **Review on the same target.** The reviewer reruns the registered checks against the builder’s pinned target and verifier image. Approval also requires an authenticated owner or reviewer.
-- **An inspectable history.** The issue activity view brings together contract revisions, checkpoints, work products and per-criterion verification results.
+- **Versioned contracts.** File scope, tools, delivery mode, limits, rollback instructions and escalation owner are bound to a revision digest.
+- **Checkout decisions.** The scheduler checks dependencies, policy and runner capability before reserving work.
+- **Two delivery modes.** Evidence-only work can use a staged workspace; candidate-required work needs a sealed receipt bound to the issue, run and contract.
+- **Review on the same target.** The reviewer reruns registered checks against the pinned builder target and verifier image; final approval requires the proper role.
+- **Inspectable history.** The dashboard and API expose contracts, operator comments, checkpoints and verification records.
 
-## Demo
+## Demo result
 
-The GIF is a continuous terminal session against the local Express API, PostgreSQL and scheduler. The synthetic request asks for a print stylesheet for a warehouse packing list. The API creates the issue as `todo`. At checkout the worker finds that the required candidate writer is unavailable. The issue becomes `blocked`, with `candidate_writer_unavailable` in its checkpoint and **zero heartbeat runs**.
+![R2Studio issue activity after reloading: paused status and both the operator note and hold reason](docs/media/issue-result.png)
 
-The shell helpers submit JSON to `POST /api/issues` and read the issue list and activity endpoints. All agent policies used the deterministic runtime. External providers were disconnected. The demo ends at the checkout decision, before any stylesheet is written.
+The two fictional warehouse issues were created through the UI in a fresh database. In the recording, the operator selects the carton-label issue, adds a note and moves it from **대기 (Todo)** to **보류 (Paused)**. Its activity view shows the note and hold reason. A fresh browser context and page reload confirmed the paused state and both comments persisted; the contract remained at revision 1. All agent policies were deterministic and paused. This is real operator work, not simulated agent completion.
 
 ## Architecture
 
@@ -71,8 +71,8 @@ Open `http://127.0.0.1:5174/login` and enter the value of `R2STUDIO_WEB_PASSWORD
 
 ## Project status
 
-Version 0.1.0 is a prototype. The host-side audit ran a clean install, typecheck, build and the offline checkout shown above. The database/API integration suite passed 43 of 44 tests. The failing case resumed an issue with a one-failure budget and observed an additional runtime invocation. The current checkout logic applies a floor of three to its failure and iteration limits. The local audit covered Compose configuration only. Live model execution and Docker runner jobs were outside the recorded workflow. [Integration tests](test/integration.test.ts) · [Runner implementation](src/runner/verification-batch-executor.ts)
+Version 0.1.0 is a prototype. The host-side audit ran a clean install, typecheck, build and an offline scheduler checkout: a synthetic change requiring a candidate writer was blocked before its first run because that writer was unavailable. The browser demo separately verifies the operator workflow. The database/API integration suite passed 43 of 44 tests. The failing case resumed an issue with a one-failure budget and observed an additional runtime invocation. The current checkout logic applies a floor of three to its failure and iteration limits. The local audit covered Compose configuration; GitHub CI also passed the actual Docker runner and Compose readiness E2E checks, then reproduced the same integration failure. Live model execution and successful candidate writing or applying were not demonstrated. [Integration tests](test/integration.test.ts) · [Runner implementation](src/runner/verification-batch-executor.ts)
 
 ## License and privacy
 
-The repository has no top-level license. The vendored Agency Agents snapshot carries its own MIT license. The recording uses a disposable database, a fabricated task and a local-only session. [Third-party notices](docs/THIRD_PARTY.md)
+The repository has no top-level license. The vendored Agency Agents snapshot carries its own MIT license. The media use a disposable database, fictional warehouse tasks and a local-only session. [Third-party notices](docs/THIRD_PARTY.md)
