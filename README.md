@@ -28,7 +28,7 @@ A ticket and an agent's completion claim alone do not identify the version that 
 
 ![R2Studio issue activity after reloading: paused status and both the operator note and hold reason](docs/media/issue-result.png)
 
-The two fictional warehouse issues were created through the UI in a fresh database. In the recording, the operator selects the carton-label issue, adds a note and moves it from **대기 (Todo)** to **보류 (Paused)**. Its activity view shows the note and hold reason. A fresh browser context and page reload confirmed the paused state and both comments persisted; the contract remained at revision 1. All agent policies were deterministic and paused. This is real operator work, not simulated agent completion.
+The two fictional warehouse issues were created through the UI in a fresh database. In the recording, the operator selects the carton-label issue, adds a note and moves it from **대기 (Todo)** to **보류 (Paused)**. Its activity view shows the note and hold reason. A fresh browser context and page reload confirmed the paused state and both comments persisted; the contract remained at revision 1. All agent policies were deterministic and paused. This is real operator work, not simulated agent completion. The original media are retained; the same workflow was independently replayed on the current runtime after the failure-budget fix.
 
 ## Architecture
 
@@ -71,7 +71,7 @@ Open `http://127.0.0.1:5174/login` and enter the value of `R2STUDIO_WEB_PASSWORD
 
 ## Project status
 
-Version 0.1.0 is a prototype. The host-side audit ran a clean install, typecheck, build and an offline scheduler checkout: a synthetic change requiring a candidate writer was blocked before its first run because that writer was unavailable. The browser demo separately verifies the operator workflow. The database/API integration suite passed 43 of 44 tests. The failing case resumed an issue with a one-failure budget and observed an additional runtime invocation. The current checkout logic applies a floor of three to its failure and iteration limits. The local audit covered Compose configuration; GitHub CI also passed the actual Docker runner and Compose readiness E2E checks, then reproduced the same integration failure. Live model execution and successful candidate writing or applying were not demonstrated. [Integration tests](test/integration.test.ts) · [Runner implementation](src/runner/verification-batch-executor.ts)
+Version 0.1.0 is a prototype. The host-side audit ran a clean install, typecheck, build and an offline scheduler checkout: a synthetic change requiring a candidate writer was blocked before its first run because that writer was unavailable. On the current runtime, the isolated PostgreSQL/API suite passed **45 of 45 tests, with no skips**. Checkout and automatic failed-issue recovery now honor the contract’s configured failure limit; the iteration limit still has a floor of three. GitHub Verify on the fixed runtime passed actual Docker runner and Compose readiness E2E checks. Live model execution and successful candidate writing or applying were not demonstrated. [Integration tests](test/integration.test.ts) · [Runner implementation](src/runner/verification-batch-executor.ts)
 
 ## License and privacy
 
